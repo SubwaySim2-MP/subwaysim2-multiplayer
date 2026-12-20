@@ -1,0 +1,338 @@
+//! What player trains show others, passed on by the server: doors (PLAYER_DOORS ->
+//! TRAIN_DOORS, v11) and lights, cabs and announcements (PLAYER_VEHICLE -> TRAIN_VEHICLE,
+//! v12) by what each player sees (INTEREST). Only the driver of a train may send for it.
+//!
+//! Knows nothing of the traffic: the world passes who drives a train.
+
+use std::collections::{BTreeMap, HashMap};
+
+use mp_proto::{msg, Data, Val};
+
+use super::Out;
+
+pub const VEHICLE_CHUNK_BYTES: usize = 900; // entries per TRAIN_VEHICLE at most this big
+
+/// The driver's last value of something on its train (PLAYER_VEHICLE, levels 1 and 2).
+#[derive(Clone, Debug, PartialEq)]
+struct VehicleValue {
+    level: u8,
+    num: f64,
+    text: String,
+}
+
+#[derive(Default)]
+pub struct Relay {
+    /// The last door state each player's train reported (TRAIN_DOORS), repeated for lost
+    /// packets and players who join later
+    doors: HashMap<u16, Data>,
+    /// Per player train: (car, key) -> the driver's last value (levels 1 and 2), sent to
+    /// players when they come close enough to see it
+    vehicle: HashMap<u16, BTreeMap<(u8, String), VehicleValue>>,
+    /// Per player: train -> how much of it they see (INTEREST: 1 outside, 2 cabs)
+    interest: HashMap<u16, HashMap<u16, u8>>,
+}
+
+/// The level a player must see of a train to get entries of `level` (3: events, as 1).
+fn needed_level(level: u8) -> u8 {
+    if level >= 3 {
+        1
+    } else {
+        level
+    }
+}
+
+/// TRAIN_VEHICLE messages for these entries, each at most VEHICLE_CHUNK_BYTES.
+fn vehicle_messages(train_id: u16, level: u8, entries: Vec<Data>) -> Vec<Data> {
+    let mut out = Vec::new();
+    let mut current: Vec<Data> = Vec::new();
+    let mut size = 0;
+    for e in entries {
+        let s = 1 + e.str("key").len() + 1 + 4 + e.str("text").len() + 1;
+        if !current.is_empty() && (size + s > VEHICLE_CHUNK_BYTES || current.len() >= 255) {
+            out.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        current.push(e);
+        size += s;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out.into_iter()
+        .map(|entries| Data::new().with("trainId", train_id).with("level", level).with("entries", Val::List(entries)))
+        .collect()
+}
+
+/// At most `max` bytes of `text`, cut at a character boundary.
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+impl Relay {
+    /// PLAYER_DOORS from `player_id` (`driver`: who drives that train): passed on to
+    /// everyone as TRAIN_DOORS. Older states (by `seq`) and reports from anyone else are
+    /// dropped.
+    pub fn doors(&mut self, driver: Option<u16>, player_id: u16, d: &Data) -> Vec<Out> {
+        let train_id = d.int("trainId") as u16;
+        if driver != Some(player_id) {
+            return Vec::new();
+        }
+        let seq = d.int("seq") as u16;
+        if let Some(old) = self.doors.get(&train_id) {
+            let delta = seq.wrapping_sub(old.int("seq") as u16);
+            if delta == 0 || delta >= 0x8000 {
+                return Vec::new(); // the same or an older state (reordered)
+            }
+        }
+        let msg = Data::new()
+            .with("trainId", train_id)
+            .with("seq", seq)
+            .with("segment", d.int("segment"))
+            .with("distance", d.num("distance"))
+            .with("cars", Val::List(d.list("cars").to_vec()));
+        self.doors.insert(train_id, msg.clone());
+        vec![Out::unreliable(msg::TRAIN_DOORS, msg)]
+    }
+
+    /// PLAYER_VEHICLE from `player_id`: levels 1 and 2 are kept; passed on as TRAIN_VEHICLE
+    /// to the players who see that much of the train (events: who sees it at all).
+    pub fn vehicle(&mut self, driver: Option<u16>, player_id: u16, d: &Data) -> Vec<Out> {
+        let train_id = d.int("trainId") as u16;
+        if driver != Some(player_id) {
+            return Vec::new();
+        }
+        let level = d.int("level");
+        if !(1..=3).contains(&level) {
+            return Vec::new();
+        }
+        let level = level as u8;
+        let entries: Vec<Data> = d
+            .list("entries")
+            .iter()
+            .map(|e| {
+                Data::new()
+                    .with("car", e.int("car").clamp(0, 255))
+                    .with("key", crate::server::sanitize(e.str("key"), 200))
+                    .with("num", e.num("num"))
+                    .with("text", truncate(e.str("text"), 1000))
+            })
+            .collect();
+        if level <= 2 {
+            let state = self.vehicle.entry(train_id).or_default();
+            for e in &entries {
+                let value = VehicleValue { level, num: e.num("num"), text: e.str("text").to_string() };
+                state.insert((e.int("car") as u8, e.str("key").to_string()), value);
+            }
+        }
+        let mut to: Vec<u16> = self
+            .interest
+            .iter()
+            .filter(|(p, seen)| **p != player_id && seen.get(&train_id).copied().unwrap_or(0) >= needed_level(level))
+            .map(|(p, _)| *p)
+            .collect();
+        if to.is_empty() {
+            return Vec::new();
+        }
+        to.sort();
+        vehicle_messages(train_id, level, entries)
+            .into_iter()
+            .map(|data| Out::reliable_to(msg::TRAIN_VEHICLE, data, to.clone()))
+            .collect()
+    }
+
+    /// INTEREST from `player_id`: how much it sees of the trains other players drive
+    /// (`driver_of`). Where it sees more than before, it gets the newly seen levels.
+    pub fn interest(&mut self, player_id: u16, d: &Data, driver_of: impl Fn(u16) -> Option<u16>) -> Vec<Out> {
+        let mut seen: HashMap<u16, u8> = HashMap::new();
+        for t in d.list("trains") {
+            let level = t.int("level").clamp(0, 2) as u8;
+            if level > 0 {
+                seen.insert(t.int("id") as u16, level);
+            }
+        }
+        let before = self.interest.remove(&player_id).unwrap_or_default();
+        let mut ids: Vec<u16> = seen.keys().copied().collect();
+        ids.sort();
+        let mut out = Vec::new();
+        for id in ids {
+            let (from, to) = (before.get(&id).copied().unwrap_or(0), seen[&id]);
+            let driven_by_other = driver_of(id).is_some_and(|p| p != player_id);
+            let Some(state) = self.vehicle.get(&id).filter(|_| driven_by_other) else { continue };
+            for level in (from + 1)..=to {
+                let entries: Vec<Data> = state
+                    .iter()
+                    .filter(|(_, v)| v.level == level)
+                    .map(|((car, key), v)| {
+                        Data::new().with("car", *car).with("key", key.as_str()).with("num", v.num).with("text", v.text.as_str())
+                    })
+                    .collect();
+                for data in vehicle_messages(id, level, entries) {
+                    out.push(Out::reliable_to(msg::TRAIN_VEHICLE, data, vec![player_id]));
+                }
+            }
+        }
+        self.interest.insert(player_id, seen);
+        out
+    }
+
+    /// A train no player drives any more: its doors and values are forgotten.
+    pub fn released(&mut self, train_id: u16) {
+        self.doors.remove(&train_id);
+        self.vehicle.remove(&train_id);
+    }
+
+    pub fn player_left(&mut self, player_id: u16) {
+        self.interest.remove(&player_id);
+    }
+
+    /// Every player's train door state, again (forgets trains no player drives).
+    pub fn door_repeats(&mut self, driven: impl Fn(u16) -> bool) -> Vec<Out> {
+        self.doors.retain(|id, _| driven(*id));
+        self.vehicle.retain(|id, _| driven(*id));
+        let mut ids: Vec<u16> = self.doors.keys().copied().collect();
+        ids.sort();
+        ids.into_iter().map(|id| Out::unreliable(msg::TRAIN_DOORS, self.doors[&id].clone())).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doors(seq: i64, right: i64) -> Data {
+        Data::new().with("trainId", 7).with("seq", seq).with("segment", 1).with("distance", 460.0).with(
+            "cars",
+            Val::List(vec![Data::new().with("unlocked", 2).with("left", 0).with("right", right)]),
+        )
+    }
+
+    fn entry(car: i64, key: &str, num: f64) -> Data {
+        Data::new().with("car", car).with("key", key).with("num", num).with("text", "")
+    }
+
+    fn vehicle(level: i64, entries: Vec<Data>) -> Data {
+        Data::new().with("trainId", 7).with("level", level).with("entries", Val::List(entries))
+    }
+
+    fn interest(levels: &[(i64, i64)]) -> Data {
+        Data::new().with(
+            "trains",
+            Val::List(levels.iter().map(|&(id, l)| Data::new().with("id", id).with("level", l)).collect()),
+        )
+    }
+
+    fn targets(out: &[Out]) -> Vec<Option<Vec<u16>>> {
+        out.iter().map(|o| o.to.clone()).collect()
+    }
+
+    fn keys(out: &[Out]) -> Vec<String> {
+        out.iter().flat_map(|o| o.data.list("entries").iter().map(|e| e.str("key").to_string()).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn door_relay() {
+        let mut r = Relay::default();
+        let out = r.doors(Some(5), 5, &doors(3, 5));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].to.is_none() && !out[0].reliable && out[0].t == msg::TRAIN_DOORS, "to everyone, unreliable");
+        assert_eq!(out[0].data.list("cars")[0].int("right"), 5);
+        assert!(r.doors(Some(5), 6, &doors(4, 1)).is_empty(), "someone else's report for that train is dropped");
+        assert!(r.doors(Some(5), 5, &doors(2, 1)).is_empty(), "an older one is dropped");
+        assert!(r.doors(Some(5), 5, &doors(3, 1)).is_empty(), "the same one is dropped");
+        assert!(r.doors(None, 5, &doors(9, 1)).is_empty(), "a train nobody drives: dropped");
+        let mut wrap = Relay::default();
+        wrap.doors(Some(5), 5, &doors(65535, 1));
+        assert_eq!(wrap.doors(Some(5), 5, &doors(0, 2)).len(), 1, "sequence numbers wrap");
+        assert_eq!(r.door_repeats(|_| true).len(), 1, "repeated while driven");
+        assert!(r.door_repeats(|_| false).is_empty() && r.door_repeats(|_| true).is_empty(), "handed back: no more repeats");
+    }
+
+    #[test]
+    fn vehicle_relay_by_interest() {
+        let mut r = Relay::default();
+        let driver = |_| Some(5);
+        // nobody sees the train: kept, not sent
+        assert!(r.vehicle(Some(5), 5, &vehicle(1, vec![entry(1, "hF1", 3.0)])).is_empty());
+        assert!(r.vehicle(Some(5), 5, &vehicle(2, vec![entry(1, "kF1:i:reverser", 2.0)])).is_empty());
+        assert!(r.vehicle(Some(5), 6, &vehicle(1, vec![entry(1, "hF1", 9.0)])).is_empty(), "only the driver");
+        assert!(r.vehicle(Some(5), 5, &vehicle(4, vec![entry(1, "x", 1.0)])).is_empty(), "unknown level");
+
+        // player 9 comes near: the outside as it is now, no cabs
+        let out = r.interest(9, &interest(&[(7, 1)]), driver);
+        assert_eq!(keys(&out), vec!["hF1"]);
+        assert_eq!(out[0].data.int("level"), 1);
+        assert_eq!(targets(&out), vec![Some(vec![9])]);
+        assert!(out[0].reliable && out[0].t == msg::TRAIN_VEHICLE);
+        // closer: the cabs
+        let out = r.interest(9, &interest(&[(7, 2)]), driver);
+        assert_eq!(keys(&out), vec!["kF1:i:reverser"], "only the newly seen level");
+        assert!(r.interest(9, &interest(&[(7, 2)]), driver).is_empty(), "the same interest: nothing again");
+
+        // player 11 sees the outside, the driver itself says it sees everything
+        r.interest(11, &interest(&[(7, 1)]), driver);
+        r.interest(5, &interest(&[(7, 2)]), driver);
+        let out = r.vehicle(Some(5), 5, &vehicle(2, vec![entry(1, "kF1:i:reverser", 3.0)]));
+        assert_eq!(targets(&out), vec![Some(vec![9])], "cab entries only to who sees the cabs, not to the driver");
+        let out = r.vehicle(Some(5), 5, &vehicle(1, vec![entry(1, "hF1", 2.0)]));
+        assert_eq!(targets(&out), vec![Some(vec![9, 11])], "outside to everyone near");
+        let out = r.vehicle(Some(5), 5, &vehicle(3, vec![Data::new().with("car", 1).with("key", "ann").with("num", 0).with("text", "/A|/B")]));
+        assert_eq!(targets(&out), vec![Some(vec![9, 11])], "events to everyone who sees the train");
+
+        // 11 comes closer: the cabs as they are now; events were not kept
+        let out = r.interest(11, &interest(&[(7, 2)]), driver);
+        assert_eq!(keys(&out), vec!["kF1:i:reverser"]);
+        assert_eq!(out[0].data.list("entries")[0].num("num"), 3.0);
+        // 9 goes away and back: everything again
+        r.interest(9, &interest(&[]), driver);
+        let out = r.interest(9, &interest(&[(7, 2)]), driver);
+        assert_eq!(keys(&out), vec!["hF1", "kF1:i:reverser"]);
+        assert_eq!(out[0].data.list("entries")[0].num("num"), 2.0, "the newest value");
+
+        // a train the player drives itself, or nobody: no snapshot
+        let mut own = Relay::default();
+        own.vehicle(Some(9), 9, &vehicle(1, vec![entry(1, "hF1", 3.0)]));
+        assert!(own.interest(9, &interest(&[(7, 1)]), |_| Some(9)).is_empty());
+        assert!(own.interest(10, &interest(&[(7, 1)]), |_| None).is_empty());
+
+        // hand-back and leaving
+        r.released(7);
+        assert!(r.interest(12, &interest(&[(7, 2)]), driver).is_empty(), "handed back: values forgotten");
+        r.player_left(9);
+        let out = r.vehicle(Some(5), 5, &vehicle(1, vec![entry(1, "hF1", 1.0)]));
+        assert_eq!(targets(&out), vec![Some(vec![11, 12])], "a player who left gets nothing");
+    }
+
+    #[test]
+    fn vehicle_chunks() {
+        let entries: Vec<Data> = (0..600).map(|i| entry(1, &format!("k1:i:switch{i}"), 1.0)).collect();
+        let messages = vehicle_messages(7, 2, entries);
+        assert!(messages.len() > 1);
+        let mut total = 0;
+        for m in &messages {
+            let encoded = mp_proto::encode(msg::TRAIN_VEHICLE, m, Some(1)).unwrap();
+            assert!(encoded.len() < 1100, "{} bytes", encoded.len());
+            total += m.list("entries").len();
+        }
+        assert_eq!(total, 600);
+        assert_eq!(needed_level(3), 1);
+        assert_eq!(truncate("äöü", 3), "ä");
+        let mut r = Relay::default();
+        let long = "x".repeat(3000);
+        r.interest(9, &interest(&[(7, 1)]), |_| Some(5));
+        let out = r.vehicle(
+            Some(5),
+            5,
+            &vehicle(1, vec![Data::new().with("car", 1).with("key", "pis\u{1}").with("num", 1).with("text", long.as_str())]),
+        );
+        let e = &out[0].data.list("entries")[0];
+        assert_eq!(e.str("text").len(), 1000, "long texts cut");
+        assert_eq!(e.str("key"), "pis ", "control characters in keys replaced");
+    }
+}

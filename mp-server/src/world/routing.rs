@@ -1,0 +1,237 @@
+//! Paths on the directed track graph of a map export (mapdata::MapData).
+//!
+//! A position is (segment, distance) on a directed segment: the train's front, looking in
+//! the segment's direction. Platform stop points come from the export: a platform's aim
+//! point for direction 1 (along the platform's segments) or 2 (against them).
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
+
+use crate::mapdata::{MapData, SegId};
+
+/// metres; nothing on a map needs a longer path between two stops
+pub const MAX_SEARCH: f64 = 30000.0;
+
+pub type Pos = (SegId, f64);
+/// (length, segments with the start segment first)
+pub type Path = Option<(f64, Arc<Vec<SegId>>)>;
+/// (segment, lo, hi)
+pub type Piece = (SegId, f64, f64);
+
+#[derive(PartialEq)]
+struct HeapItem(f64, SegId);
+impl Eq for HeapItem {}
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HeapItem {
+    // min-heap on (cost, segment), as Python's heapq on tuples
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.total_cmp(&self.0).then_with(|| other.1.cmp(&self.1))
+    }
+}
+
+fn round1(x: f64) -> i64 {
+    (x * 10.0).round() as i64
+}
+
+pub struct Router {
+    pub map: Arc<MapData>,
+    paths: RefCell<HashMap<(SegId, i64, SegId, i64), Path>>,
+    oriented: RefCell<HashMap<(SegId, i64, SegId, i64), Pos>>,
+}
+
+impl Router {
+    pub fn new(map: Arc<MapData>) -> Self {
+        Self { map, paths: RefCell::new(HashMap::new()), oriented: RefCell::new(HashMap::new()) }
+    }
+
+    pub fn length(&self, seg: SegId) -> f64 {
+        self.map.segments.get(&seg).map(|s| s.length).unwrap_or(0.0)
+    }
+
+    pub fn reverse(&self, seg: SegId) -> Option<SegId> {
+        self.map.segments.get(&seg).and_then(|s| s.reverse)
+    }
+
+    /// (physical segment id, position on it) for interval bookkeeping.
+    pub fn canonical(&self, seg: SegId, dist: f64) -> (SegId, f64) {
+        match self.map.segments.get(&seg) {
+            Some(s) => match s.reverse {
+                Some(r) if seg > r => (r, s.length - dist),
+                _ => (seg, dist),
+            },
+            None => (seg, dist),
+        }
+    }
+
+    /// A piece [lo, hi] of a directed segment as (physical segment, lo, hi).
+    pub fn canonical_piece(&self, seg: SegId, lo: f64, hi: f64) -> Piece {
+        let (cseg, a) = self.canonical(seg, lo);
+        let (_, b) = self.canonical(seg, hi);
+        (cseg, a.min(b), a.max(b))
+    }
+
+    /// Where a train of `length` metres stops at a platform for direction 1 or 2 (the aim
+    /// point without a length), or None if not on the map.
+    pub fn stop_position(&self, station: &str, platform: &str, direction: usize, length: Option<f64>) -> Option<Pos> {
+        let st = self.map.stations.get(station)?;
+        let p = st.platform(platform)?;
+        let mut pos = p.stop_point(direction, length)?;
+        if !self.map.segments.contains_key(&pos.0) {
+            return None;
+        }
+        if let Some(aim) = p.stop_point(direction, None) {
+            if pos != aim {
+                pos = self.oriented(pos, aim);
+            }
+        }
+        Some(pos)
+    }
+
+    /// A stop board's position in the direction of travel: the game finds its segment by
+    /// the board's facing, which may be the opposite direction. The one connected to the
+    /// aim point (before or after it) counts; neither: the aim point.
+    fn oriented(&self, pos: Pos, aim: Pos) -> Pos {
+        let key = (pos.0, round1(pos.1), aim.0, round1(aim.1));
+        if let Some(r) = self.oriented.borrow().get(&key) {
+            return *r;
+        }
+        let mut result = aim;
+        let flipped = self
+            .reverse(pos.0)
+            .filter(|r| self.map.segments.contains_key(r))
+            .map(|r| (r, self.length(pos.0) - pos.1));
+        for cand in [Some(pos), flipped].into_iter().flatten() {
+            if (cand.0 == aim.0 && cand.1 >= 0.0) || self.path(cand, aim).is_some() || self.path(aim, cand).is_some() {
+                result = cand;
+                break;
+            }
+        }
+        self.oriented.borrow_mut().insert(key, result);
+        result
+    }
+
+    /// (platform, direction, position) for a stop: its platforms in order, each in both
+    /// directions, for a train of `length` metres.
+    pub fn stop_candidates(&self, station: &str, platforms: &[String], length: Option<f64>) -> Vec<(String, usize, Pos)> {
+        let mut out = Vec::new();
+        for platform in platforms {
+            for direction in [1, 2] {
+                if let Some(pos) = self.stop_position(station, platform, direction, length) {
+                    out.push((platform.clone(), direction, pos));
+                }
+            }
+        }
+        out
+    }
+
+    /// Shortest forward path from position src to position dst: (length, segments) with the
+    /// src segment first, or None.
+    pub fn path(&self, src: Pos, dst: Pos) -> Path {
+        let key = (src.0, round1(src.1), dst.0, round1(dst.1));
+        if let Some(r) = self.paths.borrow().get(&key) {
+            return r.clone();
+        }
+        let result = self.search(src, dst);
+        self.paths.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn search(&self, src: Pos, dst: Pos) -> Path {
+        let ((sseg, sdist), (dseg, ddist)) = (src, dst);
+        if sseg == dseg && ddist >= sdist - 1e-6 {
+            return Some(((ddist - sdist).max(0.0), Arc::new(vec![sseg])));
+        }
+        let start = self.map.segments.get(&sseg)?;
+        let start_cost = start.length - sdist;
+        let mut best: HashMap<SegId, f64> = HashMap::new();
+        let mut prev: HashMap<SegId, SegId> = HashMap::new();
+        let mut heap = BinaryHeap::new();
+        for &n in &start.next {
+            if start_cost < *best.get(&n).unwrap_or(&f64::INFINITY) {
+                best.insert(n, start_cost);
+                prev.insert(n, sseg);
+                heap.push(HeapItem(start_cost, n));
+            }
+        }
+        while let Some(HeapItem(cost, seg)) = heap.pop() {
+            if cost > *best.get(&seg).unwrap_or(&f64::INFINITY) || cost > MAX_SEARCH {
+                continue;
+            }
+            if seg == dseg {
+                let mut path = vec![seg];
+                loop {
+                    let last = *path.last().unwrap();
+                    if last == sseg && path.len() > 1 {
+                        break;
+                    }
+                    let p = *prev.get(&last)?;
+                    path.push(p);
+                    if p == sseg {
+                        break;
+                    }
+                }
+                path.reverse();
+                return Some((cost + ddist, Arc::new(path)));
+            }
+            let Some(s) = self.map.segments.get(&seg) else { continue };
+            let c2 = cost + s.length;
+            for &n in &s.next {
+                if c2 < *best.get(&n).unwrap_or(&f64::INFINITY) {
+                    best.insert(n, c2);
+                    prev.insert(n, seg);
+                    heap.push(HeapItem(c2, n));
+                }
+            }
+        }
+        None
+    }
+
+    /// Occupied pieces of a train: (segment, lo, hi) walking back `length` metres from the
+    /// front through `trail` (segments behind the front, oldest first, front segment last).
+    pub fn tail_of(&self, front: Pos, trail: &[SegId], length: f64) -> Vec<Piece> {
+        let (mut seg, dist) = front;
+        let mut pieces = Vec::new();
+        let mut remaining = length;
+        let mut i = trail.len() as isize - 1;
+        let mut hi = dist;
+        loop {
+            let lo = (hi - remaining).max(0.0);
+            pieces.push((seg, lo, hi));
+            remaining -= hi - lo;
+            if remaining <= 1e-6 || i <= 0 {
+                break;
+            }
+            i -= 1;
+            seg = trail[i as usize];
+            hi = self.length(seg);
+        }
+        pieces
+    }
+
+    /// A plausible trail for a train placed with its front at `front` (used when
+    /// spawning): walks back against the track, taking the first branch at switches.
+    pub fn trail_behind(&self, front: Pos, length: f64) -> Vec<SegId> {
+        let (seg, dist) = front;
+        let mut trail = vec![seg];
+        let mut remaining = length - dist;
+        let mut cur = self.reverse(seg);
+        while remaining > 0.0 {
+            let Some(c) = cur else { break };
+            let Some(next) = self.map.segments.get(&c).map(|s| &s.next) else { break };
+            let Some(&n) = next.first() else { break };
+            cur = Some(n);
+            match self.reverse(n) {
+                Some(r) => trail.insert(0, r),
+                None => break,
+            }
+            remaining -= self.length(n);
+        }
+        trail
+    }
+}

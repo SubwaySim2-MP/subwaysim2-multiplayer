@@ -1,0 +1,579 @@
+//! The launcher's window: server list (saved addresses and the LAN), player name, Play.
+//!
+//! The window never waits: queries and the Play flow run on a tokio runtime and write
+//! into `Shared`, then ask egui to repaint.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, RichText};
+use mp_relay::RelayEvent;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+
+use crate::core::{self, PlayOptions, Report, ServerInfo};
+
+const MAX_LOG: usize = 300;
+const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
+const RED: Color32 = Color32::from_rgb(220, 90, 80);
+
+// -- settings --------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub name: String,
+    /// saved server addresses as the player typed them
+    pub servers: Vec<String>,
+    /// URL of the server last played on
+    pub last: Option<String>,
+    /// passwords of servers that need one, by URL (stored as typed: a game server's
+    /// password, not an account's)
+    pub passwords: BTreeMap<String, String>,
+}
+
+/// `%APPDATA%/SWS2_Multiplayer/launcher.json` (MP_LAUNCHER_CONFIG overrides it).
+fn settings_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("MP_LAUNCHER_CONFIG") {
+        return Some(PathBuf::from(p));
+    }
+    Some(dirs::config_dir()?.join("SWS2_Multiplayer").join("launcher.json"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let mut s: Settings = settings_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if s.name.is_empty() {
+            s.name = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "Player".into());
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        if let Some(p) = settings_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, serde_json::to_string_pretty(self).unwrap_or_default());
+        }
+    }
+}
+
+// -- state shared with the background tasks --------------------------------------------------
+
+#[derive(Default)]
+struct Entry {
+    /// as typed (saved) or the LAN address
+    label: String,
+    saved: bool,
+    lan: bool,
+    info: Option<ServerInfo>,
+    ping: Option<u64>,
+    error: Option<String>,
+    busy: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Idle,
+    Starting(String),
+    Running { server: String, step: String, game: bool },
+    Failed(String),
+}
+
+struct Shared {
+    servers: BTreeMap<String, Entry>,
+    scanning: bool,
+    log: Vec<String>,
+    log_file: Option<std::fs::File>,
+    phase: Phase,
+}
+
+/// `launcher.log` next to the settings, for bug reports. The previous run's log is kept as
+/// `launcher.old.log`.
+fn open_log_file() -> Option<std::fs::File> {
+    let path = settings_path()?.with_file_name("launcher.log");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let _ = std::fs::rename(&path, path.with_file_name("launcher.old.log"));
+    std::fs::File::create(path).ok()
+}
+
+/// `HH:MM:SS` UTC: no time zone data needed
+fn utc_time() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60)
+}
+
+impl Shared {
+    fn log(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(f) = &mut self.log_file {
+            use std::io::Write;
+            let _ = writeln!(f, "{} {text}", utc_time());
+        }
+        self.log.push(text);
+        if self.log.len() > MAX_LOG {
+            self.log.remove(0);
+        }
+    }
+}
+
+pub struct Launcher {
+    rt: tokio::runtime::Runtime,
+    shared: Arc<Mutex<Shared>>,
+    settings: Settings,
+    new_address: String,
+    selected: Option<String>,
+    stop: Option<watch::Sender<bool>>,
+    game_dir: Option<PathBuf>,
+    ctx: egui::Context,
+}
+
+impl Launcher {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let settings = Settings::load();
+        let mut servers = BTreeMap::new();
+        for s in &settings.servers {
+            servers.insert(core::server_url(s), Entry { label: s.clone(), saved: true, ..Default::default() });
+        }
+        let game_dir = core::game_dir();
+        let mut shared = Shared { servers, scanning: false, log: Vec::new(), log_file: open_log_file(), phase: Phase::Idle };
+        shared.log(format!("SWS2_Multiplayer launcher {} (protocol {}), UTC times", env!("CARGO_PKG_VERSION"), mp_proto::PROTOCOL_VERSION));
+        match &game_dir {
+            Some(d) => shared.log(format!("Game folder: {}", d.display())),
+            None => shared.log("The Documents folder was not found: the mod cannot be installed."),
+        }
+        let mut app = Self {
+            rt,
+            shared: Arc::new(Mutex::new(shared)),
+            selected: settings.last.clone(),
+            settings,
+            new_address: String::new(),
+            stop: None,
+            game_dir,
+            ctx: cc.egui_ctx.clone(),
+        };
+        app.refresh();
+        app
+    }
+
+    fn query(&self, url: String) {
+        if let Some(e) = self.shared.lock().unwrap().servers.get_mut(&url) {
+            e.busy = true;
+        }
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let r = core::query_info(&url).await;
+            let mut s = shared.lock().unwrap();
+            if let Some(e) = s.servers.get_mut(&url) {
+                e.busy = false;
+                match r {
+                    Ok((info, ping)) => {
+                        e.info = Some(info);
+                        e.ping = Some(ping);
+                        e.error = None;
+                    }
+                    Err(err) => {
+                        e.info = None;
+                        e.ping = None;
+                        e.error = Some(err);
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Ask every known server again and search the LAN.
+    fn refresh(&mut self) {
+        let urls: Vec<String> = self.shared.lock().unwrap().servers.keys().cloned().collect();
+        for url in urls {
+            self.query(url);
+        }
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        {
+            let mut s = shared.lock().unwrap();
+            if s.scanning {
+                return;
+            }
+            s.scanning = true;
+        }
+        let this_rt = self.rt.handle().clone();
+        self.rt.spawn(async move {
+            let found = core::scan_lan(Duration::from_millis(1500)).await;
+            let mut new_urls = Vec::new();
+            {
+                let mut s = shared.lock().unwrap();
+                s.scanning = false;
+                match found {
+                    Ok(list) => {
+                        for lan in list {
+                            let url = core::server_url(&lan.addr.ip().to_string());
+                            let e = s.servers.entry(url.clone()).or_insert_with(|| Entry {
+                                label: format!("{} (LAN)", lan.addr.ip()),
+                                ..Default::default()
+                            });
+                            e.lan = true;
+                            new_urls.push(url);
+                        }
+                    }
+                    Err(e) => s.log(format!("LAN search failed: {e}")),
+                }
+            }
+            ctx.request_repaint();
+            for url in new_urls {
+                let shared = shared.clone();
+                let ctx = ctx.clone();
+                this_rt.spawn(async move {
+                    let r = core::query_info(&url).await;
+                    let mut s = shared.lock().unwrap();
+                    if let Some(e) = s.servers.get_mut(&url) {
+                        match r {
+                            Ok((info, ping)) => {
+                                e.info = Some(info);
+                                e.ping = Some(ping);
+                                e.error = None;
+                            }
+                            Err(_) => e.error = Some("on the LAN, but its WebSocket port does not answer".into()),
+                        }
+                    }
+                    ctx.request_repaint();
+                });
+            }
+        });
+    }
+
+    fn add_server(&mut self) {
+        let address = self.new_address.trim().to_string();
+        if address.is_empty() {
+            return;
+        }
+        let url = core::server_url(&address);
+        {
+            let mut s = self.shared.lock().unwrap();
+            let e = s.servers.entry(url.clone()).or_default();
+            e.label = address.clone();
+            e.saved = true;
+        }
+        if !self.settings.servers.iter().any(|a| core::server_url(a) == url) {
+            self.settings.servers.push(address);
+            self.settings.save();
+        }
+        self.new_address.clear();
+        self.selected = Some(url.clone());
+        self.query(url);
+    }
+
+    fn remove_server(&mut self, url: &str) {
+        self.settings.servers.retain(|a| core::server_url(a) != url);
+        self.settings.save();
+        let mut s = self.shared.lock().unwrap();
+        let lan = s.servers.get(url).is_some_and(|e| e.lan);
+        if lan {
+            if let Some(e) = s.servers.get_mut(url) {
+                e.saved = false;
+            }
+        } else {
+            s.servers.remove(url);
+        }
+    }
+
+    fn play(&mut self) {
+        let Some(url) = self.selected.clone() else { return };
+        let Some(game_dir) = self.game_dir.clone() else { return };
+        let name = self.settings.name.trim().to_string();
+        self.settings.last = Some(url.clone());
+        self.settings.save();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        self.stop = Some(stop_tx);
+        let server = {
+            let mut s = self.shared.lock().unwrap();
+            let server = s.servers.get(&url).and_then(|e| e.info.as_ref()).map(|i| i.name.clone()).unwrap_or(url.clone());
+            s.phase = Phase::Starting("Starting".into());
+            s.log(format!("Play on {server} ({url}) as {name}"));
+            server
+        };
+        let password = self.settings.passwords.get(&url).cloned();
+        let opts = PlayOptions { url, name, relay_port: core::RELAY_PORT, start_game: true, game_dir, password };
+        let (tx, mut rx) = mpsc::unbounded_channel::<Report>();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        // reports -> state
+        self.rt.spawn(async move {
+            while let Some(r) = rx.recv().await {
+                let mut s = shared.lock().unwrap();
+                match r {
+                    Report::Step(step) => match &mut s.phase {
+                        Phase::Running { step: st, .. } => *st = step,
+                        _ => s.phase = Phase::Starting(step),
+                    },
+                    Report::Log(l) => s.log(l),
+                    Report::Ready => {
+                        s.phase = Phase::Running { server: server.clone(), step: String::new(), game: false };
+                    }
+                    Report::Relay(ev) => {
+                        if let Phase::Running { game, step, .. } = &mut s.phase {
+                            match &ev {
+                                RelayEvent::Connected(_) => {
+                                    *game = true;
+                                    *step = "The game is connected".into();
+                                }
+                                RelayEvent::Closed(..) => {
+                                    *game = false;
+                                    *step = "Waiting for the game".into();
+                                }
+                                _ => {}
+                            }
+                        }
+                        s.log(ev.to_string());
+                    }
+                }
+                ctx.request_repaint();
+            }
+        });
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let r = core::play(opts, tx, stop_rx).await;
+            let mut s = shared.lock().unwrap();
+            match r {
+                Ok(()) => {
+                    s.phase = Phase::Idle;
+                    s.log("Stopped.");
+                }
+                Err(e) => {
+                    s.log(format!("Failed: {e}"));
+                    s.phase = Phase::Failed(e);
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(true);
+        }
+        if let Some(d) = &self.game_dir {
+            let _ = core::clear_launch(d);
+        }
+    }
+}
+
+fn server_row(ui: &mut egui::Ui, url: &str, e: &Entry, selected: bool) -> (bool, bool) {
+    let (mut clicked, mut remove) = (false, false);
+    let mut title = match &e.info {
+        Some(i) if !i.name.is_empty() => i.name.clone(),
+        _ => e.label.clone(),
+    };
+    if e.info.as_ref().is_some_and(|i| i.password) {
+        title.push_str("  🔒");
+    }
+    clicked |= ui.selectable_label(selected, RichText::new(title).strong()).on_hover_text(url).clicked();
+    match (&e.info, &e.error) {
+        (Some(i), _) => {
+            ui.label(if i.map.is_empty() { "-".to_string() } else { i.map.clone() });
+            ui.label(format!("{}/{}", i.players, i.max_players)).on_hover_text(i.player_names.join(", "));
+            ui.label(i.world_time.clone().unwrap_or_else(|| "-".into()));
+            match (i.free_trains, i.trains) {
+                (Some(f), Some(t)) => ui.label(format!("{f} of {t}")),
+                _ => ui.label("-"),
+            };
+            ui.label(e.ping.map(|p| format!("{p} ms")).unwrap_or_default());
+        }
+        (None, Some(err)) => {
+            ui.colored_label(RED, "unreachable").on_hover_text(err);
+            for _ in 0..4 {
+                ui.label("");
+            }
+        }
+        (None, None) => {
+            ui.weak(if e.busy { "asking..." } else { "" });
+            for _ in 0..4 {
+                ui.label("");
+            }
+        }
+    }
+    if e.saved {
+        remove = ui.small_button("x").on_hover_text("Remove from the list").clicked();
+    } else {
+        ui.label("");
+    }
+    (clicked, remove)
+}
+
+impl eframe::App for Launcher {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let phase = self.shared.lock().unwrap().phase.clone();
+        let busy = matches!(phase, Phase::Starting(_) | Phase::Running { .. });
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading("SubwaySim 2 Multiplayer");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.settings.name).desired_width(160.0));
+                    if r.lost_focus() {
+                        self.settings.name = self.settings.name.trim().chars().take(32).collect();
+                        self.settings.save();
+                    }
+                    ui.label("Your name:");
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("bottom").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                match &phase {
+                    Phase::Idle => {
+                        ui.label(if self.selected.is_some() { "Ready." } else { "Pick a server." });
+                    }
+                    Phase::Starting(step) => {
+                        ui.spinner();
+                        ui.label(format!("{step}..."));
+                    }
+                    Phase::Running { server, step, game } => {
+                        ui.colored_label(if *game { GREEN } else { Color32::LIGHT_YELLOW }, "●");
+                        ui.label(format!("{server}: {step}"));
+                    }
+                    Phase::Failed(e) => {
+                        ui.colored_label(RED, format!("Failed: {e}"));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let needs_password = self.selected.as_ref().is_some_and(|url| {
+                        self.shared.lock().unwrap().servers.get(url).and_then(|e| e.info.as_ref()).is_some_and(|i| i.password)
+                    });
+                    let mut password_ok = true;
+                    if busy {
+                        if ui.button(RichText::new("  Stop  ").size(16.0)).clicked() {
+                            self.stop();
+                        }
+                    } else {
+                        if needs_password {
+                            password_ok = self
+                                .selected
+                                .as_ref()
+                                .and_then(|u| self.settings.passwords.get(u))
+                                .is_some_and(|p| !p.is_empty());
+                        }
+                        let can = self.selected.is_some()
+                            && self.game_dir.is_some()
+                            && !self.settings.name.trim().is_empty()
+                            && password_ok;
+                        let play = ui
+                            .add_enabled(can, egui::Button::new(RichText::new("  Play  ").size(16.0).strong()))
+                            .on_hover_text("Install the server's mod, start the relay and the game; the game joins from its main menu");
+                        if play.clicked() {
+                            self.play();
+                        }
+                        if needs_password {
+                            if let Some(url) = self.selected.clone() {
+                                let pw = self.settings.passwords.entry(url).or_default();
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(pw).password(true).hint_text("password").desired_width(140.0),
+                                );
+                                if r.lost_focus() {
+                                    self.settings.save();
+                                }
+                                ui.label("Password:");
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("Log").default_open(false).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
+                    for line in &self.shared.lock().unwrap().log {
+                        ui.monospace(line);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Servers");
+                let scanning = self.shared.lock().unwrap().scanning;
+                if ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked() {
+                    self.refresh();
+                }
+                if scanning {
+                    ui.spinner();
+                    ui.weak("searching the LAN");
+                }
+            });
+            ui.separator();
+            let mut clicked = None;
+            let mut remove = None;
+            egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                egui::Grid::new("servers").num_columns(7).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                    for h in ["Server", "Map", "Players", "World time", "Free trains", "Ping", ""] {
+                        ui.weak(h);
+                    }
+                    ui.end_row();
+                    let s = self.shared.lock().unwrap();
+                    for (url, e) in &s.servers {
+                        let (c, r) = server_row(ui, url, e, self.selected.as_deref() == Some(url));
+                        if c {
+                            clicked = Some(url.clone());
+                        }
+                        if r {
+                            remove = Some(url.clone());
+                        }
+                        ui.end_row();
+                    }
+                    if s.servers.is_empty() {
+                        ui.weak("No servers yet: add one below.");
+                        ui.end_row();
+                    }
+                });
+            });
+            if let Some(url) = clicked {
+                if !busy {
+                    self.selected = Some(url);
+                }
+            }
+            if let Some(url) = remove {
+                if self.selected.as_deref() == Some(url.as_str()) && !busy {
+                    self.selected = None;
+                }
+                self.remove_server(&url);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Add server:");
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_address)
+                        .hint_text("host or host:port (ws://, wss://)")
+                        .desired_width(280.0),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Add").clicked() || enter {
+                    self.add_server();
+                }
+            });
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop();
+        self.settings.save();
+    }
+}

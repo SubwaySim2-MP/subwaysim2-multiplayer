@@ -1,0 +1,18 @@
+//! Dedicated server of SWS2_Multiplayer.
+//!
+//! - `mapdata`, `gamedata`, `maps`: the track network (map export) and the game's
+//!   stations, timetables and interlockings (SWS2_MultiplayerServerExport mod).
+//! - `config`: the config file (name, password, max players, repaints).
+//! - `world`: clock and AI traffic.
+//! - `avatars`: where the players are, passed on to the players near them.
+//! - `server`: players over UDP (the game, on the LAN) and WebSocket (through `mp-relay`).
+
+pub mod avatars;
+pub mod config;
+pub mod dates;
+pub mod gamedata;
+pub mod json;
+pub mod mapdata;
+pub mod maps;
+pub mod server;
+pub mod world;

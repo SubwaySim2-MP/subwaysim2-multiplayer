@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # the whole workspace incl. the launcher (egui) builds without extra system packages here
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # skip themselves here: the tests on real map data (data/ is not in git) and the
+      # protocol check against the mod (MP_MOD_DIR; the mod is not in this repository)
+      - run: cargo test --workspace --release
+
+  linux-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p mp-server -p mp-relay
+      - run: docker build -t mp-server .

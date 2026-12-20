@@ -1,0 +1,34 @@
+# Config file of mp-server. Copy it to mp-server.toml in the folder you start the server
+# from (or in its data folder), or pass --config <file>.
+# Command line options (--name, --map, --max-players) override the values here.
+
+# Shown in the launcher's server list and in the game.
+name = "My server"
+
+# The map, as the game names it: "Berlin", "Hamburg", or a mod's map as
+# "mods.<mod>.<map>" (the name without "mods.<mod>." or the level name work too). It needs
+# MP_Map_<map>.lua and MP_Data_<map>.lua from the SWS2_MultiplayerServerExport mod in the
+# data folder. Leave it out to run the only map the data folder has.
+map = "Berlin"
+
+# Players must enter it in the launcher (or pass mp-relay --password). Empty: open server.
+# With a password, the game on the server's own PC still joins without one; other PCs on
+# the LAN have to use the launcher too.
+password = ""
+
+# 1 to 255.
+max_players = 16
+
+# Repaints: for a train composition the timetables ask for, the compositions the server
+# spawns instead, with weights. In SubwaySim 2 a repaint is its own train composition
+# (a repaint mod's trainComposition). Names are content names as the game knows them;
+# a mod's content has the prefix "mods.<mod>.". Names with dots need quotes.
+#
+# The weights are relative: 3 and 1 mean 75 % and 25 %. List the composition itself to
+# keep it in the mix; leave it out to always get a repaint. Players without a repaint's mod
+# see the original composition. Export the map with the repaint mods installed, so the
+# server knows their lengths (it warns about repaints it does not know).
+#
+# [repaints."mods.UBahnSimBerlin_Gesamt.USB_H97_01_1x"]
+# "mods.UBahnSimBerlin_Gesamt.USB_H97_01_1x" = 3
+# "mods.MyRepaintMod.USB_H97_01_1x_SR" = 1

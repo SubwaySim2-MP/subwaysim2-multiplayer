@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["mp-proto", "mp-server", "mp-relay", "mp-launcher"]
+
+[workspace.package]
+version = "0.9.0"
+license = "AGPL-3.0-or-later"
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 3
+debug = false

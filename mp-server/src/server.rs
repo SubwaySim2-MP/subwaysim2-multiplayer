@@ -1,0 +1,1060 @@
+//! Players: discovery, join, heartbeat, reliable channel, player list, chat, train
+//! takeover.
+//!
+//! Transports:
+//! - UDP (default port 47820): the game itself, on the same LAN. The game broadcasts
+//!   DISCOVER to the server port and talks to the address that answers.
+//! - WebSocket (TCP, default port 47820): `mp-relay` on a player's PC. Every binary
+//!   message is exactly one datagram, length prefix included; the relay passes the game's
+//!   datagrams through untouched. One WebSocket connection per game.
+//!
+//! Both end up as the same peers here (`PeerAddr`); the protocol is the same, including
+//! the reliable channel (the relay's UDP leg to the game may still lose datagrams).
+//!
+//! Launcher queries: a WebSocket text message is a JSON request, answered with one JSON
+//! text message on the same connection (`{"type": "info"}`: server, map, players, world
+//! time, trains; `{"type": "mod"}`: the mod's Lua files the server was made for, see
+//! mp_proto::modfiles). A connection may use both kinds of messages.
+//!
+//! Password (config file): a WebSocket connection must log in first (`challenge` and
+//! `auth` requests, see mp_proto::auth) before the server takes its datagrams or hands
+//! out the mod; `info` stays open and says `"password": true`. A connection that sends
+//! datagrams without logging in gets `{"type": "error"}` and is closed. Over UDP only the
+//! game on the server's own PC gets through (its broadcast comes from one of this PC's
+//! addresses, not loopback); LAN players use the launcher.
+//!
+//! All state lives in one task: the socket tasks and the console send `Event`s to it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::io::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use mp_proto::modfiles::{self, ModFiles};
+use mp_proto::{decode, encode, msg, seq_diff, unframe, Data, Val, PROTOCOL_VERSION};
+use serde_json::{json, Value};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::avatars::{self, Avatars};
+use crate::world::traffic::State;
+use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
+
+pub const RESEND_INTERVAL: f64 = 0.25;
+pub const RELIABLE_WINDOW: i32 = 1024;
+pub const TIMEOUT: f64 = 10.0;
+pub const LOADING_TIMEOUT: f64 = 300.0; // a client loading the map sends nothing for a while
+pub const MAX_NAME_LENGTH: usize = 32;
+pub const MAX_CHAT_LENGTH: usize = 200;
+/// wrong passwords from one address before it has to wait AUTH_LOCK
+pub const AUTH_MAX_FAILURES: u32 = 5;
+pub const AUTH_LOCK: Duration = Duration::from_secs(60);
+const STEP: Duration = Duration::from_millis(50);
+const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | quit";
+
+pub fn log(text: impl AsRef<str>) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", text.as_ref());
+    let _ = out.flush();
+}
+
+pub fn sanitize(text: &str, max_length: usize) -> String {
+    text.chars().map(|c| if (c as u32) < 32 { ' ' } else { c }).take(max_length).collect()
+}
+
+/// Where a player is: a UDP address, or a WebSocket connection (through mp-relay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PeerAddr {
+    Udp(SocketAddr),
+    Ws(u64),
+}
+
+/// Something for the server task.
+pub enum Event {
+    /// a datagram (length prefix included) from a player
+    Datagram(PeerAddr, Vec<u8>),
+    WsOpen(u64, UnboundedSender<Message>, SocketAddr),
+    /// a launcher query (JSON)
+    WsText(u64, String),
+    WsClosed(u64),
+    Console(String),
+    Quit,
+}
+
+#[derive(Default)]
+struct Channel {
+    next_send: u16,
+    next_recv: u16,
+    pending: BTreeMap<u16, (u8, Data, Instant)>,
+    held: HashMap<u16, (u8, Data)>,
+}
+
+struct Peer {
+    addr: PeerAddr,
+    id: u16,
+    name: String,
+    nonce: i64,
+    last_recv: Instant,
+    rtt: i64,
+    loading: bool,
+}
+
+#[derive(Default, Debug)]
+struct Stats {
+    sent: u64,
+    received: u64,
+    resent: u64,
+    errors: u64,
+}
+
+pub struct Config {
+    pub name: String,
+    pub bind: String,
+    pub port: u16,
+    /// 0: no WebSocket listener
+    pub ws_port: u16,
+    pub max_players: usize,
+    pub map_name: String,
+    /// the mod's Lua files for launchers (empty: none)
+    pub mod_files: ModFiles,
+    /// players must log in with it (None: open server)
+    pub password: Option<String>,
+}
+
+/// Login state of a WebSocket connection (servers with a password).
+#[derive(Default)]
+struct WsAuth {
+    /// the challenge sent, until it is answered
+    nonce: Option<String>,
+    ok: bool,
+}
+
+pub struct Server {
+    cfg: Config,
+    udp: Arc<UdpSocket>,
+    ws: HashMap<u64, (UnboundedSender<Message>, SocketAddr)>,
+    ws_auth: HashMap<u64, WsAuth>,
+    /// wrong passwords by address: (count, last)
+    auth_failures: HashMap<IpAddr, (u32, Instant)>,
+    /// UDP senders turned away (password; logged once each)
+    udp_refused: HashSet<SocketAddr>,
+    /// this PC's addresses (password: the only UDP senders let in), and when last read
+    own_addresses: (HashSet<IpAddr>, Option<Instant>),
+    peers: HashMap<PeerAddr, Peer>,
+    channels: HashMap<PeerAddr, Channel>,
+    next_player_id: u16,
+    stats: Stats,
+    pub world: Option<World>,
+    /// the players' avatars (v13)
+    avatars: Avatars,
+    /// when the last AVATARS batch went out
+    avatars_flushed: Instant,
+    running: bool,
+    /// PONG serverTime counts from here
+    start: Instant,
+}
+
+fn now_ms(start: Instant) -> i64 {
+    (start.elapsed().as_millis() as u64 & 0xFFFF_FFFF) as i64
+}
+
+impl Server {
+    fn describe(&self, addr: PeerAddr) -> String {
+        match addr {
+            PeerAddr::Udp(a) => a.to_string(),
+            PeerAddr::Ws(id) => match self.ws.get(&id) {
+                Some((_, a)) => format!("{a} (WebSocket {id})"),
+                None => format!("WebSocket {id}"),
+            },
+        }
+    }
+
+    // -- sending ---------------------------------------------------------------------------
+
+    fn send_raw(&mut self, addr: PeerAddr, datagram: &[u8]) {
+        let result = match addr {
+            PeerAddr::Udp(a) => self.udp.try_send_to(datagram, a).map(|_| ()).map_err(|e| e.to_string()),
+            PeerAddr::Ws(id) => match self.ws.get(&id) {
+                Some((tx, _)) => tx.send(Message::Binary(datagram.to_vec().into())).map_err(|_| "connection closed".to_string()),
+                None => Err("connection closed".into()),
+            },
+        };
+        match result {
+            Ok(()) => self.stats.sent += 1,
+            Err(e) => {
+                self.stats.errors += 1;
+                if self.stats.errors <= 20 {
+                    log(format!("Sending to {} failed: {e}", self.describe(addr)));
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, addr: PeerAddr, t: u8, data: &Data) {
+        match encode(t, data, None) {
+            Ok(d) => self.send_raw(addr, &d),
+            Err(e) => log(format!("Cannot encode {}: {e}", mp_proto::name(t))),
+        }
+    }
+
+    fn send_reliable(&mut self, addr: PeerAddr, t: u8, data: Data) {
+        let channel = self.channels.entry(addr).or_default();
+        let seq = channel.next_send;
+        channel.next_send = seq.wrapping_add(1);
+        let encoded = encode(t, &data, Some(seq));
+        channel.pending.insert(seq, (t, data, Instant::now()));
+        match encoded {
+            Ok(d) => self.send_raw(addr, &d),
+            Err(e) => log(format!("Cannot encode {}: {e}", mp_proto::name(t))),
+        }
+    }
+
+    fn peer_addrs(&self) -> Vec<PeerAddr> {
+        let mut v: Vec<PeerAddr> = self.peers.keys().copied().collect();
+        v.sort();
+        v
+    }
+
+    /// Unreliable message to every joined player.
+    fn broadcast(&mut self, t: u8, data: &Data) {
+        let Ok(d) = encode(t, data, None) else { return };
+        for addr in self.peer_addrs() {
+            self.send_raw(addr, &d);
+        }
+    }
+
+    fn broadcast_reliable(&mut self, t: u8, data: &Data) {
+        for addr in self.peer_addrs() {
+            self.send_reliable(addr, t, data.clone());
+        }
+    }
+
+    fn send_world(&mut self, out: Vec<Out>) {
+        for o in out {
+            if let Some(ids) = &o.to {
+                // only to these players
+                let addrs: Vec<PeerAddr> =
+                    self.peer_addrs().into_iter().filter(|a| self.peers.get(a).is_some_and(|p| ids.contains(&p.id))).collect();
+                for addr in addrs {
+                    if o.reliable {
+                        self.send_reliable(addr, o.t, o.data.clone());
+                    } else {
+                        self.send(addr, o.t, &o.data);
+                    }
+                }
+            } else if o.reliable {
+                self.broadcast_reliable(o.t, &o.data);
+            } else {
+                self.broadcast(o.t, &o.data);
+            }
+        }
+    }
+
+    fn world_log(&mut self) {
+        if let Some(w) = self.world.as_mut() {
+            for line in w.take_log() {
+                log(line);
+            }
+        }
+    }
+
+    // -- receiving -------------------------------------------------------------------------
+
+    /// With a password: may this sender's datagrams through? (Closes a WebSocket
+    /// connection that did not log in.)
+    fn admitted(&mut self, addr: PeerAddr) -> bool {
+        if self.cfg.password.is_none() {
+            return true;
+        }
+        match addr {
+            PeerAddr::Udp(a) => {
+                if a.ip().is_loopback() || self.own_address(a.ip()) {
+                    return true;
+                }
+                if self.udp_refused.insert(a) {
+                    log(format!("Ignoring UDP from {a}: the server has a password, players connect with the launcher"));
+                }
+                false
+            }
+            PeerAddr::Ws(id) => {
+                if self.ws_auth.get(&id).is_some_and(|a| a.ok) {
+                    return true;
+                }
+                if let Some((tx, a)) = self.ws.remove(&id) {
+                    let error = json!({"type": "error", "error": "this server needs a password"});
+                    let _ = tx.send(Message::Text(error.to_string().into()));
+                    log(format!("Closed WebSocket {id} from {a}: game traffic without logging in"));
+                }
+                false
+            }
+        }
+    }
+
+    /// Is `ip` one of this PC's addresses? (Read again at most every 5 s: VPN, DHCP.)
+    fn own_address(&mut self, ip: IpAddr) -> bool {
+        let (set, read) = &mut self.own_addresses;
+        if set.contains(&ip) {
+            return true;
+        }
+        if read.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            *set = if_addrs::get_if_addrs().map(|v| v.into_iter().map(|i| i.ip()).collect()).unwrap_or_default();
+            *read = Some(Instant::now());
+        }
+        set.contains(&ip)
+    }
+
+    fn on_datagram(&mut self, addr: PeerAddr, datagram: &[u8]) {
+        if !self.admitted(addr) {
+            return;
+        }
+        let decoded = unframe(datagram).and_then(decode);
+        let (t, seq, data) = match decoded {
+            Ok(v) => v,
+            Err(e) => {
+                self.stats.errors += 1;
+                if self.stats.errors <= 20 {
+                    log(format!("Bad packet from {}: {e}", self.describe(addr)));
+                }
+                return;
+            }
+        };
+        self.stats.received += 1;
+        if let Some(peer) = self.peers.get_mut(&addr) {
+            peer.last_recv = Instant::now();
+        }
+        if let Some(seq) = seq {
+            self.on_reliable(addr, seq, t, data);
+        } else if t == msg::ACK {
+            if let Some(ch) = self.channels.get_mut(&addr) {
+                ch.pending.remove(&(data.int("seq") as u16));
+            }
+        } else {
+            self.on_message(addr, t, data);
+        }
+    }
+
+    fn on_reliable(&mut self, addr: PeerAddr, seq: u16, t: u8, data: Data) {
+        self.send(addr, msg::ACK, &Data::new().with("seq", seq)); // also for duplicates: the first ack may be lost
+        if !self.peers.contains_key(&addr) {
+            return; // not joined: no reliable traffic
+        }
+        let channel = self.channels.entry(addr).or_default();
+        let diff = seq_diff(seq, channel.next_recv);
+        if !(0..=RELIABLE_WINDOW).contains(&diff) {
+            return;
+        }
+        channel.held.insert(seq, (t, data));
+        loop {
+            let Some(channel) = self.channels.get_mut(&addr) else { return };
+            let Some((t, data)) = channel.held.remove(&channel.next_recv) else { return };
+            channel.next_recv = channel.next_recv.wrapping_add(1);
+            self.on_reliable_message(addr, t, data);
+        }
+    }
+
+    fn on_message(&mut self, addr: PeerAddr, t: u8, data: Data) {
+        match t {
+            msg::DISCOVER => {
+                let info = Data::new()
+                    .with("nonce", data.int("nonce"))
+                    .with("version", PROTOCOL_VERSION)
+                    .with("serverName", &self.cfg.name)
+                    .with("mapName", &self.cfg.map_name)
+                    .with("players", self.peers.len())
+                    .with("maxPlayers", self.cfg.max_players);
+                self.send(addr, msg::SERVER_INFO, &info);
+            }
+            msg::JOIN_REQUEST => self.on_join_request(addr, data),
+            msg::PING => {
+                if let Some(peer) = self.peers.get_mut(&addr) {
+                    peer.rtt = data.int("rtt");
+                    let pong = Data::new()
+                        .with("seq", data.int("seq"))
+                        .with("clientTime", data.int("clientTime"))
+                        .with("serverTime", now_ms(self.start));
+                    self.send(addr, msg::PONG, &pong);
+                }
+            }
+            msg::LEAVE => {
+                if self.peers.contains_key(&addr) {
+                    self.remove_peer(addr, "left", false);
+                }
+            }
+            msg::PLAYER_TRAIN => {
+                if let (Some(peer), Some(world)) = (self.peers.get(&addr), self.world.as_mut()) {
+                    world.player_report(peer.id, &data);
+                }
+            }
+            msg::PLAYER_AVATAR => {
+                if let Some(peer) = self.peers.get(&addr) {
+                    self.avatars.report(peer.id, &data);
+                }
+            }
+            msg::PLAYER_DOORS => {
+                if let (Some(peer), Some(world)) = (self.peers.get(&addr), self.world.as_mut()) {
+                    let out = world.player_doors(peer.id, &data);
+                    self.send_world(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn send_accept(&mut self, addr: PeerAddr) {
+        let Some(peer) = self.peers.get(&addr) else { return };
+        let world_time = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) & 0xFFFF_FFFF;
+        let d = Data::new()
+            .with("nonce", peer.nonce)
+            .with("playerId", peer.id)
+            .with("serverName", &self.cfg.name)
+            .with("mapName", &self.cfg.map_name)
+            .with("worldTime", world_time as i64);
+        self.send(addr, msg::JOIN_ACCEPT, &d);
+    }
+
+    fn on_join_request(&mut self, addr: PeerAddr, data: Data) {
+        let nonce = data.int("nonce");
+        if self.peers.get(&addr).is_some_and(|p| p.nonce == nonce) {
+            self.send_accept(addr); // repeated request: the accept got lost
+            return;
+        }
+        let reject = |s: &mut Self, reason: String| {
+            s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
+            log(format!("Rejected join from {}: {reason}", s.describe(addr)));
+        };
+        let version = data.int("version");
+        if version != PROTOCOL_VERSION as i64 {
+            reject(self, format!("Protocol version {version}, server has {PROTOCOL_VERSION}"));
+            return;
+        }
+        if self.peers.contains_key(&addr) {
+            self.remove_peer(addr, "reconnecting", true);
+        }
+        if self.peers.len() >= self.cfg.max_players {
+            reject(self, "Server is full".into());
+            return;
+        }
+        let map = data.str("mapName");
+        if !self.cfg.map_name.is_empty() && map != self.cfg.map_name {
+            log(format!(
+                "Join from {} with map '{map}', server map is '{}' (allowed until M1)",
+                self.describe(addr),
+                self.cfg.map_name
+            ));
+        }
+        let id = self.next_player_id;
+        self.next_player_id = self.next_player_id.wrapping_add(1).max(1);
+        let peer = Peer {
+            addr,
+            id,
+            name: sanitize(data.str("playerName"), MAX_NAME_LENGTH),
+            nonce,
+            last_recv: Instant::now(),
+            rtt: 0,
+            loading: false,
+        };
+        let name = peer.name.clone();
+        self.peers.insert(addr, peer);
+        self.channels.insert(addr, Channel::default());
+        self.send_accept(addr);
+        log(format!("{name} joined from {} (player {id}).", self.describe(addr)));
+        self.send_player_list();
+        for look in self.avatars.looks_for(id) {
+            self.send_reliable(addr, msg::PLAYER_LOOK, look);
+        }
+        if let Some(world) = self.world.as_ref() {
+            for o in world.welcome() {
+                if o.reliable {
+                    self.send_reliable(addr, o.t, o.data);
+                } else {
+                    self.send(addr, o.t, &o.data);
+                }
+            }
+        }
+    }
+
+    fn on_reliable_message(&mut self, addr: PeerAddr, t: u8, data: Data) {
+        let Some(peer) = self.peers.get_mut(&addr) else { return };
+        let (pid, pname) = (peer.id, peer.name.clone());
+        match t {
+            msg::CHAT => {
+                let text = sanitize(data.str("text"), MAX_CHAT_LENGTH);
+                log(format!("[chat] {pname}: {text}"));
+                for other in self.peer_addrs() {
+                    if other != addr {
+                        self.send_reliable(other, msg::CHAT, Data::new().with("fromId", pid).with("text", &text));
+                    }
+                }
+            }
+            msg::PLAYER_STATE => {
+                peer.loading = data.int("state") == 1;
+                log(format!("{pname} is {}", if peer.loading { "loading the map" } else { "playing" }));
+            }
+            msg::TAKEOVER_REQUEST => {
+                let train_id = data.int("trainId") as u16;
+                let (ok, reason, out) = match self.world.as_mut() {
+                    None => (false, "the server runs no trains".to_string(), vec![]),
+                    Some(w) => w.request_takeover(pid, train_id),
+                };
+                self.world_log();
+                self.send_reliable(
+                    addr,
+                    msg::TAKEOVER_REPLY,
+                    Data::new().with("trainId", train_id).with("ok", ok as i64).with("reason", &reason),
+                );
+                self.send_world(out);
+                log(if ok {
+                    format!("{pname} takes over train {train_id}")
+                } else {
+                    format!("{pname} may not take over train {train_id}: {reason}")
+                });
+            }
+            msg::PLAYER_VEHICLE => {
+                if let Some(w) = self.world.as_mut() {
+                    let out = w.player_vehicle(pid, &data);
+                    self.send_world(out);
+                }
+            }
+            msg::INTEREST => {
+                if let Some(w) = self.world.as_mut() {
+                    let out = w.player_interest(pid, &data);
+                    self.send_world(out);
+                }
+            }
+            msg::PLAYER_LOOK => {
+                if let Some(look) = self.avatars.look(pid, &data) {
+                    log(format!("{pname} appears as {}", look.str("character")));
+                    for other in self.peer_addrs() {
+                        if other != addr {
+                            self.send_reliable(other, msg::PLAYER_LOOK, look.clone());
+                        }
+                    }
+                }
+            }
+            msg::HANDBACK => {
+                let train_id = data.int("trainId") as u16;
+                if let Some(w) = self.world.as_mut() {
+                    let (ok, out) = w.hand_back(Some(pid), train_id);
+                    self.world_log();
+                    self.send_world(out);
+                    if ok {
+                        log(format!("{pname} handed train {train_id} back"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // -- peers -----------------------------------------------------------------------------
+
+    fn remove_peer(&mut self, addr: PeerAddr, reason: &str, silent: bool) {
+        let peer = self.peers.remove(&addr);
+        self.channels.remove(&addr);
+        let Some(peer) = peer else { return };
+        self.avatars.player_left(peer.id); // the clients remove it with the player list
+        if let Some(w) = self.world.as_mut() {
+            let out = w.player_left(peer.id); // its train goes back to the AI
+            self.world_log();
+            self.send_world(out);
+        }
+        if !silent {
+            log(format!("{} {reason}.", peer.name));
+            self.send_player_list();
+        }
+    }
+
+    fn player_list(&self) -> Vec<Data> {
+        let mut peers: Vec<&Peer> = self.peers.values().collect();
+        peers.sort_by_key(|p| p.id);
+        peers.iter().map(|p| Data::new().with("id", p.id).with("name", &p.name).with("rtt", p.rtt)).collect()
+    }
+
+    fn send_player_list(&mut self) {
+        let d = Data::new().with("players", Val::List(self.player_list()));
+        self.broadcast_reliable(msg::PLAYER_LIST, &d);
+    }
+
+    /// Chat message from the server (id 0).
+    fn say(&mut self, text: &str) {
+        let text = sanitize(text, MAX_CHAT_LENGTH);
+        self.broadcast_reliable(msg::CHAT, &Data::new().with("fromId", 0).with("text", &text));
+    }
+
+    // -- tick ------------------------------------------------------------------------------
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(w) = self.world.as_mut() {
+            if let Some(out) = w.update(now) {
+                self.world_log();
+                self.send_world(out);
+            }
+        }
+        if now.duration_since(self.avatars_flushed).as_secs_f64() >= avatars::FLUSH_INTERVAL {
+            self.avatars_flushed = now;
+            self.flush_avatars();
+        }
+        let timed_out: Vec<PeerAddr> = self
+            .peers
+            .values()
+            .filter(|p| now.duration_since(p.last_recv).as_secs_f64() > if p.loading { LOADING_TIMEOUT } else { TIMEOUT })
+            .map(|p| p.addr)
+            .collect();
+        for addr in timed_out {
+            self.remove_peer(addr, "timed out", false);
+        }
+        let mut resend: Vec<(PeerAddr, Vec<u8>)> = Vec::new();
+        for (addr, ch) in self.channels.iter_mut() {
+            for (seq, m) in ch.pending.iter_mut() {
+                if now.duration_since(m.2).as_secs_f64() >= RESEND_INTERVAL {
+                    m.2 = now;
+                    if let Ok(d) = encode(m.0, &m.1, Some(*seq)) {
+                        resend.push((*addr, d));
+                    }
+                }
+            }
+        }
+        for (addr, d) in resend {
+            self.stats.resent += 1;
+            self.send_raw(addr, &d);
+        }
+    }
+
+    /// The avatars that changed, to the players near them (AVATARS).
+    fn flush_avatars(&mut self) {
+        let by_id: HashMap<u16, PeerAddr> = self.peers.values().map(|p| (p.id, p.addr)).collect();
+        let mut ids: Vec<u16> = by_id.keys().copied().collect();
+        ids.sort();
+        for (to, data) in self.avatars.flush(&ids) {
+            if let Some(addr) = by_id.get(&to).copied() {
+                self.send(addr, msg::AVATARS, &data);
+            }
+        }
+    }
+
+    pub fn status(&self) -> String {
+        let ws = if self.cfg.ws_port == 0 { "no WebSocket".to_string() } else { format!("WebSocket {}", self.cfg.ws_port) };
+        let mut lines = vec![format!(
+            "Server '{}' on UDP {}, {ws}, map '{}', {}/{} players, packets sent {}, received {}, resent {}, errors {}",
+            self.cfg.name,
+            self.cfg.port,
+            if self.cfg.map_name.is_empty() { "-" } else { &self.cfg.map_name },
+            self.peers.len(),
+            self.cfg.max_players,
+            self.stats.sent,
+            self.stats.received,
+            self.stats.resent,
+            self.stats.errors
+        )];
+        if let Some(w) = &self.world {
+            lines.push(w.status());
+        }
+        lines.push(format!("Avatars: {} placed", self.avatars.count()));
+        let mut peers: Vec<&Peer> = self.peers.values().collect();
+        peers.sort_by_key(|p| p.id);
+        for p in peers {
+            let pending = self.channels.get(&p.addr).map(|c| c.pending.len()).unwrap_or(0);
+            lines.push(format!(
+                "  {:3} {:20} {}  rtt {} ms, {pending} unacked{}",
+                p.id,
+                p.name,
+                self.describe(p.addr),
+                p.rtt,
+                if p.loading { ", loading" } else { "" }
+            ));
+        }
+        lines.join("\n")
+    }
+
+    fn console(&mut self, line: &str) {
+        let line = line.trim();
+        let (cmd, arg) = match line.split_once(' ') {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+        match cmd {
+            "say" if !arg.is_empty() => {
+                self.say(arg);
+                log(format!("[chat] Server: {arg}"));
+            }
+            "players" | "status" => log(self.status()),
+            "trains" if self.world.is_some() => {
+                let w = self.world.as_ref().unwrap();
+                log(format!("{}\n{}", w.status(), w.train_list()));
+            }
+            "time" if self.world.is_some() => log(self.world.as_ref().unwrap().status()),
+            "timescale" if self.world.is_some() && !arg.is_empty() => match arg.parse::<f64>() {
+                Ok(v) if v.is_finite() => {
+                    let c = self.world.as_mut().unwrap().clock_mut();
+                    c.timescale = v.clamp(0.0, 60.0);
+                    log(format!("Time scale x{}", fmt_g(c.timescale)));
+                }
+                _ => log("timescale <factor>, e.g. timescale 10"),
+            },
+            "weather" if self.world.is_some() => match weather_preset(arg).filter(|_| !arg.is_empty()) {
+                None => log(format!(
+                    "Weather {}; weather <preset>: {}",
+                    weather_name(self.world.as_ref().unwrap().weather),
+                    weather_names()
+                )),
+                Some(p) => {
+                    let out = self.world.as_mut().unwrap().set_weather(p);
+                    self.send_world(out);
+                    log(format!("Weather now {}", weather_name(p)));
+                }
+            },
+            "quit" | "exit" | "stop" => self.running = false,
+            "" => {}
+            _ => log(HELP),
+        }
+    }
+
+    // -- launcher queries -------------------------------------------------------------------
+
+    /// Server, world and players for a server browser.
+    pub fn info(&self) -> Value {
+        let mut players: Vec<&Peer> = self.peers.values().collect();
+        players.sort_by_key(|p| p.id);
+        let mut v = json!({
+            "type": "info",
+            "name": self.cfg.name,
+            "map": self.cfg.map_name,
+            "protocol": PROTOCOL_VERSION,
+            "mod": if self.cfg.mod_files.is_empty() { String::new() } else { modfiles::version(&self.cfg.mod_files) },
+            "players": players.len(),
+            "maxPlayers": self.cfg.max_players,
+            "playerNames": players.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            "password": self.cfg.password.is_some(),
+        });
+        if let Some(w) = &self.world {
+            let t = &w.traffic;
+            let visible = t.trains.values().filter(|tr| !tr.is_hidden());
+            let (mut trains, mut free, mut driven) = (0, 0, 0);
+            for tr in visible {
+                trains += 1;
+                if tr.driver.is_some() {
+                    driven += 1;
+                } else if tr.state == State::Dwell {
+                    free += 1;
+                }
+            }
+            let c = w.clock();
+            let m = c.minute_of_day();
+            v["worldTime"] = json!(format!(
+                "{} {:02}:{:02}",
+                crate::dates::iso(c.unix_day()),
+                (m / 60.0).floor() as i64,
+                (m % 60.0).floor() as i64
+            ));
+            v["timescale"] = json!(c.timescale);
+            v["weather"] = json!(weather_name(w.weather));
+            v["trains"] = json!(trains);
+            v["freeTrains"] = json!(free);
+            v["drivenTrains"] = json!(driven);
+        }
+        v
+    }
+
+    fn logged_in(&self, id: u64) -> bool {
+        self.cfg.password.is_none() || self.ws_auth.get(&id).is_some_and(|a| a.ok)
+    }
+
+    fn on_auth(&mut self, id: u64, request: &Value) -> Value {
+        let Some(password) = self.cfg.password.clone() else {
+            return json!({"type": "auth", "ok": true}); // open server: nothing to check
+        };
+        let Some(ip) = self.ws.get(&id).map(|(_, a)| a.ip()) else {
+            return json!({"type": "auth", "ok": false, "error": "connection closed"});
+        };
+        if let Some((n, last)) = self.auth_failures.get(&ip) {
+            if *n >= AUTH_MAX_FAILURES && last.elapsed() < AUTH_LOCK {
+                return json!({"type": "auth", "ok": false, "error": "too many wrong passwords: wait a minute"});
+            }
+        }
+        let auth = self.ws_auth.entry(id).or_default();
+        let (Some(nonce), Some(proof)) = (auth.nonce.take(), request.get("proof").and_then(Value::as_str)) else {
+            return json!({"type": "auth", "ok": false, "error": "ask for a challenge first"});
+        };
+        if mp_proto::auth::verify(&password, &nonce, proof) {
+            auth.ok = true;
+            self.auth_failures.remove(&ip);
+            log(format!("WebSocket {id} from {ip} logged in"));
+            json!({"type": "auth", "ok": true})
+        } else {
+            let entry = self.auth_failures.entry(ip).or_insert((0, Instant::now()));
+            if entry.1.elapsed() >= AUTH_LOCK {
+                entry.0 = 0;
+            }
+            entry.0 += 1;
+            entry.1 = Instant::now();
+            log(format!("WebSocket {id} from {ip}: wrong password ({} in a row)", entry.0));
+            json!({"type": "auth", "ok": false, "error": "wrong password"})
+        }
+    }
+
+    fn on_query(&mut self, id: u64, text: &str) {
+        let request: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let answer = match request.get("type").and_then(Value::as_str) {
+            Some("info") => self.info(),
+            Some("challenge") => {
+                use rand::Rng as _;
+                let nonce = mp_proto::auth::nonce_from(&rand::thread_rng().gen::<[u8; 32]>());
+                self.ws_auth.entry(id).or_default().nonce = Some(nonce.clone());
+                json!({"type": "challenge", "nonce": nonce})
+            }
+            Some("auth") => self.on_auth(id, &request),
+            Some("mod") if !self.logged_in(id) => json!({"type": "error", "error": "this server needs a password"}),
+            Some("mod") => json!({
+                "type": "mod",
+                "version": if self.cfg.mod_files.is_empty() { String::new() } else { modfiles::version(&self.cfg.mod_files) },
+                "files": self.cfg.mod_files,
+            }),
+            _ => json!({"type": "error", "error": "unknown request"}),
+        };
+        if let Some((tx, _)) = self.ws.get(&id) {
+            let _ = tx.send(Message::Text(answer.to_string().into()));
+        }
+    }
+
+    fn stop(&mut self) {
+        for addr in self.peer_addrs() {
+            self.send(addr, msg::LEAVE, &Data::new());
+        }
+        self.peers.clear();
+        self.channels.clear();
+        log("Server stopped.");
+    }
+}
+
+/// Open the sockets and run until `quit` or Ctrl+C (SIGTERM on Unix).
+pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
+    let addr = format!("{}:{}", cfg.bind, cfg.port);
+    let udp = UdpSocket::bind(&addr).await.map_err(|e| format!("Could not open UDP port {}: {e}", cfg.port))?;
+    let _ = udp.set_broadcast(true);
+    let udp = Arc::new(udp);
+    let (tx, rx) = mpsc::unbounded_channel::<Event>();
+
+    log(format!(
+        "Server '{}' listening on UDP {addr} (protocol {PROTOCOL_VERSION}, max {} players{})",
+        cfg.name,
+        cfg.max_players,
+        if cfg.password.is_some() { ", password: players log in through the launcher or mp-relay --password" } else { "" }
+    ));
+    if cfg.ws_port != 0 {
+        let ws_addr = format!("{}:{}", cfg.bind, cfg.ws_port);
+        let listener = TcpListener::bind(&ws_addr)
+            .await
+            .map_err(|e| format!("Could not open WebSocket port {}: {e}", cfg.ws_port))?;
+        log(format!("WebSocket (mp-relay, launcher) on ws://{ws_addr}"));
+        if cfg.mod_files.is_empty() {
+            log("No mod files (--mod-dir): launchers cannot install the mod from this server.");
+        } else {
+            log(format!(
+                "Mod for launchers: {} files, version {}",
+                cfg.mod_files.len(),
+                modfiles::version(&cfg.mod_files)
+            ));
+        }
+        tokio::spawn(accept_ws(listener, tx.clone()));
+    }
+    tokio::spawn(recv_udp(udp.clone(), tx.clone()));
+    spawn_console(tx.clone());
+    tokio::spawn(signals(tx.clone()));
+
+    let mut server = Server {
+        cfg,
+        udp,
+        ws: HashMap::new(),
+        ws_auth: HashMap::new(),
+        auth_failures: HashMap::new(),
+        udp_refused: HashSet::new(),
+        own_addresses: (HashSet::new(), None),
+        peers: HashMap::new(),
+        channels: HashMap::new(),
+        next_player_id: 1,
+        stats: Stats::default(),
+        world,
+        avatars: Avatars::default(),
+        avatars_flushed: Instant::now(),
+        running: true,
+        start: Instant::now(),
+    };
+    server.world_log();
+    log(HELP);
+    run(&mut server, rx).await;
+    server.stop();
+    Ok(())
+}
+
+async fn run(server: &mut Server, mut rx: UnboundedReceiver<Event>) {
+    let mut interval = tokio::time::interval(STEP);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while server.running {
+        tokio::select! {
+            ev = rx.recv() => {
+                let Some(ev) = ev else { break };
+                handle(server, ev);
+                // everything that is there, then tick
+                while let Ok(ev) = rx.try_recv() {
+                    handle(server, ev);
+                }
+            }
+            _ = interval.tick() => server.tick(),
+        }
+    }
+}
+
+fn handle(server: &mut Server, ev: Event) {
+    match ev {
+        Event::Datagram(addr, d) => server.on_datagram(addr, &d),
+        Event::WsOpen(id, tx, addr) => {
+            server.ws.insert(id, (tx, addr));
+        }
+        Event::WsClosed(id) => {
+            let addr = PeerAddr::Ws(id);
+            if server.peers.contains_key(&addr) {
+                server.remove_peer(addr, "disconnected", false);
+            }
+            server.channels.remove(&addr);
+            server.ws.remove(&id);
+            server.ws_auth.remove(&id);
+        }
+        Event::WsText(id, text) => server.on_query(id, &text),
+        Event::Console(line) => server.console(&line),
+        Event::Quit => server.running = false,
+    }
+}
+
+async fn recv_udp(udp: Arc<UdpSocket>, tx: UnboundedSender<Event>) {
+    let mut buf = vec![0u8; 65536];
+    loop {
+        match udp.recv_from(&mut buf).await {
+            Ok((n, addr)) => {
+                if tx.send(Event::Datagram(PeerAddr::Udp(addr), buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            // Windows: ICMP "port unreachable" of a gone client shows up as a recv error
+            Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    }
+}
+
+async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>) {
+    let mut next_id: u64 = 1;
+    loop {
+        let (stream, addr) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                log(format!("WebSocket accept failed: {e}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let id = next_id;
+        next_id += 1;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = stream.set_nodelay(true);
+            let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(stream)).await {
+                Ok(Ok(ws)) => ws,
+                Ok(Err(e)) => {
+                    log(format!("WebSocket handshake with {addr} failed: {e}"));
+                    return;
+                }
+                Err(_) => return,
+            };
+            let (mut sink, mut stream) = ws.split();
+            let (otx, mut orx) = mpsc::unbounded_channel::<Message>();
+            if tx.send(Event::WsOpen(id, otx, addr)).is_err() {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    m = stream.next() => match m {
+                        Some(Ok(Message::Binary(b))) => {
+                            if tx.send(Event::Datagram(PeerAddr::Ws(id), b.to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Text(t))) => {
+                            if tx.send(Event::WsText(id, t.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {} // ping/pong handled by tungstenite
+                    },
+                    o = orx.recv() => match o {
+                        Some(m) => {
+                            if sink.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+            let _ = sink.close().await;
+            let _ = tx.send(Event::WsClosed(id));
+        });
+    }
+}
+
+/// Console commands from stdin (a thread; ends quietly when there is no stdin, as under
+/// systemd or docker).
+fn spawn_console(tx: UnboundedSender<Event>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if tx.send(Event::Console(line.clone())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn signals(tx: UnboundedSender<Event>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = tx.send(Event::Quit);
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    let _ = tx.send(Event::Quit);
+}
+
+impl fmt::Display for PeerAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerAddr::Udp(a) => write!(f, "{a}"),
+            PeerAddr::Ws(id) => write!(f, "WebSocket {id}"),
+        }
+    }
+}

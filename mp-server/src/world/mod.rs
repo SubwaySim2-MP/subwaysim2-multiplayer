@@ -1,0 +1,348 @@
+//! The world a server hosts: clock and AI traffic, plus what clients need to know about it.
+//!
+//! The world sends nothing itself: update(), welcome() and the player calls return the
+//! messages for the server to send (`Out`).
+
+pub mod clock;
+pub mod relay;
+pub mod routing;
+pub mod selfblock;
+pub mod signalspeed;
+pub mod traffic;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use mp_proto::{msg, Data, Val};
+
+use crate::gamedata::GameData;
+use crate::mapdata::MapData;
+use clock::WorldClock;
+use relay::Relay;
+use traffic::{Doors, Traffic};
+
+pub const TICK: f64 = 0.2; // s real time between simulation updates and state messages
+pub const MAX_SUBSTEP: f64 = 0.5; // s simulated per traffic step
+pub const CLOCK_INTERVAL: f64 = 1.0; // s real time between WORLD_CLOCK messages
+pub const DOORS_INTERVAL: f64 = 1.0; // s real time between repeats of the player trains' doors
+pub const STATES_PER_MESSAGE: usize = 100; // trains per TRAIN_STATES datagram (list count is a u8)
+
+/// The game's EWeatherPreset (Environment.lua)
+pub const WEATHER_PRESETS: &[(&str, u8)] = &[
+    ("ClearSky", 1),
+    ("PartlyCloudy", 2),
+    ("Cloudy", 3),
+    ("Overcast", 4),
+    ("Foggy", 5),
+    ("LightRain", 6),
+    ("HeavyRain", 7),
+    ("Thunderstorm", 8),
+    ("LightSnow", 9),
+    ("HeavySnow", 10),
+    ("Blizzard", 11),
+    ("SaharaSand", 12),
+];
+
+/// Preset number from a name (case ignored) or a number; None if unknown.
+pub fn weather_preset(text: &str) -> Option<u8> {
+    let text = text.trim();
+    if let Ok(n) = text.parse::<u8>() {
+        return WEATHER_PRESETS.iter().any(|p| p.1 == n).then_some(n);
+    }
+    WEATHER_PRESETS.iter().find(|p| p.0.eq_ignore_ascii_case(text)).map(|p| p.1)
+}
+
+pub fn weather_name(preset: u8) -> String {
+    WEATHER_PRESETS.iter().find(|p| p.1 == preset).map(|p| p.0.to_string()).unwrap_or_else(|| preset.to_string())
+}
+
+pub fn weather_names() -> String {
+    WEATHER_PRESETS.iter().map(|p| p.0).collect::<Vec<_>>().join(", ")
+}
+
+/// A message for the clients.
+#[derive(Debug, Clone)]
+pub struct Out {
+    pub t: u8,
+    pub data: Data,
+    pub reliable: bool,
+    /// only to these players (None: everyone)
+    pub to: Option<Vec<u16>>,
+}
+
+impl Out {
+    fn reliable(t: u8, data: Data) -> Self {
+        Out { t, data, reliable: true, to: None }
+    }
+    fn unreliable(t: u8, data: Data) -> Self {
+        Out { t, data, reliable: false, to: None }
+    }
+    fn reliable_to(t: u8, data: Data, to: Vec<u16>) -> Self {
+        Out { t, data, reliable: true, to: Some(to) }
+    }
+}
+
+pub struct World {
+    pub traffic: Traffic,
+    pub weather: u8,
+    last: Option<Instant>,
+    next_clock: Option<Instant>,
+    server_start: Instant,
+    /// doors, lights and cabs of player trains (doors repeated every DOORS_INTERVAL)
+    relay: Relay,
+    next_doors: Option<Instant>,
+}
+
+impl World {
+    /// `data` must have had mark_off_map called with this map (`off_map` its result).
+    pub fn new(
+        map: Arc<MapData>,
+        data: Arc<GameData>,
+        off_map: Vec<String>,
+        start_day: i64,
+        start_minute: f64,
+        timescale: f64,
+        density: i64,
+        weather: u8,
+    ) -> Self {
+        let clock = WorldClock::new(start_day, start_minute, timescale);
+        let seed = 1;
+        Self {
+            traffic: Traffic::new(map, data, clock, density, seed, off_map),
+            weather,
+            last: None,
+            next_clock: None,
+            server_start: Instant::now(),
+            relay: Relay::default(),
+            next_doors: None,
+        }
+    }
+
+    pub fn clock(&self) -> &WorldClock {
+        &self.traffic.clock
+    }
+
+    pub fn clock_mut(&mut self) -> &mut WorldClock {
+        &mut self.traffic.clock
+    }
+
+    /// Log lines of the simulation since the last call.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.traffic.log)
+    }
+
+    /// Traffic events as reliable messages.
+    fn drain_events(&mut self) -> Vec<Out> {
+        self.traffic.events.drain(..).map(|(t, d)| Out::reliable(t, d)).collect()
+    }
+
+    // -- player trains (M4) ----------------------------------------------------------------
+
+    pub fn request_takeover(&mut self, player_id: u16, train_id: u16) -> (bool, String, Vec<Out>) {
+        let (ok, reason) = self.traffic.take_over(train_id, player_id);
+        let mut out = self.drain_events();
+        if ok {
+            out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train_id).with("playerId", player_id)));
+        }
+        (ok, reason, out)
+    }
+
+    pub fn hand_back(&mut self, player_id: Option<u16>, train_id: u16) -> (bool, Vec<Out>) {
+        let ok = self.traffic.hand_back(train_id, player_id);
+        if ok {
+            self.relay.released(train_id);
+        }
+        let mut out = self.drain_events();
+        if ok && self.traffic.trains.contains_key(&train_id) {
+            out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train_id).with("playerId", 0)));
+        }
+        (ok, out)
+    }
+
+    pub fn player_left(&mut self, player_id: u16) -> Vec<Out> {
+        let ids: Vec<u16> = self.traffic.trains.values().filter(|t| t.driver == Some(player_id)).map(|t| t.id).collect();
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.hand_back(Some(player_id), id).1);
+        }
+        self.relay.player_left(player_id);
+        out
+    }
+
+    pub fn player_report(&mut self, player_id: u16, d: &Data) -> bool {
+        self.traffic.player_report(
+            d.int("trainId") as u16,
+            player_id,
+            d.int("segment"),
+            d.num("distance"),
+            d.num("speed"),
+            d.int("doors") != 0,
+        )
+    }
+
+    fn driver_of(&self, train_id: u16) -> Option<u16> {
+        self.traffic.trains.get(&train_id).and_then(|t| t.driver)
+    }
+
+    /// PLAYER_DOORS from a player (see `Relay::doors`).
+    pub fn player_doors(&mut self, player_id: u16, d: &Data) -> Vec<Out> {
+        let driver = self.driver_of(d.int("trainId") as u16);
+        self.relay.doors(driver, player_id, d)
+    }
+
+    /// PLAYER_VEHICLE from a player (see `Relay::vehicle`).
+    pub fn player_vehicle(&mut self, player_id: u16, d: &Data) -> Vec<Out> {
+        let driver = self.driver_of(d.int("trainId") as u16);
+        self.relay.vehicle(driver, player_id, d)
+    }
+
+    /// INTEREST from a player (see `Relay::interest`).
+    pub fn player_interest(&mut self, player_id: u16, d: &Data) -> Vec<Out> {
+        let trains = &self.traffic.trains;
+        self.relay.interest(player_id, d, |id| trains.get(&id).and_then(|t| t.driver))
+    }
+
+    fn door_repeats(&mut self) -> Vec<Out> {
+        let trains = &self.traffic.trains;
+        self.relay.door_repeats(|id| trains.get(&id).is_some_and(|t| t.driver.is_some()))
+    }
+
+    // -- messages --------------------------------------------------------------------------
+
+    pub fn clock_message(&self) -> Data {
+        let c = self.clock();
+        Data::new()
+            .with("day", c.unix_day())
+            .with("minute", c.minute_of_day())
+            .with("timescale", c.timescale)
+            .with("weather", self.weather)
+    }
+
+    /// Change the weather for everyone (clients fade over to it).
+    pub fn set_weather(&mut self, preset: u8) -> Vec<Out> {
+        self.weather = preset;
+        vec![Out::unreliable(msg::WORLD_CLOCK, self.clock_message())]
+    }
+
+    /// Everything a client that just joined needs: the clock and every train.
+    pub fn welcome(&self) -> Vec<Out> {
+        let mut out = vec![Out::unreliable(msg::WORLD_CLOCK, self.clock_message())];
+        for train in self.traffic.trains.values() {
+            out.push(Out::reliable(msg::TRAIN_SPAWN, self.traffic.spawn_message(train)));
+            if train.doors == Doors::Open {
+                out.push(Out::reliable(msg::TRAIN_STOP, self.traffic.stop_message(train)));
+            }
+            if let Some(driver) = train.driver {
+                out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train.id).with("playerId", driver)));
+            }
+            for e in &train.signal_routes {
+                if e.odo > train.odo {
+                    // signals still ahead of the train
+                    out.push(Out::reliable(msg::ROUTE_SET, Traffic::route_message(train, e)));
+                }
+            }
+        }
+        out
+    }
+
+    // -- loop ------------------------------------------------------------------------------
+
+    /// Call often; simulates at TICK intervals. Returns the messages to send, None if it
+    /// did not tick.
+    pub fn update(&mut self, now: Instant) -> Option<Vec<Out>> {
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            return None;
+        };
+        let real = now.saturating_duration_since(last).as_secs_f64();
+        if real < TICK {
+            return None;
+        }
+        self.last = Some(now);
+        let mut sim = self.traffic.clock.advance(real.min(1.0)); // a stalled server does not jump ahead
+        while sim > 1e-9 {
+            let dt = sim.min(MAX_SUBSTEP);
+            self.traffic.update(dt);
+            sim -= dt;
+        }
+        let mut out = self.drain_events();
+        out.extend(self.states(now));
+        if self.next_clock.is_none_or(|t| now >= t) {
+            self.next_clock = Some(now + std::time::Duration::from_secs_f64(CLOCK_INTERVAL));
+            out.push(Out::unreliable(msg::WORLD_CLOCK, self.clock_message()));
+        }
+        if self.next_doors.is_none_or(|t| now >= t) {
+            self.next_doors = Some(now + std::time::Duration::from_secs_f64(DOORS_INTERVAL));
+            out.extend(self.door_repeats());
+        }
+        Some(out)
+    }
+
+    fn states(&self, now: Instant) -> Vec<Out> {
+        let states: Vec<Data> = self
+            .traffic
+            .snapshot()
+            .into_iter()
+            .map(|(id, seg, dist, speed)| {
+                Data::new().with("id", id).with("segment", seg).with("distance", dist).with("speed", speed)
+            })
+            .collect();
+        let server_time = (now.saturating_duration_since(self.server_start).as_millis() as u64 & 0xFFFF_FFFF) as i64;
+        let mut out = Vec::new();
+        let chunks: Vec<&[Data]> = if states.is_empty() { vec![&[]] } else { states.chunks(STATES_PER_MESSAGE).collect() };
+        for chunk in chunks {
+            out.push(Out::unreliable(
+                msg::TRAIN_STATES,
+                Data::new().with("serverTime", server_time).with("trains", Val::List(chunk.to_vec())),
+            ));
+        }
+        out
+    }
+
+    pub fn status(&self) -> String {
+        let t = &self.traffic;
+        let moving = t.trains.values().filter(|tr| tr.speed > 0.1).count();
+        format!(
+            "World {} (x{}, {}): {} trains ({} moving), {} planned, {}",
+            self.clock(),
+            fmt_g(self.clock().timescale),
+            weather_name(self.weather),
+            t.trains.len(),
+            moving,
+            t.pending.len(),
+            t.stats
+        )
+    }
+
+    pub fn train_list(&self) -> String {
+        let mut lines = Vec::new();
+        for tr in self.traffic.trains.values() {
+            let place = tr
+                .leg
+                .as_ref()
+                .map(|l| format!("{}/{}", tr.stop_at(l.stop).station, l.platform))
+                .unwrap_or_else(|| "-".into());
+            lines.push(format!(
+                "  {:5} {:32} {:8} {:5.1} km/h  next {:12} delay {:+.1} min  {}",
+                tr.id,
+                tr.describe(),
+                format!("{:?}", tr.state).to_lowercase(),
+                tr.speed * 3.6,
+                place,
+                tr.delay,
+                tr.composition
+            ));
+        }
+        if lines.is_empty() {
+            "  (no trains)".into()
+        } else {
+            lines.join("\n")
+        }
+    }
+}
+
+/// A number as Python's {:g} writes it for the usual cases (1, 2.5, 60).
+pub fn fmt_g(v: f64) -> String {
+    let s = format!("{v}");
+    s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
+}

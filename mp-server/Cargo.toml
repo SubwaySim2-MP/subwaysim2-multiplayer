@@ -1,0 +1,29 @@
+[package]
+name = "mp-server"
+description = "Dedicated server of SWS2_Multiplayer: world, AI traffic, players over UDP and WebSocket"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mp-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "mp-sim"
+path = "src/bin/mp-sim.rs"
+
+[dependencies]
+mp-proto = { path = "../mp-proto" }
+serde_json = { version = "1", features = ["preserve_order"] }
+rand = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-std", "io-util"] }
+tokio-tungstenite = "0.30"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+if-addrs = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"

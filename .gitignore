@@ -1,0 +1,8 @@
+/target/
+# map data is derived game content: never commit it
+/data/*
+!/data/README.md
+__pycache__/
+*.pyc
+# a host's own config (may hold a password); the example is mp-server.example.toml
+/mp-server.toml

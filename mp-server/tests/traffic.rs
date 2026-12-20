@@ -1,0 +1,285 @@
+//! The AI traffic on the real map exports and game data (data/, or where the game
+//! writes them; skipped without):
+//!   * take-over: a scripted player takes over a train at a stop and drives it the way
+//!     the game client reports it; the server keeps it in its dispatcher; hand-back
+//!   * departures, routes and speed limits: routes out of a station are set before
+//!     departure, routes reach the clients early, no train passes a signal before the
+//!     routing time, a train's routes clear one after the other (as the game sets them),
+//!     nobody leaves a stop early, no train faster than its limits
+//!
+//!   cargo test -p mp-server --test traffic -- --nocapture       (--release: much faster)
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mp_proto::msg;
+use mp_server::gamedata::GameData;
+use mp_server::mapdata::MapData;
+use mp_server::world::clock::WorldClock;
+use mp_server::world::traffic::{Doors, State, Traffic, SIGNAL_MARGIN};
+use mp_server::{dates, maps};
+
+fn data_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data")
+}
+
+/// Map names with both a map export and game data.
+fn maps_with_data() -> Vec<String> {
+    let dir = data_dir();
+    maps::available(&dir).into_iter().filter(|i| maps::find_export(&i.name, &dir).is_some()).map(|i| i.name).collect()
+}
+
+fn traffic(name: &str, date: &str, minute: f64) -> Option<Traffic> {
+    let dir = data_dir();
+    let map = MapData::load(&maps::find_export(name, &dir)?).ok()?;
+    let mut data = GameData::load(&maps::find_data(name, &dir)?).ok()?;
+    let off_map = data.mark_off_map(&map);
+    let clock = WorldClock::new(dates::parse_iso(date).unwrap(), minute, 1.0);
+    Some(Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map))
+}
+
+fn step(tr: &mut Traffic, dt: f64) {
+    tr.clock.advance(dt);
+    tr.update(dt);
+}
+
+/// Drives a train along the server's route by signals and stop points only, reporting it
+/// as the game client does (PLAYER_TRAIN).
+struct Driver {
+    id: u16,
+    v: f64,
+    doors: bool,
+    door_timer: f64,
+}
+
+impl Driver {
+    fn step(&mut self, t: &mut Traffic, dt: f64) {
+        let tr = &t.trains[&self.id];
+        // where the server lets us go: end of authority (signals) and the stop point
+        let mut limit = tr.eoa - tr.odo - if tr.eoa_is_signal { SIGNAL_MARGIN } else { 0.0 };
+        if tr.state == State::Running {
+            if let Some(target) = tr.target {
+                limit = limit.min(target);
+            }
+        } else {
+            limit = 0.0;
+        }
+        // doors at a stop: open on arrival, close at departure (when the route is there)
+        if tr.state == State::Dwell && self.v == 0.0 && !self.doors && self.door_timer == 0.0 {
+            self.doors = true;
+            self.door_timer = 1.0;
+        }
+        if tr.state == State::Running && self.doors {
+            self.doors = false;
+            self.door_timer = 0.0;
+            limit = 0.0; // doors closing: wait one step
+        }
+        let v_max = 16.0f64.min((2.0 * 0.7 * (limit - 1.0).max(0.0)).sqrt());
+        self.v = if v_max > self.v { (self.v + 0.8 * dt).min(v_max) } else { v_max.max(self.v - 1.2 * dt) };
+        let ds = (self.v * dt).min(limit.max(0.0));
+        if ds <= 0.0 {
+            self.v = 0.0;
+        }
+        // report the front: ds ahead of the server's front along its route
+        let (mut seg, mut dist) = tr.front;
+        let mut remaining = ds;
+        let last = *tr.route.last().unwrap_or(&seg);
+        for &s in &tr.route {
+            let length = t.router.length(s);
+            let start = if s == tr.front.0 { dist } else { 0.0 };
+            if start + remaining <= length || s == last {
+                seg = s;
+                dist = length.min(start + remaining);
+                break;
+            }
+            remaining -= length - start;
+        }
+        let (id, v, doors) = (self.id, self.v, self.doors);
+        t.player_report(id, 7, seg, dist, v, doors);
+    }
+}
+
+#[test]
+fn take_over() {
+    let Some(mut tr) = traffic("Berlin", "2026-12-17", 7.0 * 60.0) else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    let dt = 0.5;
+    for _ in 0..(20 * 60 * 2) {
+        step(&mut tr, dt);
+    }
+    // a train standing at a stop with doors, with a few stops left on its trip
+    let cands: Vec<u16> = tr
+        .trains
+        .values()
+        .filter(|t| t.state == State::Dwell && t.trip().is_some_and(|trip| !trip.hidden && trip.real.len() > t.stop_index + 6))
+        .map(|t| t.id)
+        .collect();
+    assert!(!cands.is_empty(), "a train stands at a stop");
+    let id = cands[0];
+    let other = tr.trains.values().find(|t| t.state == State::Running && t.driver.is_none()).map(|t| t.id).unwrap();
+    println!("taking over {id} ({}) at {}", tr.trains[&id].describe(), tr.trains[&id].stop().unwrap().station);
+
+    assert_eq!(tr.take_over(other, 7), (false, "the train must stand at a stop".to_string()), "a moving train");
+    assert_eq!(tr.take_over(id, 7), (true, String::new()), "granted at the stop");
+    assert!(!tr.take_over(id, 8).0, "not twice");
+    if cands.len() > 1 {
+        assert!(!tr.take_over(cands[cands.len() - 1], 7).0, "one train per player");
+    }
+
+    // the player drives it
+    let mut driver = Driver { id, v: 0.0, doors: tr.trains[&id].doors == Doors::Open, door_timer: 0.0 };
+    let (stop0, trip0, odo0, routes0) =
+        (tr.trains[&id].stop_index, tr.trains[&id].trip_index, tr.trains[&id].odo, tr.stats.routes_set);
+    for _ in 0..(12 * 60 * 2) {
+        driver.step(&mut tr, dt);
+        step(&mut tr, dt);
+    }
+    let t = &tr.trains[&id];
+    let stops = (t.trip_index - trip0) * 100 + t.stop_index - stop0;
+    println!("after 12 min: {:.0} m, {stops} stops, state {:?}, delay {:+.1} min", t.odo - odo0, t.state, t.delay);
+    assert!(t.odo - odo0 > 2000.0, "it moved on with the player");
+    assert!(stops >= 3, "stopped at the next stops ({stops})");
+    assert!(
+        tr.stats.player_spads == 0 && tr.stats.player_off_route == 0 && tr.stats.player_jumps == 0,
+        "never past its authority, always on its route: {}",
+        tr.stats
+    );
+    assert!(tr.stats.routes_set > routes0, "routes set ahead of the player's train");
+    assert_eq!(t.driver, Some(7), "still the player's train");
+    assert!(tr.check_overlaps().is_empty(), "no other train in its way {:?}", tr.check_overlaps());
+    assert_eq!(tr.stats.passed_without_route, 0, "every main signal passed had its route");
+
+    // hand-back while driving
+    while tr.trains[&id].state != State::Running || tr.trains[&id].speed < 3.0 {
+        driver.step(&mut tr, dt);
+        step(&mut tr, dt);
+    }
+    assert!(!tr.hand_back(id, Some(8)), "only the driver can hand back");
+    assert!(tr.hand_back(id, Some(7)) && tr.trains[&id].driver.is_none(), "handed back");
+    let (odo1, stop1, trip1) = (tr.trains[&id].odo, tr.trains[&id].stop_index, tr.trains[&id].trip_index);
+    for _ in 0..(6 * 60 * 2) {
+        step(&mut tr, dt);
+    }
+    match tr.trains.get(&id) {
+        None => println!("after the hand-back: finished"),
+        Some(t) => {
+            println!("after the hand-back: {:.0} m, stop {stop1} -> {}, state {:?}", t.odo - odo1, t.stop_index, t.state);
+            assert!(
+                t.odo > odo1 + 300.0 && (t.stop_index != stop1 || t.trip_index != trip1),
+                "the AI drives on from there to its next stops"
+            );
+        }
+    }
+
+    // player leaves: the train goes back to the AI
+    let t2 = tr.trains.values().find(|t| t.state == State::Dwell && !t.is_hidden() && t.driver.is_none()).map(|t| t.id).unwrap();
+    assert!(tr.take_over(t2, 9).0);
+    tr.player_left(9);
+    assert!(tr.trains[&t2].driver.is_none(), "handed back when the player leaves");
+}
+
+/// 40 minutes of traffic per map: departures, routes, speed limits.
+#[test]
+fn departures_routes_speed_limits() {
+    let names = maps_with_data();
+    if names.is_empty() {
+        println!("SKIP: no map with both a map export and game data");
+    }
+    for name in names {
+        println!("== {name}, 40 minutes");
+        let mut tr = traffic(&name, "2026-12-18", 7.0 * 60.0).unwrap();
+        println!("routing time {:.0} s", tr.route_set_time);
+        // (train, signal) -> (minutes when set, odo of the signal)
+        let mut pending: Vec<(u16, String, f64, f64)> = Vec::new();
+        let (mut leads, mut early_exit) = (Vec::new(), Vec::new());
+        let mut route_speeds: std::collections::BTreeMap<i64, u64> = Default::default();
+        let (mut too_early, mut moved_in_dwell, mut over, mut at_signal_limit) = (0, 0, 0, 0);
+        let (mut chained, mut unchained) = (0, 0);
+        let mut worst = 0.0f64;
+        while tr.clock.minutes < 7.0 * 60.0 + 40.0 {
+            step(&mut tr, 0.5);
+            let now = tr.clock.minutes;
+            for (t, d) in std::mem::take(&mut tr.events) {
+                if t != msg::ROUTE_SET {
+                    continue;
+                }
+                let Some(train) = tr.trains.get(&(d.int("trainId") as u16)) else { continue };
+                if let Some(e) = train.signal_routes.iter().find(|e| e.signal == d.str("signal")) {
+                    pending.push((train.id, e.signal.clone(), now, e.odo));
+                    // the speed the signal shows (km/h, -1: no limit)
+                    *route_speeds.entry(e.speed.map_or(-1, |v| v.round() as i64)).or_default() += 1;
+                }
+                if train.state == State::Dwell {
+                    // until it may leave: departure time, or the minimum dwell of a late train
+                    early_exit.push((train.depart_at.max(train.ready_at) - now) * 60.0);
+                }
+            }
+            for t in tr.trains.values() {
+                // the game sets a train's routes one after the other, each taking the
+                // routing time: the server's clear times are that far apart
+                let mut clear: Vec<f64> = t.signal_routes.iter().map(|e| e.clear_at).collect();
+                clear.sort_by(f64::total_cmp);
+                for w in clear.windows(2) {
+                    if w[1] - w[0] + 1e-9 >= tr.route_set_time / 60.0 {
+                        chained += 1;
+                    } else {
+                        unchained += 1;
+                    }
+                }
+                if t.state == State::Dwell && t.speed > 0.0 {
+                    moved_in_dwell += 1;
+                }
+                for e in &t.signal_routes {
+                    if t.odo > e.odo + 0.5 && now < e.clear_at - 1e-9 {
+                        too_early += 1;
+                    }
+                }
+                if t.driver.is_none() && t.state == State::Running {
+                    let limit = tr.current_limit(t);
+                    if t.signal_limit.is_some_and(|l| l < 41.0 / 3.6) && t.speed > 1.0 {
+                        at_signal_limit += 1;
+                    }
+                    if t.speed * 3.6 > limit * 3.6 + 1.0 {
+                        over += 1;
+                        worst = worst.max((t.speed - limit) * 3.6);
+                    }
+                }
+            }
+            pending.retain(|(id, _, t0, odo)| match tr.trains.get(id) {
+                Some(t) if t.odo > odo + 0.5 => {
+                    leads.push((now - t0) * 60.0);
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            });
+        }
+        let late = leads.iter().filter(|x| **x < 10.0).count();
+        let well_before = early_exit.iter().filter(|x| **x > 15.0).count();
+        println!(
+            "{} routes passed, {late} set less than 10 s before; {} set at a stop, {well_before} over 15 s before the train may leave",
+            leads.len(),
+            early_exit.len()
+        );
+        println!("route speeds set: {route_speeds:?}; signal speeds: {:?}, one-block aspects {}", tr.signal_speeds.stats, tr.stats.one_block_aspects);
+        assert!(!early_exit.is_empty() && well_before as f64 >= 0.8 * early_exit.len() as f64, "routes out of a station are set well before departure");
+        assert!(late as f64 <= 0.01 * leads.len() as f64, "routes reach the clients early (under 1 % less than 10 s ahead)");
+        assert_eq!(too_early, 0, "no train passes a signal before the routing time has gone by");
+        assert!(chained > 0 && unchained == 0, "a train's routes clear one after the other ({chained} chained, {unchained} not)");
+        assert_eq!(moved_in_dwell, 0, "trains stay at the stop until their departure");
+        if tr.signal_speeds.unprobed < tr.signal_speeds.route_signals {
+            assert!(route_speeds.keys().any(|v| *v > 0 && *v <= 40), "routes at 40 km/h or less set");
+            assert!(at_signal_limit > 0, "trains drive under a signal's limit of 40 km/h or less");
+        } else {
+            println!("SKIP slow route checks: the map export has no route speeds yet");
+        }
+        assert_eq!(over, 0, "never faster than the limits ({over} train-steps over, worst {worst:.1} km/h)");
+        assert!(
+            tr.stats.passed_without_route == 0 && tr.check_overlaps().is_empty() && tr.stats.removed_stuck == 0,
+            "signals and blocks, nothing stuck: {}",
+            tr.stats
+        );
+    }
+}

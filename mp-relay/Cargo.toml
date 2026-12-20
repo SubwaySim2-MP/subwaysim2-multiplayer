@@ -1,0 +1,19 @@
+[package]
+name = "mp-relay"
+description = "Relay on the player's PC: the game's UDP port 47820 <-> a SWS2_Multiplayer server over WebSocket"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mp-proto = { path = "../mp-proto" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+if-addrs = "0.13"

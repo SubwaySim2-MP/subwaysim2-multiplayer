@@ -1,0 +1,11 @@
+[package]
+name = "mp-proto"
+description = "Wire format and messages of the SWS2_Multiplayer protocol"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmac = "0.12"
+sha2 = "0.10"

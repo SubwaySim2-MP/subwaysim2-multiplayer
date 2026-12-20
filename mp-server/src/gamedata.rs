@@ -1,0 +1,556 @@
+//! A map's Lua data (stations, timetables, depots, interlockings): MP_Data_<map>.lua, written
+//! in the game by the SWS2_MultiplayerServerExport mod (JSON despite the extension; the
+//! same file named MP_Data_<map>.json works too). The host makes
+//! it once per game or mod update and copies it to the server.
+//!
+//! Stops beyond the map edge are virtual: the maps add them so passenger information shows
+//! the whole line (Berlin and Hamburg: createFakeStop, platform "99"), and trains leave the
+//! map before reaching them. Any map's are found with the map export: a stop at a station
+//! that has no platform on the track is virtual too (mark_off_map).
+//!
+//! Times are minutes after midnight, as in the game: a timetable departs from its first
+//! stop at `departure_time` (it can exceed 1440 for trips after midnight). A stop's
+//! `departure` offset counts from the first stop's offset, which need not be 0
+//! (Timetable.getDepartureOffset): stop i departs at departure_time - stops[0].departure +
+//! stops[i].departure.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{Map, Value};
+
+use crate::dates;
+use crate::json::{arr, as_f64, as_i64, as_str, obj_get, truthy};
+use crate::mapdata::MapData;
+
+pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
+/// The format id before the mod was renamed (2026-12-19); such exports still load.
+pub const FORMAT_LEGACY: &str = "UBahnSimBerlin_Multiplayer.gamedata";
+pub const FORMAT_VERSION: i64 = 1;
+pub const VIRTUAL_PLATFORM: &str = "99";
+
+#[derive(Debug, Clone)]
+pub struct Stop {
+    pub station: String,
+    pub platform: Option<String>,
+    pub departure: f64,
+    pub arrival: Option<f64>,
+    pub speed_limit: Option<f64>,
+    pub open_doors: bool,
+    pub stop_at_station: bool,
+    pub alt_platforms: Vec<String>,
+    pub off_map: bool,
+}
+
+impl Stop {
+    fn parse(v: &Value) -> Stop {
+        let station = match obj_get(v, "station") {
+            Some(Value::Object(o)) => o.get("$station").and_then(|s| s.as_str()).unwrap_or(""),
+            Some(Value::String(s)) => s,
+            _ => "",
+        };
+        Stop {
+            station: station.to_string(),
+            platform: obj_get(v, "platform").filter(|p| !p.is_null()).map(value_text),
+            departure: as_f64(obj_get(v, "departure")).unwrap_or(0.0),
+            arrival: as_f64(obj_get(v, "arrival")),
+            speed_limit: as_f64(obj_get(v, "speedLimit")),
+            open_doors: obj_get(v, "openDoors").map(|b| truthy(Some(b))).unwrap_or(true),
+            stop_at_station: obj_get(v, "stopAtStation").map(|b| truthy(Some(b))).unwrap_or(true),
+            alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
+            off_map: false,
+        }
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.platform.as_deref() == Some(VIRTUAL_PLATFORM) || self.off_map
+    }
+}
+
+/// str() of a JSON scalar, as Python's str(platform) gives it ("2", "2.5", "None").
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.to_string(),
+            None => n.to_string(),
+        },
+        Value::Null => "None".into(),
+        other => other.to_string(),
+    }
+}
+
+/// A timetable template, or a trip of a day plan (an instance the game's dispatching made:
+/// then `source_id` / `followup_id` link the trips one train runs in a row).
+#[derive(Debug, Clone)]
+pub struct Timetable {
+    pub id: i64,
+    pub line: String,
+    pub departure_time: f64,
+    pub day_mask: Option<i64>,
+    pub stops: Vec<Stop>,
+    /// indices of the stops on the map (without the virtual ones)
+    pub real: Vec<usize>,
+    /// composition name -> weight, in the game's order
+    pub compositions: Vec<(String, f64)>,
+    pub is_service_run: bool,
+    pub hidden: bool,
+    pub run_ai_service: bool,
+    pub density_priority: Option<i64>,
+    pub source_id: Option<i64>,
+    pub followup_id: Option<i64>,
+    pub last_stop_index: Option<i64>,
+}
+
+fn timetable_ref(v: Option<&Value>) -> Option<i64> {
+    as_i64(obj_get(v?, "$timetable"))
+}
+
+impl Timetable {
+    fn parse(id: i64, v: &Value, stop_lists: Option<&Map<String, Value>>) -> Timetable {
+        let mut stops_v = obj_get(v, "stops");
+        if let Some(r) = stops_v.and_then(|s| obj_get(s, "$stops")) {
+            let key = match r {
+                Value::String(s) => s.clone(),
+                other => value_text(other),
+            };
+            stops_v = stop_lists.and_then(|m| m.get(&key));
+        }
+        let stops: Vec<Stop> = arr(stops_v).iter().map(Stop::parse).collect();
+        let compositions = obj_get(v, "trainCompositions")
+            .and_then(|c| c.as_object())
+            .map(|m| m.iter().map(|(k, w)| (k.clone(), as_f64(Some(w)).unwrap_or(0.0))).collect())
+            .unwrap_or_default();
+        Timetable {
+            id,
+            line: as_str(obj_get(v, "line")).unwrap_or("").to_string(),
+            departure_time: as_f64(obj_get(v, "departureTime")).unwrap_or(0.0),
+            day_mask: as_i64(obj_get(v, "dayMask")),
+            real: Vec::new(),
+            stops,
+            compositions,
+            is_service_run: truthy(obj_get(v, "isServiceRun")),
+            hidden: truthy(obj_get(v, "hidden")),
+            run_ai_service: obj_get(v, "runAIService").map(|b| truthy(Some(b))).unwrap_or(true),
+            density_priority: as_i64(obj_get(v, "_densityPriority")),
+            source_id: timetable_ref(obj_get(v, "sourceTimetable")),
+            followup_id: timetable_ref(obj_get(v, "followupTimetable")),
+            last_stop_index: as_i64(obj_get(v, "lastStopIndex")),
+        }
+    }
+
+    /// Like Timetable.getRunAIService: density is ETimetableDensityPriority (1 Always ... 3
+    /// Low, 4 Off). Higher values run more lines.
+    pub fn runs_at_density(&self, density: i64) -> bool {
+        if !self.run_ai_service || density >= 4 {
+            return false;
+        }
+        self.density_priority.is_none_or(|p| p <= density)
+    }
+
+    /// Minutes to add to a stop's `departure` (Timetable.getDepartureOffset).
+    pub fn offset(&self) -> f64 {
+        self.departure_time - self.stops.first().map(|s| s.departure).unwrap_or(0.0)
+    }
+
+    /// Minutes after midnight of the departure from a stop (index into `stops`).
+    pub fn time_of(&self, stop: usize) -> f64 {
+        self.offset() + self.stops[stop].departure
+    }
+
+    pub fn real_stop(&self, i: usize) -> &Stop {
+        &self.stops[self.real[i]]
+    }
+
+    /// Time of a stop on the map (index into `real`).
+    pub fn real_time(&self, i: usize) -> f64 {
+        self.time_of(self.real[i])
+    }
+
+    /// The game's Timetable:getLatestUniqueId() without its date prefix: first station and
+    /// first arrival, last station (lastStopIndex) and its departure, in minutes of the day.
+    pub fn game_key(&self) -> String {
+        let Some(first) = self.stops.first() else { return String::new() };
+        let last_index = (self.last_stop_index.filter(|&i| i != 0).unwrap_or(self.stops.len() as i64) as usize)
+            .min(self.stops.len())
+            .max(1);
+        let last = &self.stops[last_index - 1];
+        let first_time = match first.arrival {
+            Some(a) => self.offset() + a,
+            None => self.departure_time,
+        };
+        let last_time = self.offset() + last.departure;
+        format!(
+            "{}:{:04}_{}:{:04}{}",
+            first.station,
+            first_time.trunc() as i64,
+            last.station,
+            last_time.trunc() as i64,
+            if self.is_service_run { "_SR" } else { "" }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Composition {
+    pub length: Option<f64>,
+    pub vmax: Option<f64>,
+}
+
+pub struct GameData {
+    pub source: String,
+    pub map_name: String,
+    pub imported_at: String,
+    pub station_names: HashSet<String>,
+    pub timetables: HashMap<i64, Arc<Timetable>>,
+    pub schedule: Vec<i64>,
+    /// Lua wday (Sunday = 1) -> trips of that day's plan, in order
+    pub day_plans: HashMap<i64, Vec<i64>>,
+    /// Dates on which the map registers other timetables (Hamburg: construction and
+    /// service trains by date): the calendar's first day, then per day 0 (its weekday
+    /// plan) or the number of its dated plan. Dates outside run their weekday plan.
+    pub calendar_first: i64,
+    pub calendar: Vec<u32>,
+    pub dated_plans: HashMap<u32, Vec<i64>>,
+    pub compositions: HashMap<String, Composition>,
+    pub interlocking_system: Value,
+    /// (interlocking name, route) for all routes, by interlocking name
+    pub interlocking_routes: Vec<(String, Value)>,
+    pub interlocking_count: usize,
+    pub map_plugin: Option<(String, String)>,
+    pub warnings: usize,
+}
+
+impl GameData {
+    pub fn load(path: &Path) -> Result<GameData, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = text.trim_start_matches('\u{feff}');
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Self::from_value(&v, path.display().to_string())
+    }
+
+    pub fn from_value(v: &Value, source: String) -> Result<GameData, String> {
+        let format = as_str(obj_get(v, "format")).unwrap_or("");
+        if format != FORMAT && format != FORMAT_LEGACY {
+            return Err(format!("not a game data file (format {format:?})"));
+        }
+        let version = as_i64(obj_get(v, "version"));
+        if version != Some(FORMAT_VERSION) {
+            return Err(format!("unsupported game data version {version:?} (expected {FORMAT_VERSION})"));
+        }
+        let stop_lists = obj_get(v, "stopLists").and_then(|s| s.as_object());
+        let mut timetables = HashMap::new();
+        if let Some(m) = obj_get(v, "timetables").and_then(|t| t.as_object()) {
+            for (k, t) in m {
+                if let Ok(id) = k.parse::<i64>() {
+                    timetables.insert(id, Arc::new(Timetable::parse(id, t, stop_lists)));
+                }
+            }
+        }
+        let ids = |val: Option<&Value>| -> Vec<i64> {
+            arr(val).iter().filter_map(|i| as_i64(Some(i))).filter(|i| timetables.contains_key(i)).collect()
+        };
+        let schedule = ids(obj_get(v, "schedule"));
+        let mut day_plans = HashMap::new();
+        if let Some(m) = obj_get(v, "dayPlans").and_then(|t| t.as_object()) {
+            for (k, list) in m {
+                if let Ok(day) = k.parse::<i64>() {
+                    day_plans.insert(day, ids(Some(list)));
+                }
+            }
+        }
+        let mut calendar_first = 0;
+        let mut calendar = Vec::new();
+        let mut dated_plans = HashMap::new();
+        if let Some(cal) = obj_get(v, "calendar").filter(|c| c.is_object()) {
+            calendar_first = as_str(obj_get(cal, "first"))
+                .and_then(dates::parse_iso)
+                .ok_or_else(|| "game data: calendar without a valid first date".to_string())?;
+            calendar = arr(obj_get(cal, "days")).iter().map(|k| as_i64(Some(k)).unwrap_or(0).max(0) as u32).collect();
+            if let Some(m) = obj_get(cal, "plans").and_then(|t| t.as_object()) {
+                for (k, list) in m {
+                    if let Ok(n) = k.parse::<u32>() {
+                        dated_plans.insert(n, ids(Some(list)));
+                    }
+                }
+            }
+        }
+        let compositions = obj_get(v, "compositions")
+            .and_then(|c| c.as_object())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, c)| {
+                        (k.clone(), Composition { length: as_f64(obj_get(c, "length")), vmax: as_f64(obj_get(c, "vmax")) })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut interlocking_routes = Vec::new();
+        let mut interlocking_count = 0;
+        if let Some(m) = obj_get(v, "interlockings").and_then(|t| t.as_object()) {
+            let mut names: Vec<&String> = m.keys().collect();
+            names.sort();
+            interlocking_count = names.len();
+            for name in names {
+                for route in arr(obj_get(&m[name], "routes")) {
+                    interlocking_routes.push((name.clone(), route.clone()));
+                }
+            }
+        }
+        let map_plugin = obj_get(v, "mapPlugin").and_then(|p| {
+            Some((as_str(obj_get(p, "kind"))?.to_string(), as_str(obj_get(p, "name"))?.to_string()))
+        });
+        Ok(GameData {
+            source,
+            map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
+            imported_at: obj_get(v, "importedAt").map(value_text).unwrap_or_default(),
+            station_names: obj_get(v, "stations")
+                .and_then(|s| s.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default(),
+            timetables,
+            schedule,
+            day_plans,
+            calendar_first,
+            calendar,
+            dated_plans,
+            compositions,
+            interlocking_system: obj_get(v, "interlockingSystem").cloned().unwrap_or(Value::Null),
+            interlocking_routes,
+            interlocking_count,
+            map_plugin,
+            warnings: arr(obj_get(v, "warnings")).len(),
+        })
+    }
+
+    /// Mark stops at stations without any platform in the map export as virtual (the
+    /// station lies beyond the map edge or is not built) and index the stops on the map.
+    /// Returns those station names. Call once, before the timetables are shared.
+    pub fn mark_off_map(&mut self, map: &MapData) -> Vec<String> {
+        let on_map: HashSet<&String> =
+            map.stations.iter().filter(|(_, st)| !st.platforms.is_empty()).map(|(n, _)| n).collect();
+        let mut off = HashSet::new();
+        for tt in self.timetables.values_mut() {
+            let tt = Arc::get_mut(tt).expect("mark_off_map before the timetables are shared");
+            for s in tt.stops.iter_mut() {
+                s.off_map = !on_map.contains(&s.station);
+                if s.off_map && s.platform.as_deref() != Some(VIRTUAL_PLATFORM) {
+                    off.insert(s.station.clone());
+                }
+            }
+            tt.real = (0..tt.stops.len()).filter(|&i| !tt.stops[i].is_virtual()).collect();
+        }
+        let mut off: Vec<String> = off.into_iter().collect();
+        off.sort();
+        off
+    }
+
+    /// The day's trips as the game dispatches them, in order: the date's own plan when
+    /// the map registers other timetables on it, else its weekday's.
+    pub fn trips_for(&self, unix_day: i64) -> Vec<Arc<Timetable>> {
+        let dated = usize::try_from(unix_day - self.calendar_first)
+            .ok()
+            .and_then(|i| self.calendar.get(i))
+            .filter(|&&k| k != 0)
+            .and_then(|k| self.dated_plans.get(k));
+        let ids = match dated {
+            Some(ids) => Some(ids),
+            None => self.day_plans.get(&dates::lua_wday(unix_day)),
+        };
+        ids.map(|ids| ids.iter().map(|i| self.timetables[i].clone()).collect()).unwrap_or_default()
+    }
+
+    /// (first, last day) of the calendar of dated plans, if the map has any.
+    pub fn calendar_range(&self) -> Option<(i64, i64)> {
+        (!self.dated_plans.is_empty() && !self.calendar.is_empty())
+            .then(|| (self.calendar_first, self.calendar_first + self.calendar.len() as i64 - 1))
+    }
+
+    /// Split a day's trips into chains run by one train each (source -> followup links).
+    /// Links to trips outside the list (the previous or next day) are cut.
+    pub fn circulations(&self, trips: &[Arc<Timetable>]) -> Vec<Vec<Arc<Timetable>>> {
+        let by_id: HashMap<i64, &Arc<Timetable>> = trips.iter().map(|t| (t.id, t)).collect();
+        let mut chains = Vec::new();
+        for t in trips {
+            if t.source_id.is_some_and(|s| by_id.contains_key(&s)) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = Some(t);
+            while let Some(c) = cur {
+                if !seen.insert(c.id) {
+                    break;
+                }
+                chain.push(c.clone());
+                cur = c.followup_id.and_then(|f| by_id.get(&f).copied());
+            }
+            chains.push(chain);
+        }
+        chains
+    }
+
+    pub fn summary(&self) -> String {
+        let mut lines: Vec<&str> =
+            self.schedule.iter().map(|i| self.timetables[i].line.as_str()).filter(|l| !l.is_empty()).collect();
+        lines.sort();
+        lines.dedup();
+        format!(
+            "map {}: {} stations, {} scheduled timetables (lines {}), {} timetables in total, {} interlockings with {} routes",
+            self.map_name,
+            self.station_names.len(),
+            self.schedule.len(),
+            lines.join(", "),
+            self.timetables.len(),
+            self.interlocking_count,
+            self.interlocking_routes.len()
+        )
+    }
+
+    /// Problems within the data and against the track of the map export.
+    pub fn validate(&self, map: Option<&MapData>) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut ids: Vec<&i64> = self.timetables.keys().collect();
+        ids.sort();
+        for id in &ids {
+            let t = &self.timetables[id];
+            for (i, s) in t.stops.iter().enumerate() {
+                if !self.station_names.contains(&s.station) {
+                    problems.push(format!("timetable {} ({}) stop {}: unknown station {}", t.id, t.line, i + 1, s.station));
+                }
+            }
+        }
+        let Some(map) = map else { return problems };
+        if !map.map_name.is_empty() && map.map_name != self.map_name {
+            problems.push(format!("map export is for {}, game data for {}", map.map_name, self.map_name));
+        }
+        let mut used: Vec<((String, String), String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for id in &self.schedule {
+            let t = &self.timetables[id];
+            for s in &t.stops {
+                if s.platform.as_deref() == Some(VIRTUAL_PLATFORM) {
+                    continue;
+                }
+                for p in s.platform.iter().chain(s.alt_platforms.iter()) {
+                    if seen.insert((s.station.clone(), p.clone())) {
+                        used.push(((s.station.clone(), p.clone()), t.line.clone()));
+                    }
+                }
+            }
+        }
+        used.sort();
+        for ((station, platform), line) in used {
+            match map.stations.get(&station) {
+                Some(st) if !st.platforms.is_empty() && st.platform(&platform).is_none() => {
+                    problems.push(format!("platform {station}/{platform} (used by {line}) missing in the map export"))
+                }
+                _ => {}
+            }
+        }
+        let names: HashSet<&str> =
+            map.signals.iter().filter_map(|s| s.name.as_deref()).filter(|n| *n != "Signal").collect();
+        for (il, route) in &self.interlocking_routes {
+            if let Some(sig) = as_str(obj_get(route, "signal")) {
+                if !sig.is_empty() && !names.contains(sig) {
+                    problems.push(format!(
+                        "interlocking {il} route {}: signal {sig} not on the map",
+                        as_str(obj_get(route, "name")).unwrap_or("?")
+                    ));
+                }
+            }
+        }
+        problems
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dated_plans() {
+        let tt = |id: i64| serde_json::json!({ "id": id, "line": "U1", "departureTime": 600, "stops": [] });
+        let v = serde_json::json!({
+            "format": FORMAT, "version": FORMAT_VERSION,
+            "timetables": { "1": tt(1), "2": tt(2), "3": tt(3) },
+            "dayPlans": { "1": [1], "2": [1], "3": [1], "4": [1], "5": [1], "6": [1], "7": [1] },
+            // 2026-12-19 (a Saturday) runs plan 1, the 20th its weekday plan, the 21st plan 2
+            "calendar": { "first": "2026-12-19", "days": [1, 0, 2], "plans": { "1": [2], "2": [3, 1] } },
+        });
+        let data = GameData::from_value(&v, "test".into()).unwrap();
+        let ids = |day: i64| data.trips_for(day).iter().map(|t| t.id).collect::<Vec<_>>();
+        let first = dates::days_from_civil(2026, 12, 19);
+        assert_eq!(ids(first - 1), vec![1]);
+        assert_eq!(ids(first), vec![2]);
+        assert_eq!(ids(first + 1), vec![1]);
+        assert_eq!(ids(first + 2), vec![3, 1]);
+        assert_eq!(ids(first + 3), vec![1]);
+        assert_eq!(data.calendar_range(), Some((first, first + 2)));
+    }
+
+    /// A small file: shared stop lists, virtual stops, day plans, validation against a map
+    /// export (stations off the map, alternative platforms, route signals).
+    #[test]
+    fn loader_and_validation() {
+        let stop = |station: &str, platform: serde_json::Value, departure: f64| {
+            serde_json::json!({ "station": { "$station": station }, "platform": platform, "departure": departure })
+        };
+        let mut b = stop("B", "2".into(), 3.0);
+        b["altPlatform"] = serde_json::json!(["3"]);
+        let game = serde_json::json!({
+            "format": FORMAT, "version": FORMAT_VERSION, "mapName": "Testmap",
+            "stations": { "A": { "nameShort": "A" }, "B": { "nameShort": "B" }, "X": { "nameShort": "X", "isHidden": true },
+                          "Y": { "nameShort": "Y" } },
+            "stopLists": { "1": [stop("A", 1.into(), 0.0), b, stop("X", 99.into(), 6.0)] },
+            "timetables": {
+                "1": { "line": "U9", "departureTime": 300, "dayMask": 62, "stops": { "$stops": 1 } },
+                "2": { "line": "U9", "departureTime": 310, "dayMask": 65, "stops": { "$stops": 1 } },
+                "3": { "line": "U9", "departureTime": 1450, "stops": { "$stops": 1 } },
+                "4": { "line": "", "departureTime": 0, "isServiceRun": true, "stops": [stop("B", "2".into(), 0.0), stop("Y", "1".into(), 2.0)] }
+            },
+            "schedule": [3, 1, 2, 77],
+            "dayPlans": { "1": [2, 3], "2": [1, 3] },
+            "interlockings": { "Stw_A": { "routes": [{ "name": "a1", "signal": "A#A1" }, { "name": "b1", "signal": "B#X9" }] } }
+        });
+        let map = serde_json::json!({
+            "format": "SWS2_Multiplayer.map", "version": 1, "mapName": "Testmap",
+            "segments": [{ "id": 1, "length": 100, "reverse": 2, "next": [] }, { "id": 2, "length": 100, "reverse": 1, "next": [] }],
+            "signals": [{ "id": "s1", "name": "A#A1", "segment": 1, "distance": 10 }],
+            "stations": [{ "nameShort": "A", "platforms": [{ "number": "1", "segments": [1] }] },
+                         { "nameShort": "B", "platforms": [{ "number": "2", "segments": [1] }] },
+                         { "nameShort": "Y", "platforms": [] }]
+        });
+        let map = MapData::from_value(&map, "map".into()).unwrap();
+        let mut g = GameData::from_value(&game, "game".into()).unwrap();
+
+        assert_eq!(g.station_names.len(), 4, "stations");
+        assert_eq!(g.schedule, vec![3, 1, 2], "schedule keeps the game's order, unknown ids dropped");
+        let stations: Vec<&str> = g.timetables[&2].stops.iter().map(|s| s.station.as_str()).collect();
+        assert_eq!(stations, ["A", "B", "X"], "shared stop list resolved");
+        assert_eq!(g.timetables[&1].stops[0].platform.as_deref(), Some("1"), "platform numbers become strings");
+        assert_eq!(g.timetables[&1].stops[1].alt_platforms, ["3"], "alternative platforms");
+        assert_eq!(g.timetables[&1].time_of(1), 303.0, "absolute departure time");
+        assert!(g.timetables[&4].is_service_run && g.timetables[&4].stops[0].station == "B", "inline stop list");
+        assert_eq!(g.interlocking_routes.len(), 2, "interlocking routes");
+        let monday = crate::dates::parse_iso("2026-12-14").unwrap();
+        let sunday = crate::dates::parse_iso("2026-12-20").unwrap();
+        let ids = |day| g.trips_for(day).iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(monday), [1, 3], "Monday: weekday trip + daily trip");
+        assert_eq!(ids(sunday), [2, 3], "Sunday: weekend trip + daily trip");
+        assert!(ids(crate::dates::parse_iso("2026-12-15").unwrap()).is_empty(), "a day without a plan: no trips");
+
+        let off = g.mark_off_map(&map);
+        assert_eq!(off, ["Y"], "a station without platforms on the map is off the map (X is virtual anyway)");
+        let t1 = &g.timetables[&1];
+        assert!(t1.stops[2].is_virtual() && t1.real == [0, 1], "platform 99 is a virtual stop");
+        assert!(g.timetables[&4].stops[1].is_virtual() && g.timetables[&4].real == [0], "a stop off the map is virtual");
+
+        let problems = g.validate(Some(&map));
+        assert!(problems.iter().any(|p| p.contains("B/3")), "alternative platform missing on the map: {problems:?}");
+        assert!(!problems.iter().any(|p| p.contains("X/")), "virtual stops are not checked");
+        assert!(problems.iter().any(|p| p.contains("B#X9")) && !problems.iter().any(|p| p.contains("A#A1")), "unknown route signal");
+        assert_eq!(problems.len(), 2, "nothing else reported: {problems:?}");
+    }
+}

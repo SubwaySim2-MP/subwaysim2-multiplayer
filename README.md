@@ -1,0 +1,185 @@
+# SubwaySim 2 Multiplayer: server, launcher and relay
+
+The programs of the SubwaySim 2 multiplayer mod. Players run the launcher; a host runs the
+dedicated server, which owns the world (clock, weather, AI traffic, signals) while each
+game is only a client.
+
+| Program | Runs on | Does |
+|---|---|---|
+| `mp-server` | a PC on the LAN, or a server anywhere (Linux VPS, Windows) | world clock, AI traffic, players |
+| `mp-launcher` | each player's PC | server list, installs the server's mod, relay, starts the game, which joins by itself |
+| `mp-relay` | a player's PC, without the launcher | the game's UDP port <-> the server over WebSocket |
+| `mp-sim` | anywhere | runs the AI traffic for hours without players and reports problems |
+
+Build: `cargo build --release` (Rust 1.82 or newer). The programs are in `target/release/`.
+
+## This repository
+
+| Path | What |
+|---|---|
+| `mp-proto/`, `mp-server/`, `mp-relay/`, `mp-launcher/` | the Rust workspace |
+| `tests/` | end-to-end tests in Python: the mod's real Lua client against the Rust programs |
+| `tools/` | `wire_probe.py` (shows the game's UDP datagrams) |
+| `data/` | the maps' server data for local runs and tests; not in git (derived game content) |
+
+The game mods (**SWS2_Multiplayer**, the client, and **SWS2_MultiplayerServerExport**,
+which makes the server's data) are not part of this repository and not public yet.
+Building and running the server, relay and launcher needs neither.
+
+The protocol is defined by the mod (`Lua/MP_Protocol.lua`, `Lua/MP_Config.lua`). With the
+mod at hand, `cargo test` checks the Rust schemas against it, and the end-to-end tests
+run its Lua client. Point both at the plugin folders:
+
+```
+set MP_MOD_DIR=C:\path\to\Plugins\SubwaySim_Extern\SWS2_Multiplayer
+set MP_EXPORT_DIR=C:\path\to\Plugins\SubwaySim_Extern\SWS2_MultiplayerServerExport
+```
+
+## The server's data
+
+The server needs two files per map. Both are made in the game by the
+**SWS2_MultiplayerServerExport** mod: install it, start a **Sandbox** game on the map, wait until it has loaded and press
+**Ctrl+Shift+E**. The game writes to `Documents/My Games/SubwaySim 2/`:
+
+- `MP_Map_<map>.lua`: the track network (segments, signals, stations, stop points).
+- `MP_Data_<map>.lua`: stations, timetables, the day plans of a reference week (plus
+  dated plans for maps that add trains by date, such as Hamburg), train compositions
+  and interlockings.
+
+Both hold JSON despite the extension (the game can only save `.lua` files). On the game
+PC the server finds them there; on any other host (a Linux VPS) copy both into the data
+folder (`--data-dir`, default `data`). The server then needs no game files, no Python and
+no Lua. (`MP_Data_<map>.json`, the same file under another name, works too.)
+
+Redo both after a game, DLC or mod update.
+
+Players install the mod's pak (`SWS2_Multiplayer_v1.pak` in
+`Documents/My Games/SubwaySim 2/Mods`); the launcher checks that it is there before it
+starts the game. For development, a server can instead hand out the mod's Lua files (the
+mod's `Lua` folder, from `--mod-dir` or `<data-dir>/mod`): the launcher then writes them
+to `Mods/SWS2_Multiplayer/`, where they replace the pak's scripts. A server for players
+with the pak hands out none.
+
+## Running
+
+```
+mp-server --map Berlin --name "My server"
+```
+
+Options: `--config <file>`, `--port` (UDP, default 47820), `--ws-port` (TCP for relays,
+default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD`,
+`--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`,
+`--map-file`, `--data-file`.
+Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
+`timescale <x>`, `weather <preset>`, `quit`. Ctrl+C (or SIGTERM) stops it.
+
+### Config file
+
+`mp-server.toml` in the folder the server starts from (or in its data folder, or
+`--config <file>`) sets the server's **name**, the **map**, a **password**,
+**max_players** and **repaints**. Start from [`mp-server.example.toml`](mp-server.example.toml).
+`--name`, `--map` and `--max-players` on the command line override the file.
+
+- **Password:** players enter it in the launcher next to Play (a 🔒 in the server list
+  marks such servers); the plain relay takes `--password` or `MP_PASSWORD`. The password
+  never goes over the wire: the server sends a random challenge and the client answers
+  with an HMAC of it (`mp-proto/src/auth.rs`), before any game traffic or the mod files.
+  Five wrong passwords lock an address out for a minute. Over UDP only the game on the
+  server's own PC joins without logging in; other PCs on the LAN use the launcher, which
+  finds such a server by its address (it does not answer the LAN search).
+- **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
+  mod's `trainComposition`). For a composition the timetables ask for, the config lists
+  the compositions the server spawns instead, with weights:
+
+  ```toml
+  [repaints."mods.UBahnSimBerlin_Gesamt.USB_H97_01_1x"]
+  "mods.UBahnSimBerlin_Gesamt.USB_H97_01_1x" = 3   # the original, 75 %
+  "mods.MyRepaintMod.USB_H97_01_1x_SR" = 1          # the repaint, 25 %
+  ```
+
+  Each train gets one when it is planned. Players without the repaint's mod see the
+  original (the server sends both). The server warns at start about repaints that are not
+  in its game data (export the map with the repaint mods installed, so it knows their
+  length) and about repaints of another length.
+
+### Players on the same LAN
+Nothing else is needed. In the game's main menu Ctrl+Shift+J searches for the server.
+(Not with a password: then LAN players use the launcher too.)
+
+### Players over the internet
+Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the
+server's address (`my-server.example.org`, or `host:port`, `wss://...`) and clicks
+Play. The launcher installs the server's mod, starts its relay and the game; the game
+joins from its main menu by itself. Servers on the LAN show up in the list on their own.
+
+Without the launcher, a player runs the plain relay and presses Ctrl+Shift+J in the
+game's main menu:
+
+```
+mp-relay --server ws://my-server.example.org:47820 [--password <password>]
+```
+
+The relay holds UDP port 47820 on the player's PC, so the game finds it. The players need
+no open ports. For TLS, put a reverse proxy (Caddy, nginx) in front of the WebSocket port
+and use `wss://`.
+
+A server and a relay on the same PC both need UDP 47820: start that server with another
+`--port`.
+
+## Linux VPS
+
+Copy `mp-server` (built on Linux, or with the Dockerfile), the data folder and your
+`mp-server.toml` (put it into the data folder), for example to `/opt/mp-server/`. As a systemd service, `/etc/systemd/system/mp-server.service`:
+
+```
+[Unit]
+Description=SWS2_Multiplayer server
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/mp-server
+ExecStart=/opt/mp-server/mp-server --data-dir /opt/mp-server/data
+Restart=on-failure
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl enable --now mp-server`; the log is in `journalctl -u mp-server -f`. Without a
+terminal the console commands are off.
+
+With Docker (build in the repository root):
+
+```
+docker build -t mp-server .
+docker run -d --name mp-server -p 47820:47820/tcp -p 47820:47820/udp \
+  -v /opt/mp-server/data:/data mp-server --map Berlin --name "My server"
+```
+
+## Checks
+
+CI runs `cargo test`. The tests on real map data need
+files that are derived game content and stay out of git: put `MP_Map_<map>.lua` and
+`MP_Data_<map>.lua` (or `.json`) into `data/`, or keep them in `My Games`.
+
+- `cargo test` (`--release`: the traffic tests run much faster): wire format, schemas
+  against the mod's `Lua/MP_Protocol.lua` (with `MP_MOD_DIR`), config, dates, game data, signal speeds, the
+  door and vehicle relay, a map export, and on the real data (skipped without) a
+  player's take-over and 40 minutes of traffic per map.
+- `mp-sim --data-dir data --date 2026-12-16 --from 7:00 --hours 1`: the AI
+  traffic for an hour; reports overspeed, overlapping trains and problems.
+- `python tests/test_server.py [-v] [--release]` (Python with `pip install lupa`, after
+  `cargo build`; needs Berlin's data and `MP_MOD_DIR`): the mod's Lua client against `mp-server`, directly
+  and through `mp-relay`, and `mp-launcher` without its window. `CARGO_TARGET_DIR` points
+  it at a build elsewhere (e.g. while a running program locks `target/`).
+- `python tests/test_mapexport.py` (lupa, `MP_MOD_DIR` and `MP_EXPORT_DIR`): the export mod's real scripts on a fake
+  network; the Rust server loads the result.
+
+The mod's own Lua tests (puppets, doors, vehicle state, signals, menus) are with the mod.
+
+## License
+
+Copyright (C) 2026 the SubwaySim2-MP contributors.
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) or later. You may use, change and share it; if you distribute a changed version, or run a changed server that others connect to, you must publish its source under the same license. SubwaySim 2 and its content belong to their owners and are not covered by this license; the map data the export mod writes is derived game content and is not part of this repository.

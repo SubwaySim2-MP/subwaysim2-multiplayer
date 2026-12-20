@@ -1,0 +1,30 @@
+"""Where the tests find this repo's parts and the two mods.
+
+The mods are not part of this repository. Point the tests at their plugin folders:
+
+  MP_MOD_DIR     the multiplayer mod (SWS2_Multiplayer)
+  MP_EXPORT_DIR  the server export mod (SWS2_MultiplayerServerExport), for the export tests
+
+The same MP_MOD_DIR also turns on mp-proto's protocol test (cargo test).
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(ROOT, "data")
+MOD_DIR = os.environ.get("MP_MOD_DIR", "")
+EXPORT_DIR = os.environ.get("MP_EXPORT_DIR", "")
+LUA_DIR = os.path.join(MOD_DIR, "Lua")
+EXPORT_LUA = os.path.join(EXPORT_DIR, "Lua")
+
+if not os.path.exists(os.path.join(LUA_DIR, "mod.lua")):
+    sys.exit(f"set MP_MOD_DIR to the SWS2_Multiplayer plugin folder (no Lua/mod.lua in '{MOD_DIR}')")
+
+# the wire codec lives with the mod (its own tests use it too)
+sys.path.insert(0, os.path.join(MOD_DIR, "tests"))
+
+
+def need_export_mod():
+    """For the tests that run the server export mod's scripts."""
+    if not os.path.exists(os.path.join(EXPORT_LUA, "MPX_Main.lua")):
+        sys.exit(f"set MP_EXPORT_DIR to the SWS2_MultiplayerServerExport plugin folder (no Lua/MPX_Main.lua in '{EXPORT_DIR}')")

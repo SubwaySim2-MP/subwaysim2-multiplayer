@@ -1,0 +1,452 @@
+//! Track network of a map, loaded from the file the mod exports (SWS2_MultiplayerServerExport/Lua/MPX_MapExport.lua).
+//!
+//! The game writes it to Documents/My Games/SubwaySim 2/MP_Map_<map>.lua; the content is
+//! JSON despite the extension. Segments are directed: every physical track piece exists
+//! twice, `reverse` links the two directions. Distances are metres from the segment start
+//! in its own direction, as in the game's RailwaySystem.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::json::{arr, as_f64, as_i64, as_str, obj_get, truthy};
+
+pub const FORMAT: &str = "SWS2_Multiplayer.map";
+/// The format id before the mod was renamed (2026-12-19); such exports still load.
+pub const FORMAT_LEGACY: &str = "UBahnSimBerlin_Multiplayer.map";
+pub const FORMAT_VERSION: i64 = 1;
+
+pub type SegId = i64;
+
+/// Piecewise constant value along a segment (speed limit, operation mode, ...).
+#[derive(Debug, Clone, Default)]
+pub struct Channel {
+    pub start: Option<f64>,
+    pub distances: Vec<f64>,
+    pub values: Vec<Option<f64>>,
+}
+
+impl Channel {
+    fn parse(v: &Value) -> Channel {
+        let mut changes: Vec<(f64, Option<f64>)> = arr(obj_get(v, "changes"))
+            .iter()
+            .filter_map(|c| {
+                let a = c.as_array()?;
+                Some((as_f64(a.first())?, as_f64(a.get(1))))
+            })
+            .collect();
+        changes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Channel {
+            start: as_f64(obj_get(v, "start")),
+            distances: changes.iter().map(|c| c.0).collect(),
+            values: changes.iter().map(|c| c.1).collect(),
+        }
+    }
+
+    /// The value at `distance` (bisect_right over the change positions).
+    pub fn at(&self, distance: f64) -> Option<f64> {
+        let i = self.distances.partition_point(|&d| d <= distance);
+        if i == 0 {
+            self.start
+        } else {
+            self.values[i - 1]
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub id: SegId,
+    pub length: f64,
+    pub reverse: Option<SegId>,
+    pub next: Vec<SegId>,
+    pub channels: HashMap<String, Channel>,
+}
+
+impl Segment {
+    pub fn is_switch(&self) -> bool {
+        self.next.len() > 1
+    }
+}
+
+/// A departing route of a main signal (the game's signal pathfinding, as exported).
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub target: Option<String>,
+    pub segments: Vec<SegId>,
+    pub priority: f64,
+    pub shunting: bool,
+    pub target_distance: Option<f64>,
+}
+
+/// What a probed signal shows for a route (MPX_MapExport.probeRouteSpeeds).
+#[derive(Debug, Clone, Default)]
+pub struct RouteSpeeds {
+    /// (aspect, limit) for a route without a signal speed
+    pub free: Option<(String, Option<f64>)>,
+    /// (route signal speed, aspect, limit)
+    pub speeds: Vec<(f64, String, Option<f64>)>,
+    /// aspect -> limit, where the signal shows the aspect an interlocking route asks for
+    pub interlocking: Vec<(String, Option<f64>)>,
+    /// the same for a self-block signal with only one free block, where that differs
+    pub one_block: Option<Box<RouteSpeeds>>,
+}
+
+impl RouteSpeeds {
+    fn parse(v: &Value) -> Option<RouteSpeeds> {
+        let o = v.as_object()?;
+        let free = o.get("free").and_then(|f| {
+            let a = f.as_array()?;
+            Some((as_str(a.first()).unwrap_or("").to_string(), as_f64(a.get(1))))
+        });
+        let speeds = arr(o.get("speeds"))
+            .iter()
+            .filter_map(|r| {
+                let a = r.as_array()?;
+                if a.len() < 3 {
+                    return None;
+                }
+                Some((as_f64(a.first())?, as_str(a.get(1)).unwrap_or("").to_string(), as_f64(a.get(2))))
+            })
+            .collect();
+        let interlocking = o
+            .get("interlocking")
+            .and_then(|i| i.as_object())
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), as_f64(Some(v)))).collect())
+            .unwrap_or_default();
+        let one_block = o.get("oneBlock").and_then(RouteSpeeds::parse).map(Box::new);
+        Some(RouteSpeeds { free, speeds, interlocking, one_block })
+    }
+
+    pub fn interlocking_limit(&self, aspect: &str) -> Option<Option<f64>> {
+        self.interlocking.iter().find(|(a, _)| a == aspect).map(|(_, v)| *v)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Signal {
+    pub id: String,
+    pub name: Option<String>,
+    pub cls: Option<String>,
+    pub segment: Option<SegId>,
+    pub distance: f64,
+    pub speed_limit: Option<f64>,
+    pub routes: Vec<Route>,
+    /// SignalDataContainer: route speed (since 2026-12-17)
+    pub signal_speed_limit: Option<f64>,
+    pub shunting_only: bool,
+    /// main signals: aspect name -> speed
+    pub aspects: Option<Vec<(String, Option<f64>)>>,
+    pub auto_block: bool,
+    pub route_speeds: Option<RouteSpeeds>,
+    /// SpeedLimitType: 1 Signal, 2 Sign, 3 TempSign
+    pub limit_type: Option<i64>,
+}
+
+impl Signal {
+    /// A speed limit sign (SpeedLimitSignal of type Sign or TempSign), any class.
+    pub fn is_speed_sign(&self) -> bool {
+        if !self.routes.is_empty() || !matches!(self.speed_limit, Some(v) if v != 0.0) {
+            return false;
+        }
+        match self.limit_type {
+            Some(t) => t == 2 || t == 3,
+            None => self.cls.as_deref() == Some("SpeedLimitSignal"),
+        }
+    }
+
+    pub fn aspect_speed(&self, aspect: &str) -> Option<Option<f64>> {
+        self.aspects.as_ref()?.iter().find(|(a, _)| a == aspect).map(|(_, v)| *v)
+    }
+}
+
+/// [from length, to length, segment, distance]
+pub type StopRange = (f64, f64, SegId, f64);
+
+#[derive(Debug, Clone)]
+pub struct Platform {
+    pub number: String,
+    pub segments: Vec<SegId>,
+    pub aim_segments: Vec<Option<SegId>>,
+    pub aim_distances: Vec<Option<f64>>,
+    /// per direction: where the game stops a train of that length, or None: the aim point
+    pub stop_points: Vec<Option<Vec<StopRange>>>,
+}
+
+fn round_half_even(x: f64) -> f64 {
+    let r = x.round();
+    if (x - x.trunc()).abs() == 0.5 {
+        2.0 * (x / 2.0).round()
+    } else {
+        r
+    }
+}
+
+impl Platform {
+    /// (segment, distance) where a train of `length` metres stops for direction 1 or 2, as
+    /// the game picks it (stop boards, the map's aim offset); the aim point without stop
+    /// point data or length. None if the platform has no aim point that way.
+    pub fn stop_point(&self, direction: usize, length: Option<f64>) -> Option<(SegId, f64)> {
+        if self.aim_segments.len() < direction {
+            return None;
+        }
+        let mut seg = self.aim_segments[direction - 1];
+        let mut dist = self.aim_distances.get(direction - 1).copied().flatten();
+        if let (Some(Some(ranges)), Some(length)) = (self.stop_points.get(direction - 1), length) {
+            if !ranges.is_empty() && length > 0.0 {
+                let n = round_half_even(length).max(ranges[0].0).min(ranges[ranges.len() - 1].1);
+                for &(lo, hi, s, d) in ranges {
+                    if lo <= n && n <= hi {
+                        seg = Some(s);
+                        dist = Some(d);
+                        break;
+                    }
+                }
+            }
+        }
+        Some((seg?, dist?))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Station {
+    pub name_short: String,
+    pub name_full: Option<String>,
+    /// in export order
+    pub platforms: Vec<Platform>,
+}
+
+impl Station {
+    pub fn platform(&self, number: &str) -> Option<&Platform> {
+        self.platforms.iter().find(|p| p.number == number)
+    }
+}
+
+#[derive(Debug)]
+pub struct MapData {
+    pub source: String,
+    pub map_name: String,
+    pub export_errors: i64,
+    pub segments: HashMap<SegId, Segment>,
+    pub signals: Vec<Signal>,
+    pub signal_index: HashMap<String, usize>,
+    pub stations: HashMap<String, Station>,
+    /// signal indices by directed segment, by distance
+    pub signals_by_segment: HashMap<SegId, Vec<usize>>,
+}
+
+impl MapData {
+    pub fn load(path: &Path) -> Result<MapData, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = text.trim_start_matches('\u{feff}');
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Self::from_value(&v, path.display().to_string())
+    }
+
+    pub fn from_value(v: &Value, source: String) -> Result<MapData, String> {
+        let format = as_str(obj_get(v, "format")).unwrap_or("");
+        if format != FORMAT && format != FORMAT_LEGACY {
+            return Err(format!("not a map export (format {format:?})"));
+        }
+        let version = as_i64(obj_get(v, "version"));
+        if version != Some(FORMAT_VERSION) {
+            return Err(format!("unsupported map format version {version:?} (expected {FORMAT_VERSION})"));
+        }
+        let mut segments = HashMap::new();
+        for s in arr(obj_get(v, "segments")) {
+            let Some(id) = as_i64(obj_get(s, "id")) else { continue };
+            let channels = obj_get(s, "channels")
+                .and_then(|c| c.as_object())
+                .map(|m| m.iter().map(|(k, c)| (k.clone(), Channel::parse(c))).collect())
+                .unwrap_or_default();
+            segments.insert(
+                id,
+                Segment {
+                    id,
+                    length: as_f64(obj_get(s, "length")).unwrap_or(0.0),
+                    reverse: as_i64(obj_get(s, "reverse")),
+                    next: arr(obj_get(s, "next")).iter().filter_map(|n| as_i64(Some(n))).collect(),
+                    channels,
+                },
+            );
+        }
+        let mut signals = Vec::new();
+        for s in arr(obj_get(v, "signals")) {
+            let Some(id) = as_str(obj_get(s, "id")) else { continue };
+            let routes = arr(obj_get(s, "routes"))
+                .iter()
+                .map(|r| Route {
+                    target: as_str(obj_get(r, "target")).map(str::to_string),
+                    segments: arr(obj_get(r, "segments")).iter().filter_map(|n| as_i64(Some(n))).collect(),
+                    priority: as_f64(obj_get(r, "priority")).unwrap_or(0.0),
+                    shunting: obj_get(r, "shunting").and_then(|b| b.as_bool()).unwrap_or(false),
+                    target_distance: as_f64(obj_get(r, "targetDistance")),
+                })
+                .collect();
+            let aspects = obj_get(s, "aspects").and_then(|a| a.as_object()).map(|m| {
+                m.iter().map(|(k, a)| (k.clone(), as_f64(obj_get(a, "speed")))).collect::<Vec<_>>()
+            });
+            signals.push(Signal {
+                id: id.to_string(),
+                name: as_str(obj_get(s, "name")).map(str::to_string),
+                cls: as_str(obj_get(s, "class")).map(str::to_string),
+                segment: as_i64(obj_get(s, "segment")),
+                distance: as_f64(obj_get(s, "distance")).unwrap_or(0.0),
+                speed_limit: as_f64(obj_get(s, "speedLimit")),
+                routes,
+                signal_speed_limit: as_f64(obj_get(s, "signalSpeedLimit")),
+                shunting_only: truthy(obj_get(s, "shuntingOnly")),
+                aspects,
+                auto_block: truthy(obj_get(s, "autoBlock")),
+                route_speeds: obj_get(s, "routeSpeeds").and_then(RouteSpeeds::parse),
+                limit_type: as_i64(obj_get(s, "limitType")),
+            });
+        }
+        let signal_index = signals.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        let mut stations = HashMap::new();
+        for s in arr(obj_get(v, "stations")) {
+            let Some(name) = as_str(obj_get(s, "nameShort")) else { continue };
+            let platforms = arr(obj_get(s, "platforms"))
+                .iter()
+                .map(|p| Platform {
+                    number: match obj_get(p, "number") {
+                        Some(Value::String(n)) => n.clone(),
+                        Some(n) => n.to_string(),
+                        None => String::new(),
+                    },
+                    segments: arr(obj_get(p, "segments")).iter().filter_map(|n| as_i64(Some(n))).collect(),
+                    aim_segments: arr(obj_get(p, "aimSegments")).iter().map(|n| as_i64(Some(n))).collect(),
+                    aim_distances: arr(obj_get(p, "aimDistances")).iter().map(|n| as_f64(Some(n))).collect(),
+                    stop_points: arr(obj_get(p, "stopPoints"))
+                        .iter()
+                        .map(|dir| {
+                            let ranges: Vec<StopRange> = dir
+                                .as_array()?
+                                .iter()
+                                .filter_map(|r| {
+                                    let a = r.as_array()?;
+                                    Some((
+                                        as_f64(a.first())?,
+                                        as_f64(a.get(1))?,
+                                        as_i64(a.get(2))?,
+                                        as_f64(a.get(3))?,
+                                    ))
+                                })
+                                .collect();
+                            if ranges.is_empty() {
+                                None
+                            } else {
+                                Some(ranges)
+                            }
+                        })
+                        .collect(),
+                })
+                .collect();
+            stations.insert(
+                name.to_string(),
+                Station {
+                    name_short: name.to_string(),
+                    name_full: as_str(obj_get(s, "nameFull")).map(str::to_string),
+                    platforms,
+                },
+            );
+        }
+        let mut signals_by_segment: HashMap<SegId, Vec<usize>> = HashMap::new();
+        for (i, s) in signals.iter().enumerate() {
+            if let Some(seg) = s.segment {
+                signals_by_segment.entry(seg).or_default().push(i);
+            }
+        }
+        for list in signals_by_segment.values_mut() {
+            list.sort_by(|a, b| signals[*a].distance.total_cmp(&signals[*b].distance));
+        }
+        Ok(MapData {
+            source,
+            map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
+            export_errors: as_i64(obj_get(v, "errors")).unwrap_or(0),
+            segments,
+            signals,
+            signal_index,
+            stations,
+            signals_by_segment,
+        })
+    }
+
+    pub fn signal(&self, id: &str) -> Option<&Signal> {
+        self.signal_index.get(id).map(|&i| &self.signals[i])
+    }
+
+    /// Problems; an empty list means the network is consistent.
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut ids: Vec<&SegId> = self.segments.keys().collect();
+        ids.sort();
+        for id in ids {
+            let seg = &self.segments[id];
+            if seg.length <= 0.0 {
+                problems.push(format!("segment {}: length {}", seg.id, seg.length));
+            }
+            match seg.reverse.and_then(|r| self.segments.get(&r)) {
+                None => problems.push(format!("segment {}: reverse {:?} missing", seg.id, seg.reverse)),
+                Some(rev) if rev.reverse != Some(seg.id) => {
+                    problems.push(format!("segment {}: reverse {} does not point back", seg.id, rev.id))
+                }
+                Some(rev) if (rev.length - seg.length).abs() > 0.01 => {
+                    problems.push(format!("segment {}: length differs from its reverse", seg.id))
+                }
+                _ => {}
+            }
+            for n in &seg.next {
+                if !self.segments.contains_key(n) {
+                    problems.push(format!("segment {}: next {n} missing", seg.id));
+                }
+            }
+        }
+        for sig in &self.signals {
+            if !sig.segment.is_some_and(|s| self.segments.contains_key(&s)) {
+                problems.push(format!("signal {}: segment {:?} missing", sig.id, sig.segment));
+            }
+            for r in &sig.routes {
+                if let Some(t) = &r.target {
+                    if !self.signal_index.contains_key(t) {
+                        problems.push(format!("signal {}: route target {t} missing", sig.id));
+                    }
+                }
+                if let Some(s) = r.segments.iter().find(|s| !self.segments.contains_key(s)) {
+                    problems.push(format!("signal {}: route segment {s} missing", sig.id));
+                }
+            }
+        }
+        for st in self.stations.values() {
+            for p in &st.platforms {
+                if let Some(s) = p.segments.iter().find(|s| !self.segments.contains_key(s)) {
+                    problems.push(format!("platform {}/{}: segment {s} missing", st.name_short, p.number));
+                }
+            }
+        }
+        problems
+    }
+
+    pub fn summary(&self) -> String {
+        let physical: Vec<&Segment> =
+            self.segments.values().filter(|s| s.reverse.is_none_or(|r| s.id < r)).collect();
+        let length: f64 = physical.iter().map(|s| s.length).sum();
+        let switches = self.segments.values().filter(|s| s.is_switch()).count();
+        let routes: usize = self.signals.iter().map(|s| s.routes.len()).sum();
+        let platforms: usize = self.stations.values().map(|s| s.platforms.len()).sum();
+        format!(
+            "map {}: {} directed segments ({} physical, {:.1} km), {} switch branches, {} signals with {} routes, {} stations with {} platforms{}",
+            if self.map_name.is_empty() { "?" } else { &self.map_name },
+            self.segments.len(),
+            physical.len(),
+            length / 1000.0,
+            switches,
+            self.signals.len(),
+            routes,
+            self.stations.len(),
+            platforms,
+            if self.export_errors != 0 { format!(", {} export errors", self.export_errors) } else { String::new() }
+        )
+    }
+}

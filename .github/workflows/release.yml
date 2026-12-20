@@ -1,0 +1,42 @@
+name: Release
+
+# Push a tag such as v0.9.0 (same version as Cargo.toml and the mods). The mod paks are
+# built by hand and attached to the mod repositories' releases.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p mp-server -p mp-relay -p mp-launcher
+      - shell: pwsh
+        run: |
+          $dir = "sws2-multiplayer-${{ github.ref_name }}-windows"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/mp-server.exe, target/release/mp-relay.exe, target/release/mp-launcher.exe, target/release/mp-sim.exe, mp-server.example.toml, README.md $dir
+          Compress-Archive $dir "$dir.zip"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: sws2-multiplayer-*-windows.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p mp-server -p mp-relay
+      - run: |
+          dir="sws2-multiplayer-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir "$dir"
+          cp target/release/mp-server target/release/mp-relay target/release/mp-sim mp-server.example.toml README.md "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: sws2-multiplayer-*-linux-x86_64.tar.gz
