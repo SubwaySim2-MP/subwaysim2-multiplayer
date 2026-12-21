@@ -203,7 +203,9 @@ def aspects():
     check(aspect() == "Hp3" and L.eval("#logged == 1 and logged[1]:find('would show any (in the way: route of train 6 from X#S)', 1, true) ~= nil"),
           "with the train in the way")
     L.execute("cc._lockedSegmentsPartial[11] = nil; lock(11, own)")
-    L.execute("own.mpWanted.aspectRoute = 'gone'")
+    L.execute("function own:getRequiresOnSight() return true end")
+    check(aspect() == "Hp1", "a train on sight, the server's route isn't Hp4: the game's own choice (else the signal stays at stop)")
+    L.execute("own.getRequiresOnSight = nil; own.mpWanted.aspectRoute = 'gone'")
     check(aspect() == "Hp1", "a route this game doesn't have: its own choice")
     L.execute("own.mpWanted.aspectRoute = ''")
     check(blocks() == 2, "nor does the train's next route")

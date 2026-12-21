@@ -198,6 +198,9 @@ function MP_Signals.installOwnLocks(controlCenter)
 						MP_Signals.compareChoice(routeSection, route, function()
 							return getAspectForSection(manager, routeSection);
 						end);
+						if route.aspect ~= "Hp4" and routeSection.getRequiresOnSight ~= nil and routeSection:getRequiresOnSight() then
+							break;		-- the signal would stay at stop: only Hp4 lets a train run on sight
+						end;
 						return route.aspect, route;
 					end;
 				end;

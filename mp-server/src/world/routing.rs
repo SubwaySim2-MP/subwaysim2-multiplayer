@@ -235,3 +235,55 @@ impl Router {
         trail
     }
 }
+
+/// Where the switches lead now. As in the game, setting a route sets those on its way, in
+/// both directions of the track; the others stay as the last route left them.
+pub struct Switches {
+    map: Arc<MapData>,
+    next: HashMap<SegId, SegId>,
+}
+
+impl Switches {
+    pub fn new(map: Arc<MapData>) -> Self {
+        Self { next: map.switch_states.clone(), map }
+    }
+
+    /// RailwaySystem.setSwitchesForPathSegments, for the path and its way back.
+    pub fn set_path(&mut self, path: &[SegId]) {
+        for w in path.windows(2) {
+            self.set(w[0], w[1]);
+            let back = |s: SegId| self.map.segments.get(&s).and_then(|s| s.reverse);
+            if let (Some(a), Some(b)) = (back(w[1]), back(w[0])) {
+                self.set(a, b);
+            }
+        }
+    }
+
+    fn set(&mut self, seg: SegId, next: SegId) {
+        if self.map.segments.get(&seg).is_some_and(|s| s.is_switch() && s.next.contains(&next)) {
+            self.next.insert(seg, next);
+        }
+    }
+
+    /// The segment a train comes to after this one.
+    pub fn next(&self, seg: SegId) -> Option<SegId> {
+        let s = self.map.segments.get(&seg)?;
+        self.next.get(&seg).filter(|n| s.next.contains(n)).or(s.next.first()).copied()
+    }
+
+    /// The way from `src` to `dst` as the switches are set now (RailwaySystem.
+    /// getDistanceBetweenSegments), at most `hops` segments: (length, segments).
+    pub fn way(&self, src: Pos, dst: Pos, hops: usize) -> Option<(f64, Vec<SegId>)> {
+        let (mut seg, mut length) = (src.0, -src.1);
+        let mut segments = vec![seg];
+        while seg != dst.0 || (segments.len() == 1 && dst.1 < src.1) {
+            if segments.len() > hops {
+                return None;
+            }
+            length += self.map.segments.get(&seg)?.length;
+            seg = self.next(seg)?;
+            segments.push(seg);
+        }
+        Some((length + dst.1, segments))
+    }
+}

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use mp_server::gamedata::GameData;
 use mp_server::mapdata::MapData;
-use mp_server::world::routing::Router;
+use mp_server::world::routing::{Router, Switches};
 use mp_server::world::selfblock::{Occupancy, SelfBlock};
 use mp_server::world::signalspeed::SignalSpeeds;
 
@@ -285,17 +285,21 @@ fn interlocking_choice() {
     let router = Router::new(m.clone());
     let ss = SignalSpeeds::new(m.clone(), Some(&gd));
     // `taken`: segments other trains are on
-    let choose = |sig: &str, taken: &[i64], from: &[&str], authority: f64| {
+    let choose_at = |to: i64, sig: &str, taken: &[i64], from: &[&str], authority: f64| {
+        let mut switches = Switches::new(m.clone());
+        switches.set_path(&[2, to]);
         let from: Vec<String> = from.iter().map(|s| s.to_string()).collect();
         let free = |pieces: &[(i64, f64, f64)]| {
             !pieces.iter().any(|p| taken.iter().any(|&t| router.canonical(t, 0.).0 == p.0))
         };
-        ss.choose(&router, m.signal(sig).unwrap(), &from, authority, &free).map(|c| c.route)
+        ss.choose(&router, &switches, m.signal(sig).unwrap(), &from, authority, &free).map(|c| c.route)
     };
+    let choose = |sig: &str, taken: &[i64], from: &[&str], authority: f64| choose_at(4, sig, taken, from, authority);
     let some = |s: &str| Some(s.to_string());
     assert_eq!(choose("D1", &[], &[], 190.), some("d1-way"), "the way on is free: Hp1, though the train's route ends before");
-    assert_eq!(choose("D1", &[4], &[], 190.), some("d1-5"), "the way on taken, the siding free: the siding's aspect");
-    assert_eq!(choose("D1", &[3, 4], &[], 190.), some("d1"), "both taken: the route without a target");
+    assert_eq!(choose("D1", &[4], &[], 190.), some("d1"), "the way on taken; the switch doesn't lead to the siding");
+    assert_eq!(choose_at(3, "D1", &[], &[], 190.), some("d1-5"), "the switch still set to the siding: its aspect");
+    assert_eq!(choose_at(3, "D1", &[3], &[], 190.), some("d1"), "and the siding taken: the route without a target");
     assert_eq!(choose("D1", &[5], &[], 190.), some("d1-way"), "a train beyond the target doesn't matter");
     assert_eq!(choose("E1", &[], &["X#A1", "X#K2"], 190.), some("e1-k"), "`from` a signal passed before");
     assert_eq!(choose("E1", &[], &["X#A1"], 190.), some("e1"));
@@ -304,5 +308,28 @@ fn interlocking_choice() {
     assert_eq!(choose("U1", &[6], &[], 700.), some("u1"), "freeUntil taken");
     assert_eq!(choose("V1", &[], &[], 190.), some("v1-way"), "the vias must be on the way");
     assert_eq!(choose("V", &[], &[], 190.), None, "no interlocking routes");
-    assert!(ss.choose(&router, m.signal("D1").unwrap(), &[], 190., &|_| true).unwrap().upgrade);
+    assert!(ss.choose(&router, &Switches::new(m.clone()), m.signal("D1").unwrap(), &[], 190., &|_| true).unwrap().upgrade);
+}
+
+/// The exported switch states, and what setting a route does to them.
+#[test]
+fn switches() {
+    // 1 -> 2 -> 3 or 4, all with their other direction (11, 12, 13, 14)
+    let v = json!({ "format": "SWS2_Multiplayer.map", "version": 1, "mapName": "Test", "signals": [], "stations": [],
+        "switchStates": { "12": 4 }, "segments": [
+        { "id": 1, "length": 100.0, "next": [2], "reverse": 11 }, { "id": 11, "length": 100.0, "next": [], "reverse": 1 },
+        { "id": 2, "length": 100.0, "next": [3, 4], "reverse": 12 }, { "id": 12, "length": 100.0, "next": [11], "reverse": 2 },
+        { "id": 3, "length": 100.0, "next": [], "reverse": 13 }, { "id": 13, "length": 100.0, "next": [12], "reverse": 3 },
+        { "id": 4, "length": 100.0, "next": [], "reverse": 14 }, { "id": 14, "length": 100.0, "next": [12], "reverse": 4 },
+    ] });
+    let mut s = Switches::new(Arc::new(MapData::from_value(&v, "test".into()).unwrap()));
+    assert_eq!(s.next(2), Some(4), "named by the other direction of the segment before the switch");
+    assert_eq!(s.way((1, 10.), (4, 30.), 100), Some((220., vec![1, 2, 4])));
+    assert_eq!(s.way((1, 10.), (3, 30.), 100), None, "not where the switch leads");
+    assert_eq!(s.way((1, 10.), (4, 30.), 1), None, "too many segments");
+    assert_eq!(s.way((1, 10.), (1, 5.), 100), None, "behind the start");
+    s.set_path(&[1, 2, 3]);
+    assert_eq!(s.next(2), Some(3), "set by a route over it");
+    s.set_path(&[14, 12, 11]);
+    assert_eq!(s.next(2), Some(4), "also by one from the other side");
 }

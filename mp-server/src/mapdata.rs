@@ -236,6 +236,22 @@ pub struct MapData {
     pub stations: HashMap<String, Station>,
     /// signal indices by directed segment, by distance
     pub signals_by_segment: HashMap<SegId, Vec<usize>>,
+    /// where the switches lead when the game starts: segment -> next segment
+    pub switch_states: HashMap<SegId, SegId>,
+}
+
+/// RailwaySystem.getSwitchStates names a switch by the segment that leads *away* from its
+/// tip: {"821": 822} means that a train on 820, the other direction of 821, goes on to 822.
+fn parse_switch_states(states: Option<&Value>, segments: &HashMap<SegId, Segment>) -> HashMap<SegId, SegId> {
+    let Some(states) = states.and_then(|s| s.as_object()) else { return HashMap::new() };
+    states
+        .iter()
+        .filter_map(|(key, next)| {
+            let next = as_i64(Some(next))?;
+            let tip = segments.get(&key.parse().ok()?)?.reverse?;
+            segments.get(&tip)?.next.contains(&next).then_some((tip, next))
+        })
+        .collect()
 }
 
 impl MapData {
@@ -374,6 +390,7 @@ impl MapData {
             source,
             map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
             export_errors: as_i64(obj_get(v, "errors")).unwrap_or(0),
+            switch_states: parse_switch_states(obj_get(v, "switchStates"), &segments),
             segments,
             signals,
             signal_index,

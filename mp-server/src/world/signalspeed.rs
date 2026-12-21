@@ -20,9 +20,10 @@
 //! interlocking aspect's speed, else the route's signal speed, else no limit.
 //!
 //! Which interlocking route gives the aspect (`choose`) follows the game's aspect check:
-//! the first one whose target is *free*, whether or not the train goes there (Fehrbelliner
-//! Platz: the way on taken but the siding free gives the siding's Hp3, 25 km/h, also to a
-//! train that only runs into the platform). The server chooses once, when it announces the
+//! the first one whose target can be reached *as the switches are set now* on a free way,
+//! whether or not the train goes there (Fehrbelliner Platz: with the switches behind the
+//! platform still set to the free siding, a train that only runs into the platform gets the
+//! siding's Hp3, 25 km/h). The server chooses once, when it announces the
 //! route, and tells the clients (ROUTE_SET aspectRoute), so all show the same.
 //!
 //! Not modelled: excludeDestinations.
@@ -32,7 +33,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::routing::{Piece, Pos, Router};
+use super::routing::{Piece, Pos, Router, Switches};
 
 use crate::gamedata::GameData;
 use crate::json::{arr, as_str, obj_get};
@@ -43,6 +44,8 @@ pub const MATCH_LOOKAHEAD_SECTIONS: usize = 4;
 pub const NO_LIMIT: f64 = 999.0;
 /// m: InterlockingManager.CLEAR_UNTIL_EXTENSION
 const CLEAR_UNTIL_EXTENSION: f64 = 500.0;
+/// segments: InterlockingManager.APPROACH_HOP_LIMIT
+const HOP_LIMIT: usize = 100;
 
 fn pieces(router: &Router, way: &[Piece]) -> Vec<Piece> {
     way.iter().filter(|p| p.2 > p.1).map(|&(seg, lo, hi)| router.canonical_piece(seg, lo, hi)).collect()
@@ -129,12 +132,14 @@ impl SignalSpeeds {
 
     /// The first interlocking route of `sig` that fits, as InterlockingManager.
     /// _findMatchingRoute does for an aspect; None: the signal has none.
+    /// `switches`: with those of the train's route from the signal set,
     /// `came_from`: names of the signals of the train's routes before this one (`from`),
     /// `authority`: metres from the signal to the end of the train's routes so far,
     /// `is_free`: no other train on these pieces or with a route over them.
     pub fn choose(
         &self,
         router: &Router,
+        switches: &Switches,
         sig: &Signal,
         came_from: &[String],
         authority: f64,
@@ -147,14 +152,14 @@ impl SignalSpeeds {
             }
             if let Some(target) = &route.target {
                 // _isTargetFree
-                match self.way_to(router, from, target) {
+                match self.way_to(router, switches, from, target) {
                     Some((_, way)) if self.vias_on(&route.via, &way) && is_free(&pieces(router, &way)) => {}
                     _ => return false,
                 }
             }
             if let Some(marker) = &route.free_until {
                 // _isPathFreeUntil: a marker the train's routes don't come near is not asked
-                if let Some((length, way)) = self.way_to(router, from, marker) {
+                if let Some((length, way)) = self.way_to(router, switches, from, marker) {
                     if length - authority <= CLEAR_UNTIL_EXTENSION && !is_free(&pieces(router, &way)) {
                         return false;
                     }
@@ -165,15 +170,15 @@ impl SignalSpeeds {
         Some(Choice { route: route.name.clone(), aspect: route.aspect.clone(), upgrade: route.upgrade })
     }
 
-    /// The shortest way to a signal or marker: (length, (segment, from, to) in driving
+    /// The way to a signal or marker as the switches are set: (length, (segment, from, to) in driving
     /// order). Markers count in both directions of the track.
-    fn way_to(&self, router: &Router, from: Pos, name: &str) -> Option<(f64, Vec<Piece>)> {
+    fn way_to(&self, router: &Router, switches: &Switches, from: Pos, name: &str) -> Option<(f64, Vec<Piece>)> {
         let target = &self.map.signals[*self.by_name.get(name)?];
         let to = (target.segment?, target.distance);
-        let mut best = router.path(from, to);
+        let mut best = switches.way(from, to, HOP_LIMIT);
         if target.routes.is_empty() {
             if let Some(back) = router.reverse(to.0) {
-                if let Some(other) = router.path(from, (back, router.length(back) - to.1)) {
+                if let Some(other) = switches.way(from, (back, router.length(back) - to.1), HOP_LIMIT) {
                     if best.as_ref().is_none_or(|b| other.0 < b.0) {
                         best = Some(other);
                     }

@@ -47,7 +47,7 @@ use rand::{Rng, SeedableRng};
 use serde_json::Value;
 
 use super::clock::WorldClock;
-use super::routing::{Piece, Pos, Router};
+use super::routing::{Piece, Pos, Router, Switches};
 use super::selfblock::{taken, Occupancy, SelfBlock};
 use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
 use crate::gamedata::{Draw, GameData, Stop, Timetable};
@@ -488,6 +488,7 @@ pub struct Traffic {
     /// main signals with routes, by directed segment: (distance, signal index)
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
     pub signal_speeds: SignalSpeeds,
+    switches: Switches,
     self_block: SelfBlock,
     departure_signal_delay: Option<(f64, f64)>,
     pub route_set_time: f64,
@@ -554,6 +555,7 @@ impl Traffic {
         let times: Vec<f64> = profiles.iter().filter_map(|p| as_f64(obj_get(p, "routeSettingTime"))).collect();
         let route_set_time = times.iter().cloned().fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t)))).unwrap_or(5.0)
             + ROUTE_SET_MARGIN;
+        let switches = Switches::new(map.clone());
         let signal_speeds = SignalSpeeds::new(map.clone(), Some(&data));
         let self_block = SelfBlock::new(map.clone(), system);
         let mut log = Vec::new();
@@ -593,6 +595,7 @@ impl Traffic {
             block_signals,
             route_signals,
             signal_speeds,
+            switches,
             self_block,
             departure_signal_delay,
             route_set_time,
@@ -1216,6 +1219,7 @@ impl Traffic {
                     self.stats.routes_unmatched += 1;
                     continue;
                 };
+                self.switches.set_path(&self.map.signals[sig].routes[index - 1].segments);
                 let mut entry = RouteEntry {
                     signal: sig_id,
                     route: index,
@@ -1252,7 +1256,7 @@ impl Traffic {
     /// authority ending s_end metres ahead of its front.
     fn choose_aspect(&self, train: &Train, sig: usize, odo: f64, s_end: f64, occupancy: &Occupancy) -> Option<Choice> {
         let authority = train.odo + s_end - odo;
-        self.signal_speeds.choose(&self.router, &self.map.signals[sig], &train.recent_signals, authority, &|pieces| {
+        self.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], &train.recent_signals, authority, &|pieces| {
             !taken(pieces, occupancy, train.id)
         })
     }
@@ -2001,6 +2005,7 @@ impl Traffic {
         }
         let occupancy = if redo.is_empty() { Occupancy::new() } else { self.occupancy(Some(train)) };
         for (e, index, si) in redo {
+            self.switches.set_path(&map.signals[si].routes[index - 1].segments);
             let mut entry = RouteEntry {
                 aspect: self.choose_aspect(train, si, e.odo, train.eoa - train.odo, &occupancy),
                 route: index,
