@@ -193,6 +193,15 @@ end;
 ---------------------------------------------------------------------------------------
 -- update
 
+--- Why a server with another protocol version can't be joined, for the player.
+function MP_Session.protocolMismatchText(serverVersion)
+	local advice = serverVersion > MP_Config.PROTOCOL_VERSION
+		and "your multiplayer mod is too old for this server, install the current one"
+		or "the server is older than your multiplayer mod and has to be updated";
+	return string.format("%s (mod %s with protocol %d, server protocol %d)",
+		advice, MP_Config.MOD_VERSION, MP_Config.PROTOCOL_VERSION, serverVersion);
+end;
+
 function MP_Session:beginJoin(connection, info)
 	self.state	= "joining";
 	self.server	= {
@@ -241,7 +250,7 @@ function MP_Session:update(dt)
 			if connection == nil then
 				self:stop("no server found (is the server or the MP launcher running?)");
 			elseif info.version ~= MP_Config.PROTOCOL_VERSION then
-				self:stop(string.format("server has protocol %d, this mod has %d", info.version, MP_Config.PROTOCOL_VERSION));
+				self:stop(MP_Session.protocolMismatchText(info.version));
 			else
 				self:beginJoin(connection, info);
 			end;
@@ -256,6 +265,7 @@ function MP_Session:update(dt)
 				version		= MP_Config.PROTOCOL_VERSION,
 				playerName	= MP_Session.getPlayerName(),
 				mapName		= MP_Session.getMapName(),
+				modVersion	= MP_Config.MOD_VERSION,
 			});
 		end;
 

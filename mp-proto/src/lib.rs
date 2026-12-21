@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod modfiles;
 pub mod protocol;
+pub mod version;
 pub mod wire;
 
 pub use protocol::{decode, encode, msg, name, schema, seq_diff, Data, Val, HEADER, PROTOCOL_VERSION};

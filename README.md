@@ -93,6 +93,10 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
   server's own PC joins without logging in; other PCs on the LAN use the launcher, which
   finds such a server by its address (it does not answer the LAN search).
 - **Live map:** `web_map = true` (or `--web-map`), see below.
+- **Mod version:** a game with another protocol version, or with a mod older than the
+  server needs (`MIN_MOD_VERSION` in `mp-proto/src/version.rs`), can't join; the game's main
+  menu says why. `min_mod_version = "0.9.1"` asks for a newer mod, for example after you
+  handed out a new pak.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:

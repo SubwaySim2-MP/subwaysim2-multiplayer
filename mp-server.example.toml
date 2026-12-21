@@ -25,6 +25,11 @@ max_players = 16
 # track layout, which is derived game content. With a password, visitors have to enter it.
 web_map = false
 
+# The oldest version of the multiplayer mod that may join (the version in its mod.lua).
+# Older ones get told to update. Set it when you hand out a new pak and everybody has to
+# use it. The server has a minimum of its own; this can only raise it.
+# min_mod_version = "0.9.1"
+
 # Repaints: for a train composition the timetables ask for, the compositions the server
 # spawns instead, with weights. In SubwaySim 2 a repaint is its own train composition
 # (a repaint mod's trainComposition). Names are content names as the game knows them;

@@ -64,9 +64,11 @@ MP_Msg = {
 };
 
 MP_Protocol.SCHEMA = {
+	-- DISCOVER and SERVER_INFO stay as they are in every protocol version: with them the
+	-- game finds out that the versions differ
 	[MP_Msg.DISCOVER]		= { {"nonce", "u32"}, {"version", "u16"} },
 	[MP_Msg.SERVER_INFO]	= { {"nonce", "u32"}, {"version", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"players", "u8"}, {"maxPlayers", "u8"} },
-	[MP_Msg.JOIN_REQUEST]	= { {"nonce", "u32"}, {"version", "u16"}, {"playerName", "str"}, {"mapName", "str"} },
+	[MP_Msg.JOIN_REQUEST]	= { {"nonce", "u32"}, {"version", "u16"}, {"playerName", "str"}, {"mapName", "str"}, {"modVersion", "str"} },
 	[MP_Msg.JOIN_ACCEPT]	= { {"nonce", "u32"}, {"playerId", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"worldTime", "u32"} },
 	[MP_Msg.JOIN_REJECT]	= { {"nonce", "u32"}, {"reason", "str"} },
 	[MP_Msg.PING]			= { {"seq", "u16"}, {"clientTime", "u32"}, {"rtt", "u16"} },

@@ -7,6 +7,7 @@
 //! password = "secret"          # empty or missing: open server
 //! max_players = 16
 //! web_map = true               # live map for browsers on the WebSocket port
+//! min_mod_version = "0.9.1"    # turn down players with an older mod
 //!
 //! # Repaints: for a composition a timetable asks for, the compositions spawned instead,
 //! # with weights (a repaint mod's trainComposition, see the game's sample repaint mods).
@@ -24,6 +25,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use mp_proto::version;
+
 use crate::gamedata::GameData;
 use crate::world::traffic::Repaints;
 
@@ -40,6 +43,8 @@ pub struct FileConfig {
     pub max_players: Option<usize>,
     /// serve the live map on the WebSocket port (default: no)
     pub web_map: bool,
+    /// oldest mod that may join, if newer than the one the server needs anyway
+    pub min_mod_version: Option<String>,
     /// composition -> repaint composition -> weight
     pub repaints: BTreeMap<String, BTreeMap<String, f64>>,
 }
@@ -66,6 +71,17 @@ impl FileConfig {
     /// The password, if one is set (an empty one means none).
     pub fn password(&self) -> Option<String> {
         self.password.clone().filter(|p| !p.is_empty())
+    }
+
+    /// The oldest mod that may join: `min_mod_version`, but never older than the server needs.
+    pub fn min_mod_version(&self) -> Result<String, String> {
+        let built_in = version::MIN_MOD_VERSION;
+        match self.min_mod_version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            None => Ok(built_in.into()),
+            Some(v) if !version::is_version(v) => Err(format!("min_mod_version \"{v}\" is no version like \"0.9.1\"")),
+            Some(v) if version::is_new_enough(v, built_in) => Ok(v.into()),
+            Some(_) => Ok(built_in.into()),
+        }
     }
 
     /// The repaint table for the traffic, and warnings about it. With game data, names it
@@ -170,6 +186,12 @@ web_map = true
         assert_eq!(c.password(), None);
         assert_eq!(c.max_players, Some(4));
         assert!(c.web_map && !FileConfig::default().web_map);
+        let min = |text: &str| FileConfig::parse(text).unwrap().min_mod_version();
+        assert_eq!(c.min_mod_version().as_deref(), Ok(version::MIN_MOD_VERSION));
+        assert_eq!(min("min_mod_version = \"\"").as_deref(), Ok(version::MIN_MOD_VERSION));
+        assert_eq!(min("min_mod_version = \"0.1\"").as_deref(), Ok(version::MIN_MOD_VERSION), "not below the server's own");
+        assert_eq!(min("min_mod_version = \"99.1\"").as_deref(), Ok("99.1"));
+        assert!(min("min_mod_version = \"newest\"").is_err());
         let (t, w) = c.repaint_table(None);
         assert_eq!(t.len(), 1);
         assert_eq!(t["A3L92_2x"], vec![("A3L92_2x".to_string(), 3.0), ("mods.R.A3L92_2x_Red".to_string(), 1.0)]);

@@ -290,6 +290,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         mod_files: load_mod(&args)?,
         password: file.password(),
         web_map: args.web_map || file.web_map,
+        min_mod_version: file.min_mod_version()?,
     };
     if cfg.password.is_some() && cfg.ws_port == 0 {
         log("The server has a password but no WebSocket port (--ws-port 0): only a game on this PC can join.");

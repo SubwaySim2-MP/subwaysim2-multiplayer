@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 pub const HEADER: u8 = 180;
 
 #[allow(dead_code)]
@@ -175,7 +175,13 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
             ("players", U8),
             ("maxPlayers", U8),
         ],
-        msg::JOIN_REQUEST => &[("nonce", U32), ("version", U16), ("playerName", Str), ("mapName", Str)],
+        msg::JOIN_REQUEST => &[
+            ("nonce", U32),
+            ("version", U16),
+            ("playerName", Str),
+            ("mapName", Str),
+            ("modVersion", Str),
+        ],
         msg::JOIN_ACCEPT => &[
             ("nonce", U32),
             ("playerId", U16),

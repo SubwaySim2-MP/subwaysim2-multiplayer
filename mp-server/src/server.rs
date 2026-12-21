@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use mp_proto::modfiles::{self, ModFiles};
+use mp_proto::version;
 use mp_proto::{decode, encode, msg, seq_diff, unframe, Data, Val, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, UdpSocket};
@@ -131,6 +132,8 @@ pub struct Config {
     pub password: Option<String>,
     /// serve the live map (see `web`) on the WebSocket port
     pub web_map: bool,
+    /// players with an older mod are turned down
+    pub min_mod_version: String,
 }
 
 /// Login state of a WebSocket connection (servers with a password).
@@ -437,9 +440,21 @@ impl Server {
             s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
             log(format!("Rejected join from {}: {reason}", s.describe(addr)));
         };
-        let version = data.int("version");
-        if version != PROTOCOL_VERSION as i64 {
-            reject(self, format!("Protocol version {version}, server has {PROTOCOL_VERSION}"));
+        let protocol = data.int("version");
+        if protocol != PROTOCOL_VERSION as i64 {
+            reject(self, format!("Protocol version {protocol}, server has {PROTOCOL_VERSION}"));
+            return;
+        }
+        let mod_version = sanitize(data.str("modVersion"), MAX_NAME_LENGTH);
+        if !version::is_new_enough(&mod_version, &self.cfg.min_mod_version) {
+            reject(
+                self,
+                format!(
+                    "Your multiplayer mod ({}) is too old, this server needs {} or newer",
+                    if mod_version.is_empty() { "unknown version" } else { &mod_version },
+                    self.cfg.min_mod_version
+                ),
+            );
             return;
         }
         if self.peers.contains_key(&addr) {
@@ -472,7 +487,7 @@ impl Server {
         self.peers.insert(addr, peer);
         self.channels.insert(addr, Channel::default());
         self.send_accept(addr);
-        log(format!("{name} joined from {} (player {id}).", self.describe(addr)));
+        log(format!("{name} joined from {} (player {id}, mod {mod_version}).", self.describe(addr)));
         self.send_player_list();
         for look in self.avatars.looks_for(id) {
             self.send_reliable(addr, msg::PLAYER_LOOK, look);
@@ -887,8 +902,9 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
 
     log(format!(
-        "Server '{}' listening on UDP {addr} (protocol {PROTOCOL_VERSION}, max {} players{})",
+        "Server '{}' listening on UDP {addr} (protocol {PROTOCOL_VERSION}, mod {} or newer, max {} players{})",
         cfg.name,
+        cfg.min_mod_version,
         cfg.max_players,
         if cfg.password.is_some() { ", password: players log in through the launcher or mp-relay --password" } else { "" }
     ));

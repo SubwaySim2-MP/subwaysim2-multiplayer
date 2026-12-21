@@ -428,7 +428,7 @@ function MP_GameMode.getServerInfoText()
 		"",
 		string.format("You: player %s, %s", tostring(server.playerId), myTrain ~= nil and ("driving " .. myTrain) or "on foot"),
 		string.format("Ping: %d ms", math.floor(server.rtt or 0)),
-		string.format("Protocol version: %d", MP_Config.PROTOCOL_VERSION),
+		string.format("Mod version: %s (protocol %d)", MP_Config.MOD_VERSION, MP_Config.PROTOCOL_VERSION),
 	};
 	return table.concat(lines, "\n");
 end;

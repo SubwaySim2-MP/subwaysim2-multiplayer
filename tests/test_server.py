@@ -132,7 +132,7 @@ def password_checks():
     tmp = tempfile.mkdtemp(prefix="mp_pw_")
     cfg = os.path.join(tmp, "mp-server.toml")
     with open(cfg, "w", encoding="utf-8") as f:
-        f.write('name = "Locked test"\nmap = "Berlin"\npassword = "Gleis 3 ¾"\nmax_players = 3\n')
+        f.write('name = "Locked test"\nmap = "Berlin"\npassword = "Gleis 3 ¾"\nmax_players = 3\nmin_mod_version = "99.1"\n')
         for c in used:
             f.write(f'\n[repaints."{c}"]\n"Repaint_{c}" = 1\n')
     server = H.Proc("pw-server", [H.binary("mp-server"), "--config", cfg, "--port", str(PW_UDP), "--ws-port", str(PW_WS),
@@ -178,6 +178,9 @@ def password_checks():
         r3 = relay(PW_RELAY, "--password", "Gleis 3 ¾")
         c3 = client("Right", PW_RELAY)
         c3.ex("MP_Session:join()")
+        H.run([c3], 10, lambda: c3.ev("MP_Session.role") is None)
+        check("needs 99.1 or newer" in (c3.ev("MP_Session.lastStopReason") or ""), "min_mod_version in the config file: this mod is too old")
+        c3.ex("MP_Config.MOD_VERSION = '99.1'; MP_Session:join()")
         check(H.run([c3], 10, lambda: c3.ev("MP_Session.state") == "connected"), "right password: joined through the relay")
         check(r3.has("connected to the server") and server.has("logged in"), "relay logged in")
         check(H.run([c3], 10, lambda: (c3.ev("MP_World.trainCount") or 0) > 5), "trains arrive")
@@ -189,7 +192,7 @@ def password_checks():
 
         print("== password server: the game on the server's PC over UDP")
         c4 = client("Local", PW_UDP)
-        c4.ex("MP_Session:join()")
+        c4.ex("MP_Config.MOD_VERSION = '99.2'; MP_Session:join()")
         check(H.run([c3, c4], 8, lambda: c4.ev("MP_Session.state") == "connected"), "the game on the server's PC (UDP) needs no login")
         out = subprocess.run([H.binary("mp-launcher"), "play", f"127.0.0.1:{PW_WS}", "--name", "L", "--no-game",
                               "--relay-port", "47901"], capture_output=True, text=True, timeout=30,
@@ -294,7 +297,7 @@ def main():
         info = a.ev("g_scenario.freePlay.popupText") or ""
         print("   " + info.replace("\n", "\n   "))
         check(info.startswith("Rust test") and "Map: Berlin" in info and "World time: 2026-12-16 " in info
-              and "Weather: " in info and "Trains: " in info and "on foot" in info and "Protocol version: 13" in info,
+              and "Weather: " in info and "Trains: " in info and "on foot" in info and f"Mod version: {a.ev('MP_Config.MOD_VERSION')} (protocol {a.ev('MP_Config.PROTOCOL_VERSION')})" in info,
               "server tile: name, map, time, weather, trains, you, protocol")
         a.ex("local acts = g_scenario.freePlay:getMenuActions(); acts[#acts - 1].callback()")
         check(a.ev("g_scenario.freePlay.popupText:find('Anna (you)', 1, true) ~= nil")
@@ -498,6 +501,18 @@ def main():
         c.ex("MP_Config.PROTOCOL_VERSION = 99; MP_Session:join()")
         H.run([a, c], 5, lambda: c.ev("MP_Session.role") is None)
         check(c.ev("MP_Session.role") is None and any("rotocol" in l for l in c.logs()), "mismatching client refused")
+        check("server is older" in c.ev("MP_Session.lastStopReason"), "a newer mod: the server has to be updated")
+        check("too old" in c.ev("MP_Session.protocolMismatchText(100)"), "an older mod: the player has to update")
+
+        print("== mod too old")
+        check(server.has(f"mod {a.ev('MP_Config.MOD_VERSION')})"), "the log says which mod Anna has")
+        for old in ("0.8.9", ""):
+            c = client("Olga", UDP_PORT)
+            c.ex(f"MP_Config.MOD_VERSION = '{old}'; MP_Session:join()")
+            H.run([a, c], 6, lambda: c.ev("MP_Session.role") is None)
+            check(c.ev("MP_Session.role") is None and "is too old, this server needs" in (c.ev("MP_Session.lastStopReason") or ""),
+                  f"mod '{old}' refused: {c.ev('MP_Session.lastStopReason')}")
+        check(not server.has("Olga joined"), "Olga never joined")
 
         # the next checks don't run Anna's game: back to loading, so the server keeps her
         a.ex("MP_Session:setLoading(true)")

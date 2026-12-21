@@ -57,7 +57,7 @@ end;
 MP_Gate.addListener(MP_Debug);
 
 if MP_Gate.active then
-	MP_Net.log("Multiplayer mod loaded (protocol %d, port %d, Network module %s).%s",
-		MP_Config.PROTOCOL_VERSION, MP_Config.PORT, MP_Net.isAvailable() and "available" or "MISSING",
+	MP_Net.log("Multiplayer mod %s loaded (protocol %d, port %d, Network module %s).%s",
+		MP_Config.MOD_VERSION, MP_Config.PROTOCOL_VERSION, MP_Config.PORT, MP_Net.isAvailable() and "available" or "MISSING",
 		MP_Config.DEBUG_KEYS and " Debug keys: Ctrl+Shift+J join, L leave, N status, T chat, G go to server train." or "");
 end;

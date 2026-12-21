@@ -44,6 +44,10 @@ The release pak is built in the SubwaySim 2 modding kit and attached to the GitH
 **Protocol changes:** bump `PROTOCOL_VERSION` in `Lua/MP_Config.lua`, and
 change `mp-proto` in the same commit. `cargo test` compares the two.
 
+**Versions:** give every pak you hand out a new version, in `Lua/mod.lua`, `Lua/MP_Config.lua`
+(`MOD_VERSION`) and `SWS2_Multiplayer.uplugin` (`cargo test` checks that they agree). The
+game sends it when it joins, and the server turns down mods that are too old.
+
 **Testing in the game without a pak:** copy the `Lua` folder's files to
 `Documents\My Games\SubwaySim 2\Mods\SWS2_Multiplayer\`. Loose files shadow the pak file by
 file until they are deleted. Loose Lua has no widgets: without a pak that contains
