@@ -51,8 +51,8 @@ use super::routing::{Piece, Pos, Router, Switches};
 use super::selfblock::{taken, Occupancy, SelfBlock};
 use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
 use crate::gamedata::{Draw, GameData, Stop, Timetable};
-use crate::json::{as_f64, obj_get};
-use crate::mapdata::{MapData, SegId};
+use crate::json::{as_f64, as_str, obj_get};
+use crate::mapdata::{MapData, SegId, Signal};
 
 pub const KMH: f64 = 1.0 / 3.6;
 const ACCEL: f64 = 0.7; // m/s2, as the game's AI (TrainAIController.acceleration)
@@ -73,6 +73,7 @@ const PLAYER_JUMP: f64 = 80.0; // m: a report further ahead than this per report
 const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed
 const REVERSE_PENALTY: f64 = 2000.0; // m: prefer paths without reversing mid-trip
 const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point belongs to the stop
+const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
 const FROM_LOOKBACK: usize = 4; // InterlockingManager.FROM_LOOKBACK_SECTIONS
 const REPLAN_AFTER: f64 = 30.0; // s blocked before trying an alternative platform
 const DOOR_CLOSE_TIME: f64 = 4.0; // s from "doors closing" until the train moves
@@ -192,6 +193,20 @@ pub struct RouteEntry {
     pub self_block: Option<(Option<f64>, Option<f64>)>,
     /// the interlocking route its aspect comes from
     pub aspect: Option<Choice>,
+}
+
+/// A part of a train's route that the game keeps locked until the whole train has left it
+/// (RouteSection subsections), and a moment longer. Only signal aspects look at it.
+#[derive(Debug, Clone)]
+struct Held {
+    pieces: Vec<Piece>,
+    /// odo of the route's signal
+    signal_odo: f64,
+    end_odo: f64,
+    /// minutes it stays locked behind the train
+    release: f64,
+    /// minutes when the tail left it
+    left_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,6 +334,7 @@ pub struct Train {
     closing_until: f64,
     blocked_since: Option<f64>,
     pub signal_routes: Vec<RouteEntry>,
+    held: Vec<Held>,
     /// names of the signals of its last routes, the newest last (interlocking routes' `from`)
     recent_signals: Vec<String>,
     pub driver: Option<u16>,
@@ -495,6 +511,8 @@ pub struct Traffic {
     self_block: SelfBlock,
     departure_signal_delay: Option<(f64, f64)>,
     pub route_set_time: f64,
+    /// minutes the game keeps a route locked behind a train, per signal
+    release_times: Vec<f64>,
     physical: Option<Occupancy>,
     sign_limits: HashMap<SegId, Vec<(f64, f64)>>,
     pub off_map_stations: Vec<String>,
@@ -558,6 +576,20 @@ impl Traffic {
         let times: Vec<f64> = profiles.iter().filter_map(|p| as_f64(obj_get(p, "routeSettingTime"))).collect();
         let route_set_time = times.iter().cloned().fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t)))).unwrap_or(5.0)
             + ROUTE_SET_MARGIN;
+        // ControlCenter.getReleaseTime: of the interlocking the signal belongs to, else 5 s
+        let mut release_by_name: HashMap<&str, f64> = HashMap::new();
+        for (interlocking, route) in &data.interlocking_routes {
+            let profile = data.interlocking_types.get(interlocking).and_then(|k| profiles.get(k.wrapping_sub(1)));
+            if let (Some(signal), Some(time)) = (as_str(obj_get(route, "signal")), profile.and_then(|p| as_f64(obj_get(p, "releaseTime")))) {
+                release_by_name.insert(signal, time);
+            }
+        }
+        let release = |s: &Signal| match s.name.as_deref().and_then(|n| release_by_name.get(n)) {
+            _ if s.auto_block => AUTO_BLOCK_RELEASE,
+            Some(&time) => time,
+            None => 5.0,
+        };
+        let release_times = map.signals.iter().map(|s| release(s) / 60.0).collect();
         let switches = Switches::new(map.clone());
         let signal_speeds = SignalSpeeds::new(map.clone(), Some(&data));
         let self_block = SelfBlock::new(map.clone(), system);
@@ -602,6 +634,7 @@ impl Traffic {
             self_block,
             departure_signal_delay,
             route_set_time,
+            release_times,
             physical: None,
             sign_limits,
             off_map_stations: off_map,
@@ -766,6 +799,7 @@ impl Traffic {
                 closing_until: 0.0,
                 blocked_since: None,
                 signal_routes: vec![],
+                held: vec![],
                 recent_signals: vec![],
                 driver: None,
                 report: None,
@@ -1147,10 +1181,101 @@ impl Traffic {
         true
     }
 
-    fn release_behind(train: &mut Train) {
+    fn release_behind(&self, train: &mut Train) {
         let tail_odo = train.odo - train.length;
         train.reserved.retain(|p| p.3 > tail_odo);
         train.signal_routes.retain(|e| e.odo > tail_odo);
+        let now = self.clock.minutes;
+        for h in train.held.iter_mut().filter(|h| h.left_at.is_none() && h.end_odo <= tail_odo) {
+            h.left_at = Some(now);
+        }
+        train.held.retain(|h| self.still_held(h));
+    }
+
+    /// The parts in which the game releases a route behind the train
+    /// (RouteSection.initialize): up to each main signal on the way and each one of the
+    /// other direction where routes start, if at least 15 m apart.
+    fn hold_route(&self, train: &mut Train, sig: usize, index: usize, odo: f64) {
+        let signal = &self.map.signals[sig];
+        let route = &signal.routes[index - 1];
+        let Some(end) = route.target_distance else { return };
+        let mut cuts = Vec::new();
+        let last = route.segments.len().saturating_sub(1);
+        // metres from the signal to the start of the segment
+        let mut s = -signal.distance;
+        let on = |seg: SegId| self.map.signals_by_segment.get(&seg).into_iter().flatten().map(|&i| &self.map.signals[i]);
+        let total = route.segments[..last].iter().map(|&x| self.router.length(x)).sum::<f64>() - signal.distance + end;
+        for &seg in &route.segments {
+            let length = self.router.length(seg);
+            cuts.extend(on(seg).filter(|x| x.main).map(|x| (s + x.distance, false)));
+            if let Some(back) = self.router.reverse(seg) {
+                cuts.extend(on(back).filter(|x| x.main && x.terminates_route && !x.routes.is_empty()).map(|x| (s + length - x.distance, true)));
+            }
+            s += length;
+        }
+        cuts.retain(|c: &(f64, bool)| c.0 > 0.01 && c.0 < total - 0.01);
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // no part under 15 m; a signal of the other direction then takes the place of those before
+        let length = |n: usize| cuts[n].0 - if n > 0 { cuts[n - 1].0 } else { 0.0 };
+        let mut keep: Vec<bool> = (0..cuts.len()).map(|n| length(n) >= 15.0).collect();
+        for n in (0..cuts.len()).filter(|&n| cuts[n].1 && length(n) < 15.0) {
+            let mut sum = length(n);
+            for k in (0..n).rev() {
+                sum += length(k);
+                keep[k] = false;
+                if sum > 15.0 {
+                    break;
+                }
+            }
+            keep[n] = sum > 10.0;
+        }
+        let ends = cuts.iter().zip(keep).filter(|c| c.1).map(|c| c.0 .0).chain([total]);
+        let mut from = 0.0;
+        for to in ends {
+            let (mut s, mut pieces) = (-signal.distance, Vec::new());
+            for &seg in &route.segments {
+                let length = self.router.length(seg);
+                let (lo, hi) = ((from - s).max(0.0), (to - s).min(length));
+                if hi > lo {
+                    pieces.push(self.router.canonical_piece(seg, lo, hi));
+                }
+                s += length;
+            }
+            train.held.push(Held { pieces, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None });
+            from = to;
+        }
+    }
+
+    fn still_held(&self, held: &Held) -> bool {
+        held.left_at.is_none_or(|t| self.clock.minutes < t + held.release)
+    }
+
+    /// Does the game still keep some of these pieces locked behind another train? Not asked
+    /// for the train's own route (`own`): the game sets it only once that is released.
+    fn held_by_others(&self, pieces: &[Piece], own_id: u16, own: &[Piece]) -> bool {
+        let others = self.trains.values().filter(|t| t.id != own_id);
+        others.flat_map(|t| &t.held).filter(|h| self.still_held(h)).flat_map(|h| &h.pieces).any(|&(seg, lo, hi)| {
+            pieces.iter().filter(|p| p.0 == seg).any(|&(_, a, b)| {
+                let (from, to) = (lo.max(a), hi.min(b));
+                to - from > 0.01 && !own.iter().any(|o| o.0 == seg && o.1 <= from + 0.01 && to <= o.2 + 0.01)
+            })
+        })
+    }
+
+    /// The track of a signal's route, from the signal to its target.
+    fn route_pieces(&self, sig: usize, index: usize) -> Vec<Piece> {
+        let signal = &self.map.signals[sig];
+        let route = &signal.routes[index - 1];
+        let last = route.segments.len().saturating_sub(1);
+        let mut pieces = Vec::new();
+        for (i, &seg) in route.segments.iter().enumerate() {
+            let lo = if i == 0 { signal.distance } else { 0.0 };
+            let hi = route.target_distance.filter(|_| i == last).unwrap_or(self.router.length(seg));
+            if hi > lo {
+                pieces.push(self.router.canonical_piece(seg, lo, hi));
+            }
+        }
+        pieces
     }
 
     // -- signals -------------------------------------------------------------------------
@@ -1223,6 +1348,7 @@ impl Traffic {
                     continue;
                 };
                 self.switches.set_path(&self.map.signals[sig].routes[index - 1].segments);
+                self.hold_route(train, sig, index, odo);
                 let mut entry = RouteEntry {
                     signal: sig_id,
                     route: index,
@@ -1233,7 +1359,7 @@ impl Traffic {
                     tt: Self::timetable_limit(train),
                     speed: None,
                     self_block: None,
-                    aspect: self.choose_aspect(train, sig, odo, s_to, occupancy),
+                    aspect: self.choose_aspect(train, sig, index, odo, s_to, occupancy),
                 };
                 let path = self.path_signals(train, i, d, s_to);
                 self.route_speed(&mut entry, sig, &path);
@@ -1257,10 +1383,11 @@ impl Traffic {
 
     /// The interlocking route a signal at `odo` takes its aspect from, with the train's
     /// authority ending s_end metres ahead of its front.
-    fn choose_aspect(&self, train: &Train, sig: usize, odo: f64, s_end: f64, occupancy: &Occupancy) -> Option<Choice> {
+    fn choose_aspect(&self, train: &Train, sig: usize, index: usize, odo: f64, s_end: f64, occupancy: &Occupancy) -> Option<Choice> {
         let authority = train.odo + s_end - odo;
+        let own = self.route_pieces(sig, index);
         self.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], &train.recent_signals, authority, &|pieces| {
-            !taken(pieces, occupancy, train.id)
+            !taken(pieces, occupancy, train.id) && !self.held_by_others(pieces, train.id, &own)
         })
     }
 
@@ -1276,7 +1403,7 @@ impl Traffic {
             }
             let Some(&sig) = map.signal_index.get(&e.signal) else { continue };
             let Some(i) = train.route.iter().position(|&seg| seg == e.segment) else { continue };
-            let aspect = self.choose_aspect(train, sig, e.odo, s_end, occupancy);
+            let aspect = self.choose_aspect(train, sig, e.route, e.odo, s_end, occupancy);
             if aspect == e.aspect {
                 continue;
             }
@@ -1385,6 +1512,7 @@ impl Traffic {
         for e in routes {
             if e.odo > train.odo && !keep(train, &e) {
                 self.stats.routes_cancelled += 1;
+                train.held.retain(|h| (h.signal_odo - e.odo).abs() > 0.5);
                 self.notify_route_cancel(train, &e);
             } else {
                 still.push(e);
@@ -1639,6 +1767,7 @@ impl Traffic {
         train.front = (rev, self.router.length(tail_seg) - tail_lo);
         train.trail = pieces.iter().filter_map(|&(s, _, _)| self.router.reverse(s)).collect();
         self.cancel_all_routes(train); // everything ahead was for the other direction
+        train.held.clear();
         train.route = vec![rev];
         train.target = Some(0.0);
         train.reserved.clear();
@@ -2040,14 +2169,16 @@ impl Traffic {
                 train.signal_routes.push(e);
             } else {
                 self.stats.routes_cancelled += 1;
+                train.held.retain(|h| (h.signal_odo - e.odo).abs() > 0.5);
                 self.notify_route_cancel(train, &e);
             }
         }
         let occupancy = if redo.is_empty() { Occupancy::new() } else { self.occupancy(Some(train)) };
         for (e, index, si) in redo {
             self.switches.set_path(&map.signals[si].routes[index - 1].segments);
+            self.hold_route(train, si, index, e.odo);
             let mut entry = RouteEntry {
-                aspect: self.choose_aspect(train, si, e.odo, train.eoa - train.odo, &occupancy),
+                aspect: self.choose_aspect(train, si, index, e.odo, train.eoa - train.odo, &occupancy),
                 route: index,
                 target: map.signals[si].routes[index - 1].target.clone().unwrap_or_default(),
                 tt: Self::timetable_limit(train),
@@ -2184,7 +2315,7 @@ impl Traffic {
             }
         }
         train.player_still = if train.speed < 0.05 { train.player_still + dt } else { 0.0 };
-        Self::release_behind(train);
+        self.release_behind(train);
 
         if train.state == State::Running {
             let s_eoa = train.eoa - train.odo;
@@ -2311,7 +2442,7 @@ impl Traffic {
         }
         train.speed = v_new;
 
-        Self::release_behind(train);
+        self.release_behind(train);
 
         if train.target.is_some_and(|t| t <= 0.05) && train.speed < 0.05 {
             train.target = Some(0.0);
@@ -2397,6 +2528,52 @@ enum NextStop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route stays locked in parts, each until the whole train has left it and 1-5 s more.
+    #[test]
+    fn routes_stay_locked_behind_the_train() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
+        let (Some(map), Some(data)) = (crate::maps::find_export("Berlin", &dir), crate::maps::find_data("Berlin", &dir)) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let (map, mut data) = (MapData::load(&map).unwrap(), GameData::load(&data).unwrap());
+        let off_map = data.mark_off_map(&map);
+        let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), 20.0 * 60.0 + 27.0, 1.0);
+        let mut tr = Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map);
+        let release = |name: &str| {
+            let i = tr.map.signals.iter().position(|s| s.name.as_deref() == Some(name)).unwrap();
+            (tr.release_times[i] * 60.0).round()
+        };
+        assert_eq!((release("Go#D2"), release("U#K5")), (4.0, 2.0), "SpDrS, ESTW");
+
+        // (train, end of the part) -> when the train had left it
+        let mut left: HashMap<(u16, i64), f64> = HashMap::new();
+        let (mut released, mut split) = (0, 0);
+        for _ in 0..(5 * 60 * 5) {
+            tr.clock.advance(0.2);
+            tr.update(0.2);
+            let now = tr.clock.minutes;
+            for t in tr.trains.values() {
+                let tail = t.odo - t.length;
+                split += t.held.iter().filter(|h| t.held.iter().filter(|o| o.signal_odo == h.signal_odo).count() > 1).count();
+                for h in t.held.iter().filter(|h| tr.still_held(h)) {
+                    let mine = tr.held_by_others(&h.pieces, t.id, &[]);
+                    let theirs = tr.held_by_others(&h.pieces, 0, &[]);
+                    assert!(theirs, "locked for the others");
+                    assert!(mine || !tr.held_by_others(&h.pieces, 0, &h.pieces), "a train's own route doesn't count");
+                    if h.end_odo <= tail {
+                        let since = *left.entry((t.id, h.end_odo.round() as i64)).or_insert(now);
+                        assert!((now - since) * 60.0 < h.release * 60.0 + 0.5, "train {} keeps a part too long", t.id);
+                        released += 1;
+                    } else {
+                        assert!(h.left_at.is_none(), "train {} still in the part", t.id);
+                    }
+                }
+            }
+        }
+        assert!(released > 100 && split > 0, "{released} {split}");
+    }
 
     #[test]
     fn car_draws() {

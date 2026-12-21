@@ -146,7 +146,7 @@ function MP_Session:onMessage(connection, msgType, data)
 			self.pingSeq			= 0;
 			MP_Session.notify("Joined '%s' as player %d. Server map: %s, world time %s.",
 				data.serverName, data.playerId, data.mapName ~= "" and data.mapName or "-",
-				os.date("%Y-%m-%d %H:%M:%S", data.worldTime));
+				os.date("!%Y-%m-%d %H:%M:%S", data.worldTime));
 		end;
 
 	elseif msgType == MP_Msg.JOIN_REJECT then

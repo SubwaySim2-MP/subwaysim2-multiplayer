@@ -141,6 +141,10 @@ pub struct Signal {
     /// main signals: aspect name -> speed
     pub aspects: Option<Vec<(String, Option<f64>)>>,
     pub auto_block: bool,
+    /// a main signal; markers, signs, magnets and advance signals are none
+    pub main: bool,
+    /// may a route end here (canTerminateRoute)?
+    pub terminates_route: bool,
     pub route_speeds: Option<RouteSpeeds>,
     /// SpeedLimitType: 1 Signal, 2 Sign, 3 TempSign
     pub limit_type: Option<i64>,
@@ -324,6 +328,9 @@ impl MapData {
                 shunting_only: truthy(obj_get(s, "shuntingOnly")),
                 aspects,
                 auto_block: truthy(obj_get(s, "autoBlock")),
+                // only main signals have it (MainSignal.getIsAutoBlockEnabled)
+                main: obj_get(s, "autoBlock").is_some(),
+                terminates_route: truthy(obj_get(s, "terminatesRoute")),
                 route_speeds: obj_get(s, "routeSpeeds").and_then(RouteSpeeds::parse),
                 limit_type: as_i64(obj_get(s, "limitType")),
             });

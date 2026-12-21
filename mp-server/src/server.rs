@@ -33,7 +33,7 @@ use std::fmt;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use mp_proto::modfiles::{self, ModFiles};
@@ -420,13 +420,17 @@ impl Server {
 
     fn send_accept(&mut self, addr: PeerAddr) {
         let Some(peer) = self.peers.get(&addr) else { return };
-        let world_time = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) & 0xFFFF_FFFF;
+        // the world's own date and time (shown when joining); without a world the server's
+        let world_time = match &self.world {
+            Some(w) => w.clock().unix_day() * 86400 + (w.clock().minute_of_day() * 60.0) as i64,
+            None => chrono::Local::now().naive_local().and_utc().timestamp(),
+        };
         let d = Data::new()
             .with("nonce", peer.nonce)
             .with("playerId", peer.id)
             .with("serverName", &self.cfg.name)
             .with("mapName", &self.cfg.map_name)
-            .with("worldTime", world_time as i64);
+            .with("worldTime", world_time & 0xFFFF_FFFF);
         self.send(addr, msg::JOIN_ACCEPT, &d);
     }
 

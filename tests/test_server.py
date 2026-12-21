@@ -228,6 +228,7 @@ def main():
         a.ex("MP_Session:join()")
         check(H.run(clients, 8, lambda: a.ev("MP_Session.state") == "connected"), "Anna joined directly")
         b.ex("MP_Session:join()")
+        check(any("world time 2026-12-16 07:0" in line for line in a.logs()), "the join message shows the world's time")
         check(H.run(clients, 10, lambda: b.ev("MP_Session.state") == "connected"), "Bert joined through the relay")
         check(relay.has("connected to the server"), "relay opened a WebSocket session")
         check(server.has("Bert joined from") and server.has("(WebSocket"), "server sees Bert as a WebSocket peer")
