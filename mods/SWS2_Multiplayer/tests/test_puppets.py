@@ -110,7 +110,7 @@ function DM:allPassengersLeave() self.allLeave = true end
 TT = {}
 TT.__index = TT
 function TT:getLatestUniqueId() return self.id end
-function TT:getTimetablePIS() return { pisOf = self.id } end
+function TT:getTimetablePIS() if self.isServiceRun then return nil end return { pisOf = self.id } end
 function TT:getStopIndexPIS(i) return i end
 function TT:getNumStops() return 10 end
 function TT:getStop(i) return { index = i, station = { nameShort = "S" .. i } } end
@@ -136,7 +136,7 @@ end
 function Composition:deactivateCab(c) if self.activeCab == c then self.activeCab = nil; self.cabLog = (self.cabLog or "") .. "-" .. c end end
 function Composition:getLength() return self.length end
 function Composition:onPISInfoUpdated(pis, idx, suppress)
-  self.pis = idx; self.pisOf = pis.pisOf
+  self.pis = idx; self.pisOf = pis ~= nil and pis.pisOf or nil
   if not suppress then self.announced = (self.announced or 0) + 1; self.lastAnnounced = idx end
 end
 function Composition:step(dt)
@@ -607,6 +607,17 @@ def main():
             c.step(c, dt)
     c = g.puppet()
     check(c is not None and c.currentSpeed == 0, "stands still without states")
+
+    print("== a service run has no destination")
+    L.execute('''P5 = MP_Puppets.puppets[5].controller; service = setmetatable({ id = "service", isServiceRun = true }, getmetatable(puppet().timetable))
+      before, announcedBefore, calls = puppet().timetable, puppet().announced, 0
+      shown = puppet().onPISInfoUpdated
+      puppet().onPISInfoUpdated = function(c, pis, ...) calls = calls + 1; return shown(c, pis, ...) end
+      puppet().timetable = service; P5:onTimetableChanged(service, 1); P5:showStop(2, true)''')
+    check(L.eval("puppet().pisOf") is None and L.eval("calls") == 1 and L.eval("puppet().announced == announcedBefore"),
+          "the displays go to 'not in service' once, not announced")
+    L.execute("puppet().timetable = before; P5:onTimetableChanged(before, 2)")
+    check(L.eval("puppet().pisOf") is not None, "the next passenger trip is shown again")
 
     print("== train removed on the server")
     server["gone"] = True

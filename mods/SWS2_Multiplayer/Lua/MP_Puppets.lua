@@ -391,7 +391,15 @@ end;
 --- (TrainAIController.updatePISStop: never for the first stop).
 function MP_PuppetController:showStop(stopIndex, announce)
 	local timetable = self.trainComposition.timetable;
-	if timetable == nil or self.timetablePIS == nil or stopIndex == nil or stopIndex < 1 then
+	if timetable == nil or stopIndex == nil or stopIndex < 1 then
+		return;
+	end;
+	if self.timetablePIS == nil then
+		-- a service run: "not in service" (Berlin: a blank sign), not the last trip's destination
+		if self.shownPIS ~= 0 then
+			self.shownPIS = 0;
+			self.trainComposition:onPISInfoUpdated(nil, 1, true);
+		end;
 		return;
 	end;
 	stopIndex = math.min(stopIndex, timetable:getNumStops());

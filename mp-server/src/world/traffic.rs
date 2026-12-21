@@ -60,6 +60,9 @@ const BRAKE: f64 = 0.8; // m/s2, service braking used for planning
 const BRAKE_MAX: f64 = 1.3; // m/s2, what the controller may use to recover
 const MIN_DWELL: f64 = 20.0; // s at stops with doors
 const MIN_DWELL_NO_DOORS: f64 = 5.0;
+const MIN_DWELL_SERVICE: f64 = 8.0; // s: service runs, no passengers (TrainAIController.updateWaitForDeparture)
+const LEAVE_EARLY: f64 = 1.5; // min before the departure that trains without boarding passengers may leave
+const DEPARTURE_SIGNAL_RANGE: f64 = 250.0; // m ahead of the stop a signal must be clear to leave early
 pub const SIGNAL_MARGIN: f64 = 5.0; // stop this far before the end of authority at a signal
 const CREEP: f64 = 1.0; // m/s: final approach speed to a stop point
 const SPAWN_BEFORE: f64 = 60.0; // s before the first departure (game: 0.5-1.5 min)
@@ -1845,6 +1848,39 @@ impl Traffic {
             && self.peek_next_stop(train).is_none()
     }
 
+    /// As the game's AI (TrainAIController.updateWaitForDeparture): a service run, or a
+    /// train at the last stop of its trip, leaves up to 1.5 min early if the next main
+    /// signal is clear (where the switches lead now) or far away.
+    fn may_leave_early(&self, train: &Train, now: f64) -> bool {
+        let Some(trip) = train.trip() else { return false };
+        let at_end = train.stop_index + 1 >= train.n_real();
+        if now < train.depart_at - LEAVE_EARLY
+            || !(trip.is_service_run || at_end)
+            || train.stop().is_none_or(|s| s.wait_for_departure)
+            || train.turn_pending
+        {
+            return false;
+        }
+        if at_end {
+            return true; // only the trip ends here
+        }
+        let (mut seg, mut s) = (train.front.0, -train.front.1);
+        while s < DEPARTURE_SIGNAL_RANGE {
+            for &(d, sig) in self.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if s + d > -0.5 && s + d < DEPARTURE_SIGNAL_RANGE {
+                    let id = &self.map.signals[sig].id;
+                    return train.signal_routes.iter().any(|e| &e.signal == id && e.odo > train.odo - 1.0 && now >= e.clear_at);
+                }
+            }
+            s += self.router.length(seg);
+            match self.switches.next(seg) {
+                Some(next) => seg = next,
+                None => break,
+            }
+        }
+        true
+    }
+
     /// Does the train leave its stop the other way? (Its next leg starts reversed.)
     fn needs_turn(&mut self, train: &Train) -> bool {
         let Some(key) = self.peek_next_stop(train) else { return false };
@@ -1925,7 +1961,11 @@ impl Traffic {
         } else {
             self.notify_stop(train); // no doors: displays still move on
         }
-        let dwell = if stop.open_doors { MIN_DWELL } else { MIN_DWELL_NO_DOORS };
+        let dwell = match (stop.open_doors, train.trip().is_some_and(|t| t.is_service_run)) {
+            (true, true) => MIN_DWELL_SERVICE,
+            (true, false) => MIN_DWELL,
+            (false, _) => MIN_DWELL_NO_DOORS,
+        };
         train.ready_at = now + dwell / 60.0;
         train.depart_at = train.stop_departure(train.stop_key());
         self.schedule_preclear(train);
@@ -2215,7 +2255,7 @@ impl Traffic {
             if train.preclear_at.is_some_and(|p| now >= p) && !train.turn_pending {
                 self.preclear(train, occupancy);
             }
-            if now < train.depart_at.max(train.ready_at) {
+            if now < train.ready_at || (now < train.depart_at && !self.may_leave_early(train, now)) {
                 return;
             }
             if train.doors == Doors::Open {

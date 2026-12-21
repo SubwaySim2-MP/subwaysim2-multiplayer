@@ -364,3 +364,33 @@ fn limits_survive_a_change_of_ends() {
     println!("{} trains came in, {left} steps out at 15 km/h, {faster} steps faster after the sign", came_in.len());
     assert!(left > 0 && faster > 0, "trains left the terminus under its limit and sped up after it");
 }
+
+/// Service runs leave as the game's AI: 8 s after they stopped at the earliest, up to
+/// 1.5 min before the timetable. U3 20:29 Nollendorfplatz - Fehrbelliner Platz.
+#[test]
+fn service_runs_leave_early() {
+    let Some(mut tr) = traffic("Berlin", "2026-12-21", 20.0 * 60.0 + 27.0) else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    // train -> (since, departure, stop) while it stands
+    let mut stands: std::collections::HashMap<u16, (f64, f64, String)> = Default::default();
+    let (mut early, mut left) = (0, 0);
+    for _ in 0..(12 * 60 * 5) {
+        step(&mut tr, 0.2);
+        let now = tr.clock.minutes;
+        for t in tr.trains.values().filter(|t| t.trip().is_some_and(|x| x.is_service_run && x.line == "U3")) {
+            if t.state == State::Dwell {
+                let stop = t.stop().unwrap().station.clone();
+                stands.entry(t.id).or_insert((t.stopped_since.unwrap_or(now), t.depart_at, stop));
+            } else if let Some((since, departure, stop)) = stands.remove(&t.id) {
+                let (dwell, ahead) = ((now - since) * 60.0, (departure - now) * 60.0);
+                println!("{} train {} left {stop} after {dwell:.0} s, {ahead:.0} s before the timetable", tr.clock, t.id);
+                assert!(dwell > 7.5 && ahead < 90.5);
+                left += 1;
+                early += (ahead > 1.0) as u32;
+            }
+        }
+    }
+    assert!(left >= 4 && early >= 2, "{early} of {left} left early");
+}

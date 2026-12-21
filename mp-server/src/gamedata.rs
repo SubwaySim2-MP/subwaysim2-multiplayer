@@ -39,6 +39,8 @@ pub struct Stop {
     pub speed_limit: Option<f64>,
     pub open_doors: bool,
     pub stop_at_station: bool,
+    /// never leaves early here
+    pub wait_for_departure: bool,
     pub alt_platforms: Vec<String>,
     pub off_map: bool,
 }
@@ -58,6 +60,7 @@ impl Stop {
             speed_limit: as_f64(obj_get(v, "speedLimit")),
             open_doors: obj_get(v, "openDoors").map(|b| truthy(Some(b))).unwrap_or(true),
             stop_at_station: obj_get(v, "stopAtStation").map(|b| truthy(Some(b))).unwrap_or(true),
+            wait_for_departure: truthy(obj_get(v, "waitForDeparture")),
             alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
             off_map: false,
         }
