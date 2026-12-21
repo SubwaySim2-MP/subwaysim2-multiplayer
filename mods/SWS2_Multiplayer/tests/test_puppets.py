@@ -345,6 +345,12 @@ def main():
     check(L.eval("puppet().events.onAIDoorsClosingSoon") == 1 and L.eval("puppet().vehicles[1].dm.closeCalls") is None,
           "closing warning first, doors still open")
     x_before = g.puppet().x
+    L.execute('MP_World.trains[5].doors = "open"')      # the server opens again before they were shut
+    run(1.0)
+    check(L.eval("puppet().vehicles[1].dm.closed") is False and L.eval("puppet().aiController.doorPhase") == "open",
+          "opened again while closing: doors open")
+    L.execute('MP_World.trains[5].doors = "closing"; for _, v in ipairs(puppet().vehicles) do v.dm.closeCalls = 0 end')
+    run(1.0)
     server["v"] = 3.0          # the server already moves; the puppet holds until the doors are shut
     run(1.5)
     check(abs(g.puppet().x - x_before) < 0.01 and (L.eval("puppet().vehicles[1].dm.closeCalls") or 0) >= 1,

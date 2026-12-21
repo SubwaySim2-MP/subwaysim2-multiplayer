@@ -577,6 +577,10 @@ function MP_PuppetController:updateDoors(state, dt)
 		return self:mirrorDoors(state, dt);
 	end;
 	if state.doors == "open" then
+		if self.doorPhase == "closing" then
+			self.doorPhase = "closed";		-- they were still closing: open them again
+			self.doorTimer = 0;
+		end;
 		if self.doorPhase == "closed" then
 			if math.abs(self.lastSpeed) > 0.05 or math.abs(self.gap) > DOOR_STOP_GAP then
 				return false;		-- not there yet

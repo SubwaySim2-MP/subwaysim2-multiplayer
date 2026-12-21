@@ -182,6 +182,14 @@ function MP_GameMode.disableAISpawning(controlCenter)
 			return hasTrainDeparted(cc, timetable, stopIndex, ...);
 		end;
 
+		-- Likewise the trains at the platforms, which the game lists by their local trips.
+		local getNextDepartures = controlCenter.getNextDepartures;
+		controlCenter.getNextDepartures = function(cc, station, ...)
+			local departures = getNextDepartures(cc, station, ...);
+			local ok, result = pcall(MP_World.addTrainsAtPlatforms, MP_World, station, departures);
+			return ok and result or departures;
+		end;
+
 		-- Likewise the train running a timetable: the puppet of the server train. The
 		-- platform announcements ("delay" rules) and the displays' PRM symbol ask for it.
 		local findComposition = controlCenter.findTrainCompositionByTimetable;

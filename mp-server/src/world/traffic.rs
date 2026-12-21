@@ -75,6 +75,7 @@ const DOOR_CLOSE_TIME: f64 = 4.0; // s from "doors closing" until the train move
 const ROUTE_SET_MARGIN: f64 = 1.0; // s added to the routing time for the message to reach the clients
 const TURN_DEACTIVATE: f64 = 10.0; // s after arriving before the driver leaves the cab
 const TURN_ACTIVATE: f64 = 10.0; // s in the new cab before departing
+const TRIP_CHANGE: f64 = 10.0; // s after arriving at a terminus before the next trip from there starts
 const WALK_SPEED: f64 = 1.3888888888888888; // m/s the driver walks to the other cab
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
 
@@ -266,6 +267,12 @@ impl Train {
 
     fn n_real(&self) -> usize {
         self.trip().map(|t| t.real.len()).unwrap_or(0)
+    }
+
+    /// Do the doors open for passengers at the current stop? Never on a service run
+    /// (TrainAIController.updateOpenDoors).
+    fn boards_at_stop(&self) -> bool {
+        self.trip().is_some_and(|t| !t.is_service_run) && self.stop().is_some_and(|s| s.open_doors && !s.is_virtual())
     }
 
     /// Absolute minutes (day_index based) of the departure from a stop of the chain.
@@ -881,8 +888,7 @@ impl Traffic {
             self.stats.spawned += 1;
             let m = self.spawn_message(&train);
             self.emit(msg::TRAIN_SPAWN, m);
-            let stop = train.stop().unwrap();
-            if stop.open_doors && !stop.is_virtual() {
+            if train.boards_at_stop() {
                 self.open_doors(&mut train, false);
             }
             self.trains.insert(train.id, train);
@@ -1693,6 +1699,13 @@ impl Traffic {
         Some(StopKey { trip: train.trip_index + 1, real: 0 })
     }
 
+    /// Is the train at the end of its trip, with a next trip for passengers from the same platform?
+    fn next_trip_boards_here(&self, train: &Train) -> bool {
+        train.stop_index + 1 >= train.n_real()
+            && train.chain.get(train.trip_index + 1).is_some_and(|t| !t.is_service_run && !t.real.is_empty())
+            && self.peek_next_stop(train).is_none()
+    }
+
     /// Does the train leave its stop the other way? (Its next leg starts reversed.)
     fn needs_turn(&mut self, train: &Train) -> bool {
         let Some(key) = self.peek_next_stop(train) else { return false };
@@ -1768,7 +1781,7 @@ impl Traffic {
         let stop = train.stop().unwrap().clone();
         if train.driver.is_some() {
             self.notify_stop(train); // the player opens the doors himself
-        } else if stop.open_doors && !stop.is_virtual() {
+        } else if train.boards_at_stop() {
             self.open_doors(train, true);
         } else {
             self.notify_stop(train); // no doors: displays still move on
@@ -2045,6 +2058,15 @@ impl Traffic {
             return;
         }
         if train.state == State::Dwell {
+            if train.doors == Doors::Open
+                && (now - train.stopped_since.unwrap_or(now)) * 60.0 >= TRIP_CHANGE
+                && self.next_trip_boards_here(train)
+            {
+                // as the game's AI (Timetable.dontCloseDoorsAtStop): the doors stay open and
+                // the next trip starts at once, so passengers and displays see it
+                self.depart(train);
+                self.notify_stop(train);
+            }
             if train.turn_pending && (now - train.stopped_since.unwrap_or(now)) * 60.0 >= TURN_DEACTIVATE {
                 self.turn_at_stop(train, now, true);
             }
@@ -2066,8 +2088,13 @@ impl Traffic {
             }
             train.delay = now - train.depart_at;
             self.depart(train);
-            if train.state == State::Dwell && train.stop().is_some_and(|s| s.open_doors) {
-                self.open_doors(train, false); // the next trip starts here
+            if train.state == State::Dwell {
+                // the next trip starts here
+                if train.boards_at_stop() {
+                    self.open_doors(train, false);
+                } else {
+                    self.notify_stop(train);
+                }
             }
             if train.state != State::Running {
                 return;
@@ -2138,8 +2165,8 @@ impl Traffic {
     }
 
     fn close_doors(&mut self, train: &mut Train, now: f64) {
-        let continues = train.stop_index + 1 < train.n_real() || train.trip_index + 1 < train.chain.len();
-        if continues {
+        // at the end of a trip nobody boards: the next one takes on its passengers itself
+        if train.stop_index + 1 < train.n_real() {
             let b = self.boarding(train);
             train.load = (train.load + b).min(100.0);
         }

@@ -6,6 +6,8 @@
 //!     departure, routes reach the clients early, no train passes a signal before the
 //!     routing time, a train's routes clear one after the other (as the game sets them),
 //!     nobody leaves a stop early, no train faster than its limits
+//!   * turning at a platform: the doors stay open from the arrival to the departure of the
+//!     next trip; service runs never open them
 //!
 //!   cargo test -p mp-server --test traffic -- --nocapture       (--release: much faster)
 
@@ -287,6 +289,51 @@ fn departures_routes_speed_limits() {
 /// A train that changes ends keeps its limits, as in the game: out of Innsbrucker Platz
 /// (15 km/h at the platform) it stays at 15 until the sign past the exit signal Ip#A2, and
 /// is faster after it.
+#[test]
+fn doors_stay_open_between_trips() {
+    let Some(mut tr) = traffic("Berlin", "2026-12-21", 7.0 * 60.0) else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    // train -> (trip, arrived at its last stop, doors shut there)
+    let mut at_end: std::collections::HashMap<u16, (usize, f64, bool)> = Default::default();
+    let (mut turned, mut service) = (0, 0);
+    let mut longest = 0.0f64;
+    for _ in 0..(40 * 60 * 2) {
+        step(&mut tr, 0.5);
+        let now = tr.clock.minutes;
+        for t in tr.trains.values().filter(|t| t.trip().is_some()) {
+            if t.trip().unwrap().is_service_run {
+                assert!(t.doors != Doors::Open, "{}: train {} opens on a service run", tr.clock, t.id);
+            }
+            if t.state != State::Dwell {
+                at_end.remove(&t.id);
+                continue;
+            }
+            if t.stop_index + 1 == t.trip().unwrap().real.len() && t.doors == Doors::Open {
+                at_end.entry(t.id).or_insert((t.trip_index, now, false));
+            }
+            if let Some(e) = at_end.get_mut(&t.id) {
+                e.2 |= t.doors != Doors::Open;
+                if t.trip_index > e.0 {
+                    let (_, since, shut) = at_end.remove(&t.id).unwrap();
+                    if t.trip().unwrap().is_service_run {
+                        assert!(shut, "{}: train {}: doors open into a service run", tr.clock, t.id);
+                        service += 1;
+                    } else {
+                        assert!(!shut, "{}: train {} shut its doors between two trips", tr.clock, t.id);
+                        assert!(t.doors == Doors::Open);
+                        longest = longest.max((now - since) * 60.0);
+                        turned += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{turned} trips started with the doors open (at most {longest:.0} s after arriving), {service} service runs");
+    assert!(turned > 20 && longest < 15.0);
+}
+
 #[test]
 fn limits_survive_a_change_of_ends() {
     let Some(mut tr) = traffic("Berlin", "2026-12-21", 13.0 * 60.0) else {
