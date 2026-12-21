@@ -7,7 +7,8 @@ server host needs no game files. Players don't need this mod.
 2. Start a **Sandbox** game on the map and wait until it has loaded.
 3. Press **Ctrl+Shift+E**. The game writes to `Documents/My Games/SubwaySim 2/`:
    - `MP_Map_<map>.lua`: the track network (segments, signals, stations, stop points)
-   - `MP_Data_<map>.lua`: stations, timetables, day plans, train compositions, interlockings
+   - `MP_Data_<map>.lua`: stations, timetables, day plans, train compositions with
+     their car numbers, interlockings
 
    Both hold JSON despite the extension.
 4. Copy both files into the server's data folder.

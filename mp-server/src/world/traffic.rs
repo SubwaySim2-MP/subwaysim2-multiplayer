@@ -50,7 +50,7 @@ use super::clock::WorldClock;
 use super::routing::{Piece, Pos, Router};
 use super::selfblock::{Occupancy, SelfBlock};
 use super::signalspeed::{SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
-use crate::gamedata::{GameData, Stop, Timetable};
+use crate::gamedata::{Draw, GameData, Stop, Timetable};
 use crate::json::{as_f64, obj_get};
 use crate::mapdata::{MapData, SegId};
 
@@ -196,6 +196,80 @@ pub struct Report {
     pub doors: bool,
 }
 
+/// One thing the game would draw by chance for a train; MP_Identity.lua hands it to the
+/// game as "key=value".
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarDraw {
+    /// "pick", "unit" or "car:<pool>"
+    pub key: String,
+    pub value: String,
+    /// numbers are unique within it; empty for a car type
+    pool: String,
+}
+
+/// Draws as the game does: a pool vehicle by weight among the types that have free numbers,
+/// a number among the free ones (any if there are none). `used`: (pool, number) taken.
+fn draw_list(draws: &[Draw], rng: &mut StdRng, used: &mut HashSet<(String, String)>, out: &mut Vec<CarDraw>) {
+    for draw in draws {
+        match draw {
+            Draw::Pick(options) => {
+                let has_free = |draws: &[Draw]| match draws.first() {
+                    Some(Draw::Unit { pool, min, max, step, .. }) => {
+                        let pool = format!("unit:{pool}");
+                        (*min..=*max).step_by(*step as usize).any(|n| !used.contains(&(pool.clone(), n.to_string())))
+                    }
+                    _ => true,
+                };
+                let mut free: Vec<_> = options.iter().filter(|o| o.1 > 0.0 && has_free(&o.2)).collect();
+                if free.is_empty() {
+                    free = options.iter().filter(|o| o.1 > 0.0).collect();
+                }
+                let mut left = rng.gen::<f64>() * free.iter().map(|o| o.1).sum::<f64>();
+                let mut chosen = free.last().copied();
+                for option in free {
+                    if left < option.1 {
+                        chosen = Some(option);
+                        break;
+                    }
+                    left -= option.1;
+                }
+                let Some((name, _, draws)) = chosen else { continue };
+                out.push(CarDraw { key: "pick".into(), value: name.clone(), pool: String::new() });
+                draw_list(draws, rng, used, out);
+            }
+            Draw::Unit { pool, min, max, step, draws } => {
+                let numbers: Vec<String> = (*min..=*max).step_by(*step as usize).map(|n| n.to_string()).collect();
+                draw_number("unit".into(), format!("unit:{pool}"), &numbers, rng, used, out);
+                draw_list(draws, rng, used, out);
+            }
+            Draw::Car { pool, numbers } => {
+                let key = format!("car:{pool}");
+                draw_number(key.clone(), key, numbers, rng, used, out);
+            }
+        }
+    }
+}
+
+fn draw_number(
+    key: String,
+    pool: String,
+    numbers: &[String],
+    rng: &mut StdRng,
+    used: &mut HashSet<(String, String)>,
+    out: &mut Vec<CarDraw>,
+) {
+    let mut free: Vec<&String> = numbers.iter().filter(|n| !used.contains(&(pool.clone(), n.to_string()))).collect();
+    if free.is_empty() {
+        free = numbers.iter().collect();
+    }
+    if free.is_empty() {
+        return;
+    }
+    let value = free[rng.gen_range(0..free.len())].clone();
+    used.insert((pool.clone(), value.clone()));
+    out.push(CarDraw { key, value, pool });
+}
+
 pub struct Train {
     pub id: u16,
     pub chain: Vec<Arc<Timetable>>,
@@ -204,6 +278,10 @@ pub struct Train {
     pub composition: String,
     /// the composition the timetable asked for (= composition without a repaint)
     pub base_composition: String,
+    /// car types and numbers, drawn when it appears
+    pub cars: Vec<CarDraw>,
+    /// course number (Umlauf), 0 unknown
+    pub course: u16,
     pub length: f64,
     pub vmax: f64,
     rng: StdRng,
@@ -390,6 +468,8 @@ pub struct Traffic {
     rng: StdRng,
     next_id: u16,
     /// trains on the track, by id
+    /// for car types and numbers only: they must not change the traffic
+    car_rng: StdRng,
     pub trains: BTreeMap<u16, Train>,
     /// trains waiting to spawn, by spawn time
     pub pending: Vec<Train>,
@@ -495,6 +575,7 @@ impl Traffic {
             clock,
             density,
             rng: StdRng::seed_from_u64(seed),
+            car_rng: StdRng::seed_from_u64(seed ^ 0x0CA2_5000),
             next_id: 1,
             trains: BTreeMap::new(),
             pending: Vec::new(),
@@ -548,7 +629,9 @@ impl Traffic {
             .with("length", train.length)
             .with("hidden", if trip.hidden { 1 } else { 0 })
             .with("load", round_half_even(train.load) as i64)
-            .with("baseComposition", &train.base_composition);
+            .with("baseComposition", &train.base_composition)
+            .with("cars", train.cars.iter().map(|c| format!("{}={}", c.key, c.value)).collect::<Vec<_>>().join("\n"))
+            .with("course", train.course as i64);
         self.trip_fields(train, d)
     }
 
@@ -601,9 +684,9 @@ impl Traffic {
 
     fn load_day(&mut self, day: i64) {
         let date = self.clock.date_of_day(day);
-        let trips: Vec<Arc<Timetable>> = self
-            .data
-            .trips_for(date)
+        let all = self.data.trips_for(date);
+        let courses = self.data.course_numbers(&all);
+        let trips: Vec<Arc<Timetable>> = all
             .into_iter()
             .filter(|t| t.runs_at_density(self.density) && !t.real.is_empty())
             .collect();
@@ -635,6 +718,8 @@ impl Traffic {
             let seed: u64 = self.rng.gen();
             let mut train = Train {
                 id,
+                cars: vec![],
+                course: courses.get(&chain[0].id).copied().unwrap_or(0),
                 chain,
                 day_index: day,
                 composition,
@@ -728,6 +813,18 @@ impl Traffic {
             }
         }
         items.last().map(|(n, _)| n.clone()).unwrap_or_else(|| base.to_string())
+    }
+
+    /// Draw a train's car types and numbers (none: the game data has no draws for it).
+    fn draw_cars(&mut self, composition: &str, base: &str) -> Vec<CarDraw> {
+        let data = self.data.clone();
+        // a repaint missing from the game data has the cars of its base
+        let known = if data.compositions.contains_key(composition) { composition } else { base };
+        let Some(draws) = data.composition_draws.as_ref().and_then(|d| d.get(known)) else { return vec![] };
+        let mut used = self.trains.values().flat_map(|t| &t.cars).map(|c| (c.pool.clone(), c.value.clone())).collect();
+        let mut out = Vec::new();
+        draw_list(draws, &mut self.car_rng, &mut used, &mut out);
+        out
     }
 
     fn spawn_minute(train: &Train) -> f64 {
@@ -886,6 +983,7 @@ impl Traffic {
                 train.load = self.boarding(&mut train) * 1.5;
             }
             self.stats.spawned += 1;
+            train.cars = self.draw_cars(&train.composition, &train.base_composition);
             let m = self.spawn_message(&train);
             self.emit(msg::TRAIN_SPAWN, m);
             if train.boards_at_stop() {
@@ -2210,4 +2308,37 @@ enum NextStop {
     End,
     Same,
     Next,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn car_draws() {
+        let unit = |min, max| Draw::Unit { pool: "Berlin".into(), min, max, step: 2, draws: vec![] };
+        let mix = Draw::Pick(vec![("A".into(), 1.0, vec![unit(482, 485)]), ("B".into(), 1.0, vec![unit(538, 639)]), ("C".into(), 0.0, vec![])]);
+        let car = Draw::Car { pool: "HOCHBAHN".into(), numbers: vec!["419".into(), "420".into()] };
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut used = HashSet::new();
+        let mut out = Vec::new();
+        draw_list(&[mix.clone(), mix.clone(), car.clone(), car.clone(), car.clone()], &mut rng, &mut used, &mut out);
+        let keys: Vec<&str> = out.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys, ["pick", "unit", "pick", "unit", "car:HOCHBAHN", "car:HOCHBAHN", "car:HOCHBAHN"]);
+        assert_ne!(out[4].value, out[5].value, "free numbers first");
+        assert!(["419", "420"].contains(&out[6].value.as_str()), "any number when none is free");
+
+        // 2 + 51 units: all different, and type A only while it has free numbers
+        let (mut used, mut out) = (HashSet::new(), Vec::new());
+        for _ in 0..53 {
+            draw_list(std::slice::from_ref(&mix), &mut rng, &mut used, &mut out);
+        }
+        let numbers: HashSet<&str> = out.iter().filter(|d| d.key == "unit").map(|d| d.value.as_str()).collect();
+        assert_eq!(numbers.len(), 53);
+        assert_eq!(out.iter().filter(|d| d.value == "A").count(), 2);
+        for pair in out.chunks(2) {
+            let number: i64 = pair[1].value.parse().unwrap();
+            assert!(number % 2 == 0 && if pair[0].value == "A" { number < 486 } else { number >= 538 });
+        }
+    }
 }

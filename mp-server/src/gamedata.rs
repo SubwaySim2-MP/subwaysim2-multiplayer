@@ -101,6 +101,8 @@ pub struct Timetable {
     pub source_id: Option<i64>,
     pub followup_id: Option<i64>,
     pub last_stop_index: Option<i64>,
+    /// a course number the map gives the trip (Timetable.setServiceNumber)
+    pub service_no: Option<i64>,
 }
 
 fn timetable_ref(v: Option<&Value>) -> Option<i64> {
@@ -137,6 +139,7 @@ impl Timetable {
             source_id: timetable_ref(obj_get(v, "sourceTimetable")),
             followup_id: timetable_ref(obj_get(v, "followupTimetable")),
             last_stop_index: as_i64(obj_get(v, "lastStopIndex")),
+            service_no: as_i64(obj_get(v, "serviceNo")),
         }
     }
 
@@ -168,6 +171,14 @@ impl Timetable {
         self.time_of(self.real[i])
     }
 
+    /// Timetable.getFirstArrivalTime, in minutes after midnight.
+    pub fn first_arrival(&self) -> f64 {
+        match self.stops.first().and_then(|s| s.arrival) {
+            Some(a) => self.offset() + a,
+            None => self.departure_time,
+        }
+    }
+
     /// The game's Timetable:getLatestUniqueId() without its date prefix: first station and
     /// first arrival, last station (lastStopIndex) and its departure, in minutes of the day.
     pub fn game_key(&self) -> String {
@@ -176,10 +187,7 @@ impl Timetable {
             .min(self.stops.len())
             .max(1);
         let last = &self.stops[last_index - 1];
-        let first_time = match first.arrival {
-            Some(a) => self.offset() + a,
-            None => self.departure_time,
-        };
+        let first_time = self.first_arrival();
         let last_time = self.offset() + last.departure;
         format!(
             "{}:{:04}_{}:{:04}{}",
@@ -198,6 +206,46 @@ pub struct Composition {
     pub vmax: Option<f64>,
 }
 
+/// Something the game draws by chance when it creates a train: left to right, a multiple
+/// unit before its cars (MPX_GameData.drawTable).
+#[derive(Debug, Clone)]
+pub enum Draw {
+    /// one car type of a pool vehicle: (name, weight, its own draws)
+    Pick(Vec<(String, f64, Vec<Draw>)>),
+    /// the number of a multiple unit
+    Unit { pool: String, min: i64, max: i64, step: i64, draws: Vec<Draw> },
+    /// the number of a single car
+    Car { pool: String, numbers: Vec<String> },
+}
+
+impl Draw {
+    fn parse_list(v: Option<&Value>) -> Vec<Draw> {
+        arr(v).iter().filter_map(Draw::parse).collect()
+    }
+
+    fn parse(v: &Value) -> Option<Draw> {
+        let text = |v: &Value, key: &str| as_str(obj_get(v, key)).unwrap_or("").to_string();
+        if let Some(options) = obj_get(v, "pick") {
+            let options = arr(Some(options))
+                .iter()
+                .map(|o| (text(o, "name"), as_f64(obj_get(o, "weight")).unwrap_or(0.0), Draw::parse_list(obj_get(o, "draws"))))
+                .collect();
+            return Some(Draw::Pick(options));
+        }
+        if let Some(u) = obj_get(v, "unit") {
+            return Some(Draw::Unit {
+                pool: text(u, "pool"),
+                min: as_i64(obj_get(u, "min"))?,
+                max: as_i64(obj_get(u, "max"))?,
+                step: as_i64(obj_get(u, "step")).unwrap_or(1).max(1),
+                draws: Draw::parse_list(obj_get(v, "draws")),
+            });
+        }
+        let numbers: Vec<String> = arr(obj_get(v, "numbers")).iter().map(value_text).collect();
+        (!numbers.is_empty()).then(|| Draw::Car { pool: text(v, "car"), numbers })
+    }
+}
+
 pub struct GameData {
     pub source: String,
     pub map_name: String,
@@ -214,6 +262,8 @@ pub struct GameData {
     pub calendar: Vec<u32>,
     pub dated_plans: HashMap<u32, Vec<i64>>,
     pub compositions: HashMap<String, Composition>,
+    /// what the game draws for a composition; None: exported before 2026-12-21
+    pub composition_draws: Option<HashMap<String, Vec<Draw>>>,
     pub interlocking_system: Value,
     /// (interlocking name, route) for all routes, by interlocking name
     pub interlocking_routes: Vec<(String, Value)>,
@@ -286,6 +336,9 @@ impl GameData {
                     .collect()
             })
             .unwrap_or_default();
+        let composition_draws = obj_get(v, "compositionDraws")
+            .and_then(|c| c.as_object())
+            .map(|m| m.iter().map(|(k, d)| (k.clone(), Draw::parse_list(Some(d)))).collect());
         let mut interlocking_routes = Vec::new();
         let mut interlocking_count = 0;
         if let Some(m) = obj_get(v, "interlockings").and_then(|t| t.as_object()) {
@@ -316,6 +369,7 @@ impl GameData {
             calendar,
             dated_plans,
             compositions,
+            composition_draws,
             interlocking_system: obj_get(v, "interlockingSystem").cloned().unwrap_or(Value::Null),
             interlocking_routes,
             interlocking_count,
@@ -389,6 +443,32 @@ impl GameData {
             chains.push(chain);
         }
         chains
+    }
+
+    /// Course numbers (Umlauf) of a day, by trip id, as the game gives them
+    /// (ControlCenter._rebuildCourseNumberCache): per line from 1 in the order the trains
+    /// start, unless the map gives one of the train's trips a number. Wants all trips of the
+    /// day, also those not run at the server's density.
+    pub fn course_numbers(&self, trips: &[Arc<Timetable>]) -> HashMap<i64, u16> {
+        let mut by_line: HashMap<String, Vec<Vec<Arc<Timetable>>>> = HashMap::new();
+        for chain in self.circulations(trips) {
+            let line = chain.iter().find(|t| !t.is_service_run && !t.line.is_empty()).unwrap_or(&chain[0]).line.clone();
+            by_line.entry(line).or_default().push(chain);
+        }
+        let mut out = HashMap::new();
+        for chains in by_line.values_mut() {
+            chains.sort_by(|a, b| {
+                a[0].first_arrival().total_cmp(&b[0].first_arrival()).then_with(|| a[0].game_key().cmp(&b[0].game_key()))
+            });
+            for (i, chain) in chains.iter().enumerate() {
+                let own = chain.iter().find_map(|t| t.service_no).and_then(|n| u16::try_from(n).ok());
+                let number = own.unwrap_or((i % 99 + 1) as u16);
+                for t in chain {
+                    out.insert(t.id, number);
+                }
+            }
+        }
+        out
     }
 
     pub fn summary(&self) -> String {
@@ -488,6 +568,34 @@ mod tests {
         assert_eq!(ids(first + 2), vec![3, 1]);
         assert_eq!(ids(first + 3), vec![1]);
         assert_eq!(data.calendar_range(), Some((first, first + 2)));
+    }
+
+    /// Per line from 1 by the first arrival, one number for all trips of a train; a number
+    /// given by the map counts for the whole train.
+    #[test]
+    fn course_numbers() {
+        let tt = |id: i64, line: &str, time: i64, next: Option<i64>, prev: Option<i64>| {
+            serde_json::json!({ "id": id, "line": line, "departureTime": time, "isServiceRun": line.is_empty(),
+                "followupTimetable": next.map(|n| serde_json::json!({ "$timetable": n })),
+                "sourceTimetable": prev.map(|n| serde_json::json!({ "$timetable": n })),
+                "stops": [{ "station": { "$station": "Xs" }, "platform": 1, "departure": 1 }] })
+        };
+        let mut numbered = tt(6, "U2", 700, None, None);
+        numbered["serviceNo"] = 314.into();
+        let v = serde_json::json!({
+            "format": FORMAT, "version": FORMAT_VERSION,
+            "timetables": { "1": tt(1, "U1", 620, None, None), "2": tt(2, "", 600, Some(3), None), "3": tt(3, "U1", 610, None, Some(2)),
+                "4": tt(4, "U2", 500, None, None), "5": tt(5, "U1", 605, None, None), "6": numbered },
+            "dayPlans": { "1": [1, 2, 3, 4, 5, 6] },
+        });
+        let data = GameData::from_value(&v, "test".into()).unwrap();
+        let trips: Vec<_> = data.timetables.values().cloned().collect();
+        let numbers = data.course_numbers(&trips);
+        let of = |id: i64| numbers[&id];
+        assert_eq!((of(2), of(3)), (1, 1), "the depot run belongs to the U1 train");
+        assert_eq!((of(5), of(1)), (2, 3));
+        assert_eq!((of(4), of(6)), (1, 314));
+        assert!(data.composition_draws.is_none(), "an older export has none");
     }
 
     /// A small file: shared stop lists, virtual stops, day plans, validation against a map

@@ -206,6 +206,13 @@ function MP_GameMode.disableAISpawning(controlCenter)
 			return composition;
 		end;
 
+		-- The course number each game works out from its own dispatching: the server's.
+		local getCourseNumber = controlCenter.getAutomaticCourseNumber;
+		controlCenter.getAutomaticCourseNumber = function(cc, timetable, ...)
+			local ok, course = pcall(MP_Identity.courseOf, timetable);
+			return ok and course or getCourseNumber(cc, timetable, ...);
+		end;
+
 		-- the server owns the time: no skipping ahead (waiting for departure, transitions)
 		controlCenter.fastForwardUntilTime = function()
 		end;

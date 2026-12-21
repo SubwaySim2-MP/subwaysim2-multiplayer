@@ -116,7 +116,8 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
 
 With `web_map = true` the server shows its traffic in the browser, at
 `http://<server>:47820/` (the WebSocket port, nothing else to open): tracks, signals,
-trains with their delay and what holds them up, and which player drives what. It is off
+trains with their delay, course and car numbers and what holds them up, and which player
+drives what. It is off
 by default, because it shows the players' names and trains and sends the track layout
 (derived game content) to every visitor. A server with a password asks for it. Over plain `http` the page and the traffic are not encrypted (the password
 itself is never sent); for `https`, use the same reverse proxy as for `wss://`.
@@ -182,7 +183,8 @@ docker run -d --name mp-server -p 47820:47820/tcp -p 47820:47820/udp \
 
 CI runs `cargo test`, the mod's Lua tests and the map export test. The tests on real map data need
 files that are derived game content and stay out of git: put `MP_Map_<map>.lua` and
-`MP_Data_<map>.lua` (or `.json`) into `data/`, or keep them in `My Games`.
+`MP_Data_<map>.lua` (or `.json`) into `data/`, or keep them in `My Games`; the newest file
+counts.
 
 - `cargo test` (`--release`: the traffic tests run much faster): wire format, schemas
   against the mod's `Lua/MP_Protocol.lua`, config, dates, game data, signal speeds, the

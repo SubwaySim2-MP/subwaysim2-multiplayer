@@ -1,7 +1,7 @@
 ---@type ContentManager_Mod
 return {
 	title			= "SWS2_MultiplayerServerExport",
-	version			= "0.9.1",
+	version			= "0.9.2",
 	description		= "Exports a map's data for the SWS2_Multiplayer dedicated server (Ctrl+Shift+E in Sandbox mode)",
 	author			= "UBahnSimBerlin",
 	targetGame		= "SubwaySim2",

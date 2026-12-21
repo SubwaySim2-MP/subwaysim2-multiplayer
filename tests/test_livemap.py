@@ -105,6 +105,11 @@ def main():
         H.wait(30, busy, [anna])
         check([n for _, n in live["players"]] == ["Anna"], "the map knows the player")
         check(len(live["trains"]) > 10 and all(t["line_xy"] for t in live["trains"]), f"{len(live['trains'])} trains, each with its place")
+        check(all(t["course"] > 0 for t in live["trains"]), "every train's course number")
+        if server.has("No car numbers in this file"):
+            print("  (no car numbers: the map was exported before 2026-12-21)")
+        else:
+            check(all(no for t in live["trains"] for _, no in t["cars"]) and sum(len(t["cars"]) for t in live["trains"]) > 10, "car numbers")
         check(live["signals"] and all(0 <= i < len(net["signals"]) for i, _ in live["signals"]), "signals with a route")
         check(page.ask(type="dispatch", action="hold", train=live["trains"][0]["id"])["type"] == "error", "the map only shows, it changes nothing")
         check(server.p.poll() is None, "server still runs")

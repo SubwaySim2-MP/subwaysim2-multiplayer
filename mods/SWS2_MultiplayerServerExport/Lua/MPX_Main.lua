@@ -25,7 +25,7 @@
 
 MPX_Main = MPX_Main or {};
 
-MPX_Main.VERSION = "0.9.1";
+MPX_Main.VERSION = "0.9.2";
 
 local function log(fmt, ...)
 	printf("[MPX] " .. fmt, ...);

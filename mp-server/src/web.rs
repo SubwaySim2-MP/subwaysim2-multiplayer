@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::mapdata::MapData;
-use crate::world::traffic::{Doors, State, Train};
+use crate::world::traffic::{CarDraw, Doors, State, Train};
 use crate::world::{weather_name, World};
 
 const PAGE: &str = include_str!("../web/map.html");
@@ -221,6 +221,20 @@ fn delay_now(train: &Train, now: f64) -> f64 {
     }
 }
 
+/// A train's cars from front to back as created: [car type or null, number].
+fn cars_json(cars: &[CarDraw]) -> Vec<Value> {
+    let mut kind = None;
+    let mut out = Vec::new();
+    for c in cars {
+        if c.key == "pick" {
+            kind = Some(c.value.as_str());
+        } else {
+            out.push(json!([kind.take(), c.value.trim()]));
+        }
+    }
+    out
+}
+
 fn train_json(world: &World, train: &Train, station: &dyn Fn(&str) -> String) -> Value {
     let traffic = &world.traffic;
     let now = world.clock().minutes;
@@ -282,6 +296,9 @@ fn train_json(world: &World, train: &Train, station: &dyn Fn(&str) -> String) ->
         "driver": train.driver,
         "load": train.load.round(),
         "train": train.composition,
+        // 0 / empty: unknown (game data without them)
+        "course": train.course,
+        "cars": cars_json(&train.cars),
         "length": train.length.round(),
         "line_xy": line,
         "route": route,

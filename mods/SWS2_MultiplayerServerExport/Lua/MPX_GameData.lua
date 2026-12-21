@@ -373,6 +373,77 @@ function MPX_GameData.compositionTable()
 	return out;
 end;
 
+--- What the game draws by chance when it creates a composition, for the server to draw
+--- instead: per composition a list, left to right (ControlCenter:getCompositionVehicleList)
+---   { pick = { { name, weight, draws } } }				one car type of a pool vehicle
+---   { unit = { pool, min, max, step }, draws }			the number of a multiple unit
+---   { car = pool, numbers = { "419", ... } }				the number of a single car
+--- Compositions without any draw are left out.
+function MPX_GameData.drawTable()
+	local vehicles = contents("railVehicle");
+	local drawsOf;
+	drawsOf = function(name, prefix, depth, out)
+		local v = vehicles[name] or (prefix ~= nil and vehicles[prefix .. "." .. name] or nil);
+		if v == nil or depth > 4 then
+			return;
+		end;
+		if v.modName ~= nil then
+			prefix = tostring(v.modName);
+		end;
+		if type(v.vehiclePool) == "table" then
+			local options = array({});
+			for member, weight in pairs(v.vehiclePool) do
+				local draws = array({});
+				drawsOf(tostring(member), prefix, depth + 1, draws);
+				table.insert(options, { name = tostring(member), weight = weight, draws = draws });
+			end;
+			table.sort(options, function(a, b) return a.name < b.name; end);
+			table.insert(out, { pick = options });
+		elseif type(v.vehicles) == "table" then
+			local draws = array({});
+			for _, sub in ipairs(v.vehicles) do
+				drawsOf(tostring(sub.contentName), prefix, depth + 1, draws);
+			end;
+			if v.isMultipleUnit and type(v.numberPoolMin) == "number" and type(v.numberPoolMax) == "number" then
+				table.insert(out, { unit = { pool = tostring(v.numberPool or "all"), min = v.numberPoolMin, max = v.numberPoolMax,
+					step = v.numberIncrement or 1 }, draws = draws });
+			else
+				for _, d in ipairs(draws) do
+					table.insert(out, d);
+				end;
+			end;
+		elseif type(v.vehicleNumber) == "table" and not v.vehicleNumber.useMultipleUnitNumber then
+			local n = v.vehicleNumber;
+			local numbers = array({});
+			if type(n.poolValues) == "table" then
+				for _, value in ipairs(n.poolValues) do
+					table.insert(numbers, tostring(value));
+				end;
+			elseif type(n.poolValueMin) == "number" and type(n.poolValueMax) == "number" then
+				for i = n.poolValueMin, n.poolValueMax do
+					table.insert(numbers, string.format(n.poolFormat or "%d", i));
+				end;
+			end;
+			if #numbers > 0 then
+				table.insert(out, { car = tostring(n.poolName or "any"), numbers = numbers });
+			end;
+		end;
+	end;
+
+	local out = {};
+	for contentName, c in pairs(contents("trainComposition")) do
+		local draws = array({});
+		for _, v in ipairs(type(c.vehicles) == "table" and c.vehicles or {}) do
+			drawsOf(tostring(v.contentName), c.modName ~= nil and tostring(c.modName) or nil, 0, draws);
+		end;
+		if #draws > 0 then
+			out[tostring(contentName)] = draws;
+		end;
+		MPX_Job.step();
+	end;
+	return out;
+end;
+
 -- ---------------------------------------------------------------------------
 -- Day plans: the game's own day generation and dispatching (circulations, depot and
 -- turnaround runs), with a temporary ControlCenter as the main menu's timetable mode
@@ -713,6 +784,7 @@ function MPX_GameData:run(state)
 
 	state.progress("train compositions");
 	local compositions = MPX_GameData.compositionTable();
+	local compositionDraws = MPX_GameData.drawTable();
 
 	-- which timetables the map registers on each date of the calendar
 	state.progress("calendar");
@@ -911,6 +983,7 @@ function MPX_GameData:run(state)
 		dayPlans			= dayPlans,
 		calendar			= calendar,
 		compositions		= compositions,
+		compositionDraws	= compositionDraws,
 		timetables			= cv.timetables,
 		stopLists			= cv.stopLists,
 		interlockingSystem	= system,

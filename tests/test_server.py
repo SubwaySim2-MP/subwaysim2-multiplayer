@@ -246,6 +246,17 @@ def main():
                       "return table.concat(r, ',') end)()")
             return ka == kb and ka != ""
         check(H.run(clients, 5, same_trains), f"Bert (relay) has the same trains ({a.ev('MP_World.trainCount')})")
+
+        identity = ("(function() local r = {} for id, t in pairs(MP_World.trains) do r[#r+1] = id .. '|' .. t.course .. '|' "
+                    ".. t.cars:gsub('\\n', ' ') end table.sort(r) return table.concat(r, ';') end)()")
+        check(H.run(clients, 5, lambda: a.ev(identity) == b.ev(identity)), "the same car and course numbers")
+        rows = [r.split("|") for r in a.ev(identity).split(";")]
+        check(all(int(course) > 0 for _, course, _ in rows), "every train has a course number")
+        if server.has("No car numbers in this file"):
+            print("  (no car numbers: the map was exported before 2026-12-21)")
+        else:
+            units = [d for _, _, cars in rows for d in cars.split() if d.startswith("unit=")]
+            check(len(units) > 10 and len(set(units)) == len(units), f"every unit has its own number ({len(units)} units)")
         check(H.run(clients, 10, lambda: (a.ev("MP_World.routeCount") or 0) > 0 and (b.ev("MP_World.routeCount") or 0) > 0),
               "routes arrive")
         speeds = a.ev("(function() local n, t = 0, 0 for _, r in pairs(MP_World.routes) do t = t + 1 "

@@ -423,7 +423,12 @@ function MP_PuppetController:updateTimetable(state, dt)
 		self.tripKey, self.tripDay = state.tripKey, state.tripDay;
 		self.atStop, self.departedFrom, self.pisStop, self.shownPIS = nil, nil, nil, nil;
 		composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
-		composition:assignTimetable(timetable, false, math.max(state.stopIndex or 1, 1), true);
+		-- seeded: components draw here too (the driver's number in Hamburg's IBIS)
+		local ok, err = MP_Identity.seeded("trip " .. tostring(self.trainId), composition.assignTimetable, composition,
+			timetable, false, math.max(state.stopIndex or 1, 1), true);
+		if not ok then
+			error(err, 0);
+		end;
 		MP_Puppets.stats.tripsAssigned = MP_Puppets.stats.tripsAssigned + 1;
 	end;
 
@@ -718,7 +723,7 @@ function MP_Puppets:spawn(train)
 		return false;
 	end;
 
-	local ok, composition = pcall(g_controlCenter.spawnTrainComposition, g_controlCenter, train.composition, train.segment, train.distance, nil, true, true);
+	local ok, composition = MP_Identity.create(train, g_controlCenter.spawnTrainComposition, g_controlCenter, train.composition, train.segment, train.distance, nil, true, true);
 	-- a repaint the server picked but this game does not have: the composition the
 	-- timetable asked for
 	local base = train.baseComposition;
@@ -727,7 +732,7 @@ function MP_Puppets:spawn(train)
 			self.warned[train.composition] = true;
 			log("Repaint %s not available (%s): using %s", train.composition, tostring(ok and "not found" or composition), base);
 		end;
-		ok, composition = pcall(g_controlCenter.spawnTrainComposition, g_controlCenter, base, train.segment, train.distance, nil, true, true);
+		ok, composition = MP_Identity.create(train, g_controlCenter.spawnTrainComposition, g_controlCenter, base, train.segment, train.distance, nil, true, true);
 	end;
 	if not ok or composition == nil then
 		if not ok and not self.warned[train.composition] then
@@ -743,6 +748,7 @@ function MP_Puppets:spawn(train)
 	composition.aiController = controller;		-- set first: no TrainAIController is created
 	composition:setIsAIControlled(true, true);
 	composition.mpTrainId = train.id;
+	MP_Identity.apply(train, composition);
 	overrideHandlers(composition, controller);
 
 	self.puppets[train.id] = { id = train.id, composition = composition, controller = controller };

@@ -37,12 +37,12 @@ input{width:100%;min-height:38px;padding:4px 10px;border:1px solid var(--rule);b
 dl{display:grid;grid-template-columns:88px minmax(0,1fr);gap:2px 10px;margin:0 0 10px}
 dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}
 #list{flex:1;overflow-y:auto;overscroll-behavior:contain}
-.row{display:grid;grid-template-columns:52px minmax(0,1fr) auto;gap:0 10px;width:100%;text-align:left;border:0;border-bottom:1px solid var(--rule);border-radius:0;background:none;padding:8px 12px}
+.row{display:grid;grid-template-columns:62px minmax(0,1fr) auto;gap:0 10px;width:100%;text-align:left;border:0;border-bottom:1px solid var(--rule);border-radius:0;background:none;padding:8px 12px}
 .row:hover{background:var(--bg)}
 .row[aria-current=true]{background:var(--bg);box-shadow:inset 4px 0 var(--player)}
-.row b{grid-row:span 2;align-self:center;overflow:hidden;text-overflow:ellipsis;color:var(--c)}
+.row b{overflow:hidden;text-overflow:ellipsis;color:var(--c)}
 .row span,.row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.row small{color:var(--dim);font-size:13px;grid-column:2/-1}
+.row small{color:var(--dim);font-size:13px}.row small:last-child{grid-column:2/-1}
 .row i{font-style:normal;font-variant-numeric:tabular-nums;color:var(--c)}
 #empty{padding:20px 12px;color:var(--dim);margin:0}
 #login{position:fixed;inset:0;display:grid;place-items:center;background:var(--bg);padding:16px}
@@ -60,7 +60,7 @@ dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}
 </main>
 <aside>
  <div id="tools">
-  <input id="search" type="search" placeholder="Line, station, player or train number" aria-label="Search trains">
+  <input id="search" type="search" placeholder="Line, station, player, car, course" aria-label="Search trains">
   <div id="filters"></div>
  </div>
  <section id="detail" hidden><h2 id="dtitle"></h2><dl id="dlist"></dl>
@@ -161,6 +161,8 @@ const stat=t=>t.background?"dim":t.held!==null&&t.held>=.5&&t.driver===null?"hel
 const lineOf=t=>t.line?t.line.replace(/^.*\./,"").replace(/_Dir\d.*$/,""):t.service?"Empty":"–";
 const driver=t=>(live.players.find(p=>p[0]===t.driver)||[0,"Player "+t.driver])[1];
 const late=t=>t.delay>=1?"+"+Math.round(t.delay)+" min":"on time";
+const short=n=>n.replace(/^mods\.[^.]+\./,"");
+const carsOf=t=>t.cars.map(([type,no])=>type?`${no} (${short(type).replace(/^(Berlin|Hamburg)_|_NP$/g,"")})`:no).join(" + ");
 const nameOf=id=>{const t=trains.get(id);return t?`${lineOf(t)} to ${t.to} (no. ${id})`:"train "+id};
 const doing=(t,short)=>{
   const s=t.stop?`${t.stop[0]}${short?"":", platform "+t.stop[1]}`:"";
@@ -193,14 +195,14 @@ function list(){
   if(!live)return;
   for(const b of $("filters").children){const f=filters.find(f=>f[0]===b.dataset.k);b.setAttribute("aria-pressed",filter===f[0]);b.textContent=`${f[1]} ${live.trains.filter(f[2]).length}`}
   const words=$("search").value.toLowerCase().split(/\s+/).filter(Boolean),test=filters.find(f=>f[0]===filter)[2];
-  const hit=live.trains.filter(t=>{const s=`${t.id} ${t.line} ${lineOf(t)} ${t.from} ${t.to} ${t.stop?t.stop[0]:""} ${t.driver!==null?driver(t):""}`.toLowerCase();return test(t)&&words.every(w=>s.includes(w))})
+  const hit=live.trains.filter(t=>{const s=`${t.id} ${t.line} ${lineOf(t)} ${t.from} ${t.to} ${t.stop?t.stop[0]:""} ${t.driver!==null?driver(t):""} ${t.cars.map(c=>c[1]).join(" ")} ${t.course?"course "+t.course:""}`.toLowerCase();return test(t)&&words.every(w=>s.includes(w))})
     .sort((a,b)=>lineOf(a).localeCompare(lineOf(b),undefined,{numeric:true})||a.to.localeCompare(b.to)||a.id-b.id);
   const box=$("list"),seen=new Set();
   hit.forEach((t,i)=>{
     let r=rows.get(t.id);seen.add(t.id);
-    if(!r){r=document.createElement("button");r.className="row";r.append(...["b","span","i","small"].map(n=>document.createElement(n)));r.onclick=()=>pick(t.id,true);rows.set(t.id,r)}
-    const[l,to,d,s]=r.children,set=(e,v)=>{if(e.textContent!==v)e.textContent=v};
-    set(l,lineOf(t));set(to,t.to);set(d,late(t));set(s,(t.driver!==null?driver(t)+" · ":"")+doing(t,true));
+    if(!r){r=document.createElement("button");r.className="row";r.append(...["b","span","i","small","small"].map(n=>document.createElement(n)));r.onclick=()=>pick(t.id,true);rows.set(t.id,r)}
+    const[l,to,d,c,s]=r.children,set=(e,v)=>{if(e.textContent!==v)e.textContent=v};
+    set(l,lineOf(t));set(to,t.to);set(d,late(t));set(s,(t.driver!==null?driver(t)+" · ":"")+doing(t,true));set(c,t.course?"Course "+t.course:"");
     r.style.setProperty("--c",`var(--${stat(t)})`);r.setAttribute("aria-current",t.id===sel);
     if(box.children[i]!==r)box.insertBefore(r,box.children[i]||null);
   });
@@ -212,7 +214,9 @@ function detail(){
   const t=sel===null?null:trains.get(sel);$("detail").hidden=!t;if(!t)return;
   $("dtitle").textContent=`${lineOf(t)} ${t.from} to ${t.to}`;
   const f=[["Train",`${t.id}, started ${t.start}`],["Now",doing(t)],["Timetable",late(t)],["Driver",t.driver!==null?driver(t):t.background?"AI only":"AI"],
-    ["Doors",t.doors?"open":"closed"],["Load",`${t.load} % of seats`],["Vehicle",`${t.train.replace(/^mods\.[^.]+\./,"")}, ${t.length} m`]];
+    ["Doors",t.doors?"open":"closed"],["Load",`${t.load} % of seats`],["Vehicle",`${short(t.train)}, ${t.length} m`]];
+  if(t.cars.length)f.push(["Car numbers",carsOf(t)]);
+  if(t.course)f.splice(1,0,["Course",t.course]);
   if(t.blockedBy!==null)f.splice(2,0,["Waits for",nameOf(t.blockedBy)]);
   $("dlist").replaceChildren(...f.flatMap(([a,b])=>{const x=document.createElement("dt"),y=document.createElement("dd");x.textContent=a;y.textContent=b;return[x,y]}));
   $("follow").setAttribute("aria-pressed",follow);

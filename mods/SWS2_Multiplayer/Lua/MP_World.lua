@@ -130,6 +130,8 @@ function MP_World:onReliableMessage(msgType, data)
 			service		= data.service,
 			composition	= data.composition,
 			baseComposition = data.baseComposition,	-- when composition (a repaint) is missing
+			cars		= data.cars,		-- car types and numbers, course number (MP_Identity)
+			course		= data.course,
 			length		= data.length,
 			hidden		= data.hidden ~= 0,	-- background traffic when it was spawned: not for players (MP_Takeover.isBackground)
 			load		= data.load,
@@ -234,7 +236,7 @@ function MP_World:trainForTimetable(timetable)
 					if tt == nil then
 						break;
 					end;
-					self.laterTimetables[tt] = true;
+					self.laterTimetables[tt] = train;
 				end;
 			end;
 		end;

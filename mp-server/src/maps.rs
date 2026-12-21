@@ -7,9 +7,9 @@
 //! - the game data `MP_Data_<name>.lua` (stations, timetables, day plans, interlockings);
 //!   `MP_Data_<name>.json` works too.
 //!
-//! Both hold JSON despite the extension. The server looks for them in its data folder,
-//! then in Documents/My Games/SubwaySim 2 (where the game writes them; a Linux host
-//! copies them into the data folder). Every character other than letters, digits, '_'
+//! Both hold JSON despite the extension. The server looks for them in its data folder and
+//! in Documents/My Games/SubwaySim 2 (where the game writes them; a Linux host copies them
+//! into the data folder) and takes the newest, so exporting again always counts. Every character other than letters, digits, '_'
 //! and '-' in the name is replaced by '_'.
 
 use std::path::{Path, PathBuf};
@@ -27,15 +27,22 @@ pub fn export_file_name(map_name: &str) -> String {
     format!("MP_Map_{}.lua", safe_name(map_name))
 }
 
-/// The map export for a map: in the data folder, else where the game writes it.
+/// The file changed last; the first of equally old ones.
+fn newest(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for path in paths {
+        let Ok(time) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+        if best.as_ref().is_none_or(|(t, _)| time > *t) {
+            best = Some((time, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// The map export for a map: the newest in the data folder and where the game writes it.
 pub fn find_export(map_name: &str, data_dir: &Path) -> Option<PathBuf> {
     let name = export_file_name(map_name);
-    let local = data_dir.join(&name);
-    if local.exists() {
-        return Some(local);
-    }
-    let game = game_export_dir()?.join(&name);
-    game.exists().then_some(game)
+    newest(data_dirs(data_dir).into_iter().map(|dir| dir.join(&name)))
 }
 
 pub fn data_path(map_name: &str, data_dir: &Path) -> PathBuf {
@@ -52,7 +59,7 @@ fn is_data_file_name(fname: &str) -> bool {
     fname.starts_with("MP_Data_") && (fname.ends_with(".json") || fname.ends_with(".lua"))
 }
 
-/// Folders searched for game data, in order: the data folder, then where the game writes.
+/// Folders searched for a map's files: the data folder and where the game writes.
 fn data_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![data_dir.to_path_buf()];
     if let Some(game) = game_export_dir() {
@@ -63,17 +70,10 @@ fn data_dirs(data_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The game data file for a map: in the data folder, else where the game writes it.
+/// The game data file for a map: the newest in the data folder and where the game writes.
 pub fn find_data(map_name: &str, data_dir: &Path) -> Option<PathBuf> {
-    for dir in data_dirs(data_dir) {
-        for name in data_file_names(map_name) {
-            let p = dir.join(&name);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    let names = data_file_names(map_name);
+    newest(data_dirs(data_dir).into_iter().flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>()))
 }
 
 /// "mods.<mod>.<map>" -> "<map>"; other names stay.
@@ -89,7 +89,6 @@ pub fn short_name(map_name: &str) -> &str {
 pub struct MapInfo {
     pub name: String,
     pub level: String,
-    pub data_path: PathBuf,
 }
 
 impl MapInfo {
@@ -118,7 +117,7 @@ fn head_value(head: &str, key: &str) -> Option<String> {
 }
 
 /// MapInfo for every game data file in the data folder and where the game writes, by
-/// name (a map found in both: the data folder's; .json before .lua).
+/// name.
 pub fn available(data_dir: &Path) -> Vec<MapInfo> {
     let mut out: Vec<MapInfo> = Vec::new();
     for dir in data_dirs(data_dir) {
@@ -137,7 +136,7 @@ pub fn available(data_dir: &Path) -> Vec<MapInfo> {
             let head = String::from_utf8_lossy(&buf[..n]);
             if let (Some(name), Some(level)) = (head_value(&head, "mapName"), head_value(&head, "levelName")) {
                 if !out.iter().any(|i| i.name == name) {
-                    out.push(MapInfo { name, level, data_path: path });
+                    out.push(MapInfo { name, level });
                 }
             }
         }
@@ -192,6 +191,25 @@ pub fn resolve(name: &str, data_dir: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newest_file_wins() {
+        let dir = std::env::temp_dir().join(format!("mp_maps_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, age: u64| {
+            let path = dir.join(name);
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::create(&path).unwrap().set_modified(time).unwrap();
+            path
+        };
+        let old = file("MP_Data_Newest_Test.json", 100);
+        let new = file("MP_Data_Newest_Test.lua", 10);
+        assert_eq!(newest([old.clone(), new.clone(), dir.join("missing")]), Some(new.clone()));
+        assert_eq!(find_data("Newest Test", &dir), Some(new.clone()), "an old .json doesn't hide a new export");
+        std::fs::remove_file(&new).unwrap();
+        assert_eq!(find_data("Newest Test", &dir), Some(old));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn names() {

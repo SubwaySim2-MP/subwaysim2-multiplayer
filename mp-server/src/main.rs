@@ -180,6 +180,10 @@ fn load_game_data(map_name: &str, args: &Args, map: Option<&MapData>) -> Result<
     let data = GameData::load(&path)?;
     log(format!("Loaded {} (imported {})", path.display(), data.imported_at));
     log(format!("  {}", data.summary()));
+    if data.composition_draws.is_none() {
+        log("  No car numbers in this file: every player's game draws its own. Export the map again \
+             (SWS2_MultiplayerServerExport 0.9.2 or newer) to have them alike for everyone");
+    }
     if let Some((first, last)) = data.calendar_range() {
         log(format!(
             "  {} dated day plans ({} days from {} to {} with timetables of their own; other dates run their weekday plan)",

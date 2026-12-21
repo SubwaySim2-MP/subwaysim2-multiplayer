@@ -82,7 +82,8 @@ MP_Protocol.SCHEMA = {
 
 	[MP_Msg.TRAIN_SPAWN]	= { {"trainId", "u16"}, {"line", "str"}, {"service", "str"}, {"composition", "str"}, {"length", "fix"}, {"hidden", "u8"}, {"load", "u8"},
 								{"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"},
-								{"baseComposition", "str"} },	-- fallback when `composition` is a repaint
+								{"baseComposition", "str"},	-- fallback when `composition` is a repaint
+								{"cars", "str"}, {"course", "u16"} },	-- car types and numbers, course number (MP_Identity)
 	[MP_Msg.TRAIN_STOP]		= { {"trainId", "u16"}, {"doors", "u8"}, {"load", "u8"},
 								{"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"} },
 	[MP_Msg.TRAIN_DEPART]	= { {"trainId", "u16"}, {"load", "u8"} },

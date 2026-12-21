@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 pub const HEADER: u8 = 180;
 
 #[allow(dead_code)]
@@ -212,6 +212,10 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
             // v10: the composition the timetable asked for, when `composition` is a repaint
             // the server picked (the client falls back to it without the repaint mod)
             ("baseComposition", Str),
+            // v15: what the game would draw by chance: car types and numbers ("unit=538",
+            // one per line), and the course number (0 unknown)
+            ("cars", Str),
+            ("course", U16),
         ],
         msg::TRAIN_STOP => &[
             ("trainId", U16),
