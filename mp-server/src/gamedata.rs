@@ -41,6 +41,8 @@ pub struct Stop {
     pub stop_at_station: bool,
     /// never leaves early here
     pub wait_for_departure: bool,
+    /// minutes ahead the routes on from here may be set (ControlCenterTrip: default 4)
+    pub route_setting_max_eta: Option<f64>,
     pub alt_platforms: Vec<String>,
     pub off_map: bool,
 }
@@ -61,6 +63,7 @@ impl Stop {
             open_doors: obj_get(v, "openDoors").map(|b| truthy(Some(b))).unwrap_or(true),
             stop_at_station: obj_get(v, "stopAtStation").map(|b| truthy(Some(b))).unwrap_or(true),
             wait_for_departure: truthy(obj_get(v, "waitForDeparture")),
+            route_setting_max_eta: as_f64(obj_get(v, "routeSettingMaxETA")),
             alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
             off_map: false,
         }
@@ -274,6 +277,8 @@ pub struct GameData {
     pub interlocking_upgrades: HashSet<String>,
     /// interlocking name -> its type (EInterlockingType: index of its profile, from 1)
     pub interlocking_types: HashMap<String, usize>,
+    /// the markers of each direction block (Interlocking directionBlocks)
+    pub direction_blocks: Vec<Vec<String>>,
     pub interlocking_count: usize,
     pub map_plugin: Option<(String, String)>,
     pub warnings: usize,
@@ -350,6 +355,7 @@ impl GameData {
         let mut interlocking_count = 0;
         let mut interlocking_upgrades = HashSet::new();
         let mut interlocking_types = HashMap::new();
+        let mut direction_blocks = Vec::new();
         if let Some(m) = obj_get(v, "interlockings").and_then(|t| t.as_object()) {
             let mut names: Vec<&String> = m.keys().collect();
             names.sort();
@@ -357,6 +363,12 @@ impl GameData {
             for name in names {
                 if truthy(obj_get(&m[name], "aspectUpgrade")) {
                     interlocking_upgrades.insert(name.clone());
+                }
+                for block in arr(obj_get(&m[name], "directionBlocks")) {
+                    let markers: Vec<String> = arr(obj_get(block, "markers")).iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                    if !markers.is_empty() {
+                        direction_blocks.push(markers);
+                    }
                 }
                 if let Some(kind) = as_f64(obj_get(&m[name], "interlockingType")) {
                     interlocking_types.insert(name.clone(), kind as usize);
@@ -389,6 +401,7 @@ impl GameData {
             interlocking_routes,
             interlocking_upgrades,
             interlocking_types,
+            direction_blocks,
             interlocking_count,
             map_plugin,
             warnings: arr(obj_get(v, "warnings")).len(),

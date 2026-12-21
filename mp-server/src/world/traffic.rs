@@ -46,6 +46,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::Value;
 
+use super::clearance::{self, Clearance, Rule};
 use super::clock::WorldClock;
 use super::routing::{Piece, Pos, Router, Switches};
 use super::selfblock::{taken, Occupancy, SelfBlock};
@@ -75,7 +76,9 @@ const REVERSE_PENALTY: f64 = 2000.0; // m: prefer paths without reversing mid-tr
 const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point belongs to the stop
 const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
 const FROM_LOOKBACK: usize = 4; // InterlockingManager.FROM_LOOKBACK_SECTIONS
-const REPLAN_AFTER: f64 = 30.0; // s blocked before trying an alternative platform
+const REPLAN_AFTER: f64 = 10.0; // s waiting at a signal before trying an alternative platform (ControlCenterTrip)
+const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
+const WAIT_SPEED: f64 = 3.333333333333333; // m/s: and this slow
 const DOOR_CLOSE_TIME: f64 = 4.0; // s from "doors closing" until the train moves
 const ROUTE_SET_MARGIN: f64 = 1.0; // s added to the routing time for the message to reach the clients
 const TURN_DEACTIVATE: f64 = 10.0; // s after arriving before the driver leaves the cab
@@ -347,6 +350,10 @@ pub struct Train {
     /// minute from which the departure route may be set (-inf: at once)
     preclear_at: Option<f64>,
     pub turn_pending: bool,
+    /// s before the departure the route out of the stop may be set, by signal
+    departure_offsets: Vec<(usize, f64)>,
+    /// why the next route is not set (the game's reason)
+    pub waiting_for: Option<&'static str>,
 }
 
 impl Train {
@@ -436,6 +443,8 @@ pub struct Stats {
     pub signal_limits: u64,
     pub one_block_aspects: u64,
     pub turnarounds: u64,
+    /// times a train had to wait for a route, by the game's reason
+    pub route_waits: BTreeMap<&'static str, u64>,
 }
 
 impl std::fmt::Display for Stats {
@@ -444,7 +453,7 @@ impl std::fmt::Display for Stats {
             f,
             "spawned {}, finished {}, removed stuck {}, spawn skipped {}, unroutable {}, platform fallback {}, trips done {}, \
              routes set {} (cancelled {}, unmatched {}, partial {}), signals passed {} (without route {}), \
-             taken over {}, handed back {}, player off route {}, jumps {}, SPADs {}, signal limits {}, one-block aspects {}, turnarounds {}",
+             taken over {}, handed back {}, player off route {}, jumps {}, SPADs {}, signal limits {}, one-block aspects {}, turnarounds {}, route waits {:?}",
             self.spawned,
             self.finished,
             self.removed_stuck,
@@ -465,7 +474,8 @@ impl std::fmt::Display for Stats {
             self.player_spads,
             self.signal_limits,
             self.one_block_aspects,
-            self.turnarounds
+            self.turnarounds,
+            self.route_waits
         )
     }
 }
@@ -507,9 +517,11 @@ pub struct Traffic {
     /// main signals with routes, by directed segment: (distance, signal index)
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
     pub signal_speeds: SignalSpeeds,
+    clearance: Clearance,
+    /// signals and markers by name
+    signal_names: HashMap<String, usize>,
     switches: Switches,
     self_block: SelfBlock,
-    departure_signal_delay: Option<(f64, f64)>,
     pub route_set_time: f64,
     /// minutes the game keeps a route locked behind a train, per signal
     release_times: Vec<f64>,
@@ -563,9 +575,6 @@ impl Traffic {
             }
         }
         let system = &data.interlocking_system;
-        let departure_signal_delay = obj_get(system, "departureSignalDelay").filter(|d| d.is_object()).map(|d| {
-            (as_f64(obj_get(d, "min")).unwrap_or(0.0), as_f64(obj_get(d, "max")).unwrap_or(0.0))
-        });
         // ControlCenter.getRoutingTime: the interlocking profile's routeSettingTime, else 5 s;
         // the slowest profile, as the server does not know each signal's interlocking type
         let profiles: Vec<&Value> = match obj_get(system, "profiles") {
@@ -592,6 +601,8 @@ impl Traffic {
         let release_times = map.signals.iter().map(|s| release(s) / 60.0).collect();
         let switches = Switches::new(map.clone());
         let signal_speeds = SignalSpeeds::new(map.clone(), Some(&data));
+        let clearance = Clearance::new(&map, &data);
+        let signal_names = map.signals.iter().enumerate().filter_map(|(i, s)| Some((s.name.clone()?, i))).collect();
         let self_block = SelfBlock::new(map.clone(), system);
         let mut log = Vec::new();
         if signal_speeds.unprobed > 0 {
@@ -630,9 +641,10 @@ impl Traffic {
             block_signals,
             route_signals,
             signal_speeds,
+            clearance,
+            signal_names,
             switches,
             self_block,
-            departure_signal_delay,
             route_set_time,
             release_times,
             physical: None,
@@ -810,6 +822,8 @@ impl Traffic {
                 next_leg: None,
                 preclear_at: None,
                 turn_pending: false,
+                departure_offsets: vec![],
+                waiting_for: None,
             };
             self.catch_up(&mut train);
             self.pending.push(train);
@@ -1158,6 +1172,8 @@ impl Traffic {
         let s_eoa = train.eoa - train.odo;
         let (s_end, is_signal) = self.next_boundary(train, s_eoa.max(0.0));
         if s_end <= s_eoa + 0.5 {
+            train.blocked_by = None;
+            train.waiting_for = None;
             return false;
         }
         let pieces = self.pieces_along(train, s_eoa.max(0.0), s_end);
@@ -1165,6 +1181,14 @@ impl Traffic {
         let blocker = conflicts(&plain, occupancy, Some(train.id));
         train.blocked_by = blocker;
         if blocker.is_some() {
+            return false;
+        }
+        let waiting = self.clearance_denied(train, s_eoa.max(0.0), s_end, &plain, occupancy);
+        if waiting.is_some() && waiting != train.waiting_for {
+            *self.stats.route_waits.entry(waiting.unwrap()).or_default() += 1;
+        }
+        train.waiting_for = waiting;
+        if waiting.is_some() {
             return false;
         }
         for &(s, lo, hi, _) in &pieces {
@@ -1278,6 +1302,455 @@ impl Traffic {
         pieces
     }
 
+    // -- when a route may be set (clearance.rs) ------------------------------------------
+
+    /// Route signals whose routes a block from s_from to s_to sets (as set_routes) and
+    /// that are not set yet: (route distance, signal).
+    fn block_route_signals(&self, train: &Train, s_from: f64, s_to: f64) -> Vec<(f64, usize)> {
+        let mut out = Vec::new();
+        let mut s = -train.front.1;
+        for &seg in &train.route {
+            if s > s_to {
+                break;
+            }
+            for &(d, sig) in self.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let sd = s + d;
+                let id = &self.map.signals[sig].id;
+                let set = train.signal_routes.iter().any(|e| &e.signal == id && (e.odo - train.odo - sd).abs() < 1.0);
+                if (s_from - 1.0).max(-0.5) <= sd && sd < s_to - 0.5 && !set {
+                    out.push((sd, sig));
+                }
+            }
+            s += self.router.length(seg);
+        }
+        out
+    }
+
+    /// Signals and markers along the train's route between route distances a and b, in
+    /// order: (distance, signal, passed in its own direction). Markers count both ways.
+    fn signals_along(&self, train: &Train, a: f64, b: f64) -> Vec<(f64, usize, bool)> {
+        let mut out = Vec::new();
+        let mut s = -train.front.1;
+        for &seg in &train.route {
+            if s > b {
+                break;
+            }
+            let length = self.router.length(seg);
+            for &i in self.map.signals_by_segment.get(&seg).into_iter().flatten() {
+                let d = s + self.map.signals[i].distance;
+                if a <= d && d <= b {
+                    out.push((d, i, true));
+                }
+            }
+            if let Some(back) = self.router.reverse(seg) {
+                for &i in self.map.signals_by_segment.get(&back).into_iter().flatten() {
+                    let x = &self.map.signals[i];
+                    let d = s + length - x.distance;
+                    if clearance::is_marker(x.cls.as_deref()) && a <= d && d <= b {
+                        out.push((d, i, false));
+                    }
+                }
+            }
+            s += length;
+        }
+        out.sort_by(|x, y| x.0.total_cmp(&y.0));
+        out
+    }
+
+    /// Route signals between route distances a and b, set or not.
+    fn route_signals_between(&self, train: &Train, a: f64, b: f64) -> usize {
+        self.signals_along(train, a, b).iter().filter(|x| x.2 && !self.map.signals[x.1].routes.is_empty()).count()
+    }
+
+    /// A main signal a route section may end at (_createRouteFromPath: canTerminateRoute).
+    fn ends_section(&self, sig: usize) -> bool {
+        let s = &self.map.signals[sig];
+        s.main && s.terminates_route
+    }
+
+    /// The ends of the route sections from route distance s on, at most `n`.
+    fn section_ends(&self, train: &Train, s: f64, n: usize) -> Vec<f64> {
+        let end = self.route_length(train);
+        let mut ends: Vec<f64> =
+            self.signals_along(train, s + 0.5, end).into_iter().filter(|x| x.2 && self.ends_section(x.1)).map(|x| x.0).take(n).collect();
+        if ends.len() < n {
+            ends.push(end);
+        }
+        ends
+    }
+
+    /// Route distance of the stop point before route distance s, if the train stops there
+    /// first (0: it stands at its stop).
+    fn stop_before(&self, train: &Train, s: f64) -> Option<f64> {
+        if train.state == State::Dwell {
+            return Some(0.0);
+        }
+        train.target.filter(|&t| t < s - 0.5)
+    }
+
+    /// Minutes until the train reaches route distance s, as the game reckons it
+    /// (RouteSection.getETA: 12 m/s, not before the departure from a stop on the way).
+    fn eta(&self, train: &Train, s: f64) -> f64 {
+        let travel = s.max(0.0) / clearance::ETA_SPEED / 60.0;
+        match self.departure_before(train, s) {
+            Some(departure) => travel.max(departure - self.clock.minutes),
+            None => travel,
+        }
+    }
+
+    /// The departure from the stop before route distance s.
+    fn departure_before(&self, train: &Train, s: f64) -> Option<f64> {
+        self.stop_before(train, s)?;
+        if train.state == State::Dwell {
+            Some(train.depart_at)
+        } else {
+            train.leg.as_ref().map(|l| train.stop_departure(l.stop))
+        }
+    }
+
+    fn is_free(&self, train: &Train, pieces: &[Piece], occupancy: &Occupancy) -> bool {
+        !taken(pieces, occupancy, train.id) && !self.held_by_others(pieces, train.id, &[])
+    }
+
+    /// The position at route distance s.
+    fn pos_at(&self, train: &Train, s: f64) -> Option<Pos> {
+        let mut at = -train.front.1;
+        for &seg in &train.route {
+            let length = self.router.length(seg);
+            if s <= at + length + 1e-6 {
+                return Some((seg, (s - at).max(0.0)));
+            }
+            at += length;
+        }
+        None
+    }
+
+    /// The pieces of a way of `length` metres from `from` over `segments`.
+    fn way_pieces(&self, from: Pos, length: f64, segments: &[SegId]) -> Vec<Piece> {
+        let mut left = length;
+        let mut out = Vec::new();
+        for (k, &seg) in segments.iter().enumerate() {
+            let lo = if k == 0 { from.1 } else { 0.0 };
+            let hi = self.router.length(seg).min(lo + left);
+            left -= hi - lo;
+            if hi > lo {
+                out.push(self.router.canonical_piece(seg, lo, hi));
+            }
+        }
+        out
+    }
+
+    fn pieces_between(&self, train: &Train, a: f64, b: f64) -> Vec<Piece> {
+        self.pieces_along(train, a, b).into_iter().map(|(s, lo, hi, _)| (s, lo, hi)).collect()
+    }
+
+    /// The positions of a signal or marker; a marker both ways.
+    fn positions_of(&self, name: &str) -> Vec<Pos> {
+        let Some(&i) = self.signal_names.get(name) else { return vec![] };
+        let s = &self.map.signals[i];
+        let Some(seg) = s.segment else { return vec![] };
+        let mut out = vec![(seg, s.distance)];
+        if clearance::is_marker(s.cls.as_deref()) || s.routes.is_empty() {
+            if let Some(back) = self.router.reverse(seg) {
+                out.push((back, self.router.length(seg) - s.distance));
+            }
+        }
+        out
+    }
+
+    /// Why the game would not set the routes of the block from s_from to s_to now
+    /// (ControlCenter.updateRouteSectionClearance, RouteSection.canSetRoute), or None.
+    fn clearance_denied(&mut self, train: &mut Train, s_from: f64, s_to: f64, pieces: &[Piece], occupancy: &Occupancy) -> Option<&'static str> {
+        let signals = self.block_route_signals(train, s_from, s_to);
+        let &(s_first, _) = signals.first()?;
+        let now = self.clock.minutes;
+        if self.clearance.sequential && train.signal_routes.iter().any(|e| e.clear_at - ROUTE_SET_MARGIN / 60.0 > now) {
+            return Some("previous route not shown yet");
+        }
+        if self.held_by_others(pieces, train.id, &[]) {
+            return Some("track locked");
+        }
+        for &(s_sig, sig) in &signals {
+            if let Some(why) = self.signal_denied(train, s_sig, sig, occupancy) {
+                return Some(why);
+            }
+        }
+        if self.precedence_denied(train, s_first, s_to, pieces) {
+            return Some("precedence");
+        }
+        None
+    }
+
+    /// The rules of one signal's route for the train (allowsClearanceForSection,
+    /// InterlockingManager.allowsClearance).
+    fn signal_denied(&mut self, train: &mut Train, s_sig: f64, sig: usize, occupancy: &Occupancy) -> Option<&'static str> {
+        let now = self.clock.minutes;
+        let auto_block = self.map.signals[sig].auto_block && self.clearance.sequential; // ignoresClearanceETA
+        if !auto_block {
+            let max = train.stop().and_then(|s| s.route_setting_max_eta).unwrap_or(clearance::ROUTE_SETTING_MAX_ETA);
+            if self.eta(train, s_sig) > max {
+                return Some("ETA");
+            }
+        }
+        let rule = self.rule_for(train, s_sig, sig);
+        // the route out of a stop: the departure signal delay
+        let stop = self.stop_before(train, s_sig);
+        let out_of_stop = stop.is_some_and(|t| self.route_signals_between(train, t + 0.5, s_sig - 0.5) == 0);
+        if out_of_stop && !auto_block {
+            if let Some((lo, hi)) = rule.as_ref().and_then(|r| r.departure_delay).or(self.clearance.departure_delay) {
+                let offset = match train.departure_offsets.iter().find(|o| o.0 == sig) {
+                    Some(o) => o.1,
+                    None => {
+                        let x = train.rng.gen_range(lo..=hi) as f64;
+                        train.departure_offsets.push((sig, x));
+                        x
+                    }
+                };
+                let departure = self.departure_before(train, s_sig).unwrap_or(now);
+                if (departure - now) * 60.0 > offset {
+                    return Some("departure signal delay");
+                }
+            }
+        }
+        let rule = rule?;
+        if let Some(blocked) = self.direction_block_denied(train, s_sig) {
+            return Some(blocked);
+        }
+        if let Some(marker) = &rule.clear_until {
+            if !self.free_until(train, s_sig, marker, occupancy) {
+                return Some("clearUntil");
+            }
+        }
+        for (from, to) in &rule.require_free {
+            if !self.section_free(train, from, to, occupancy) {
+                return Some("requireFree");
+            }
+        }
+        if let Some(r) = &rule.reservation {
+            if self.platform_reserved(train, r) {
+                return Some("platformReservation");
+            }
+        }
+        // approach: not for the route out of the stop the train stands at or runs into
+        let entered = out_of_stop && stop.is_some_and(|t| self.route_signals_between(train, 0.0, t) == 0);
+        if !entered {
+            if s_sig < 0.0 {
+                return (-s_sig >= clearance::APPROACH_OVERRUN).then_some("approach");
+            }
+            if rule.approach_distance.is_some_and(|d| s_sig > d + train.speed * self.clearance.routing_time[sig]) {
+                return Some("approachDistance");
+            }
+            if let Some(blocks) = rule.approach_blocks {
+                let between = self.signals_along(train, 0.0, s_sig - 0.5).iter().filter(|x| x.2 && x.1 != sig && self.ends_section(x.1)).count();
+                if between >= blocks {
+                    return Some("approachBlocks");
+                }
+            }
+        }
+        None
+    }
+
+    /// The interlocking route of a signal for the train's path: signals and markers of the
+    /// next sections (InterlockingManager._collectSignalsOnPath).
+    fn rule_for(&self, train: &Train, s_sig: f64, sig: usize) -> Option<Rule> {
+        let name = self.map.signals[sig].name.as_deref()?;
+        if !self.clearance.has_rules(name) {
+            return None;
+        }
+        let limit = *self.section_ends(train, s_sig, clearance::MATCH_LOOKAHEAD_SECTIONS).last()?;
+        let along = self.signals_along(train, s_sig + 0.01, limit + 0.01);
+        let path: Vec<&str> = along.iter().filter_map(|x| self.map.signals[x.1].name.as_deref()).collect();
+        self.clearance.rule(name, &train.recent_signals, &path).cloned()
+    }
+
+    /// InterlockingManager._isPathFreeUntil: the train's path up to the marker, or the way
+    /// from the end of one of its next sections to it, free.
+    fn free_until(&self, train: &Train, s_sig: f64, marker: &str, occupancy: &Occupancy) -> bool {
+        let ends = self.section_ends(train, s_sig, clearance::MATCH_LOOKAHEAD_SECTIONS);
+        let limit = *ends.last().unwrap();
+        let on_path = self.signals_along(train, s_sig + 0.01, limit).into_iter().find(|x| self.map.signals[x.1].name.as_deref() == Some(marker));
+        if let Some((s_m, _, _)) = on_path {
+            return self.is_free(train, &self.pieces_between(train, s_sig, s_m), occupancy);
+        }
+        let targets = self.positions_of(marker);
+        for &end in &ends {
+            let Some(pos) = self.pos_at(train, end) else { continue };
+            for &target in &targets {
+                if let Some((length, segments)) = self.switches.way(pos, target, clearance::CLEAR_UNTIL_HOPS) {
+                    if length <= clearance::CLEAR_UNTIL_EXTENSION {
+                        let mut pieces = self.pieces_between(train, s_sig, end);
+                        pieces.extend(self.way_pieces(pos, length, &segments));
+                        return self.is_free(train, &pieces, occupancy);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// requireFree: the track between two markers free (the shortest way, either order).
+    fn section_free(&self, train: &Train, from: &str, to: &str, occupancy: &Occupancy) -> bool {
+        let (a, b) = (self.positions_of(from), self.positions_of(to));
+        let mut best: Option<(f64, Pos, Arc<Vec<SegId>>)> = None;
+        for (x, y) in a.iter().flat_map(|&x| b.iter().map(move |&y| (x, y))).flat_map(|(x, y)| [(x, y), (y, x)]) {
+            if let Some((length, segments)) = self.router.path(x, y) {
+                if segments.len() <= clearance::CLEAR_UNTIL_HOPS && best.as_ref().is_none_or(|b| length < b.0) {
+                    best = Some((length, x, segments));
+                }
+            }
+        }
+        match best {
+            Some((length, from, segments)) => self.is_free(train, &self.way_pieces(from, length, &segments), occupancy),
+            None => true, // the game warns and does not check it
+        }
+    }
+
+    /// The upcoming stops of a train: (stop key, departure minute), at most n.
+    fn upcoming_stops(train: &Train, n: usize) -> Vec<(StopKey, f64)> {
+        let mut out = Vec::new();
+        let mut key = train.stop_key();
+        while out.len() < n && key.trip < train.chain.len() {
+            if key.real >= train.chain[key.trip].real.len() {
+                key = StopKey { trip: key.trip + 1, real: 0 };
+                continue;
+            }
+            out.push((key, train.stop_departure(key)));
+            key.real += 1;
+        }
+        out
+    }
+
+    fn is_reserved_stop(train: &Train, key: StopKey, r: &clearance::Reservation) -> bool {
+        let stop = train.stop_at(key);
+        let platform = match &train.leg {
+            Some(leg) if leg.stop == key => Some(leg.platform.clone()),
+            _ => stop.platform.clone(),
+        };
+        stop.station == r.station && platform.as_deref() == Some(r.platform.as_str())
+    }
+
+    /// InterlockingManager._isPlatformReserved.
+    fn platform_reserved(&self, train: &Train, r: &clearance::Reservation) -> bool {
+        let now = self.clock.minutes;
+        let own = Self::upcoming_stops(train, 10).into_iter().find(|&(k, _)| Self::is_reserved_stop(train, k, r)).map(|x| x.1);
+        let tail_seg = self.router.tail_of(train.front, &train.trail, train.length).last().map(|p| p.0);
+        for o in self.trains.values().filter(|o| o.id != train.id && o.state != State::Done) {
+            let at_stop = Self::is_reserved_stop(o, o.stop_key(), r);
+            if at_stop && o.state == State::Dwell {
+                return true;
+            }
+            if at_stop && o.target.is_some_and(|t| self.route_signals_between(o, 0.0, t) == 0) {
+                return true; // in the platform's route section
+            }
+            let behind = tail_seg.is_some_and(|seg| o.route.contains(&seg));
+            if behind {
+                continue;
+            }
+            for (key, time) in Self::upcoming_stops(o, 20) {
+                if time - now > r.lookahead {
+                    break;
+                }
+                if Self::is_reserved_stop(o, key, r) && own.is_none_or(|t| time <= t) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The direction block markers along a train's route between a and b: (marker, own direction).
+    fn block_markers(&self, train: &Train, a: f64, b: f64) -> Vec<(usize, bool)> {
+        let in_block = |i: usize| {
+            let name = self.map.signals[i].name.as_deref();
+            self.clearance.blocks.iter().any(|block| block.iter().any(|m| Some(m.as_str()) == name))
+        };
+        self.signals_along(train, a, b).into_iter().filter(|x| in_block(x.1)).map(|x| (x.1, x.2)).collect()
+    }
+
+    /// InterlockingManager._allowsDirectionBlocks: no other train holds a block this route
+    /// enters while it runs through the block the other way.
+    fn direction_block_denied(&self, train: &Train, s_sig: f64) -> Option<&'static str> {
+        if self.clearance.blocks.is_empty() {
+            return None;
+        }
+        let end = self.section_ends(train, s_sig, 1)[0];
+        if self.block_markers(train, s_sig, end).is_empty() {
+            return None;
+        }
+        let own = self.block_markers(train, 0.0, self.route_length(train));
+        for o in self.trains.values().filter(|o| o.id != train.id && o.state != State::Done) {
+            if self.block_markers(o, 0.0, o.eoa - o.odo).is_empty() {
+                continue; // holds no block
+            }
+            let theirs = self.block_markers(o, 0.0, self.route_length(o));
+            if own.iter().any(|&(m, dir)| theirs.iter().any(|&(n, d)| n == m && d != dir)) {
+                return Some("directionBlock");
+            }
+        }
+        None
+    }
+
+    /// ControlCenter.hasPrecedenceOverConflicts for sections still waiting: another train
+    /// whose waiting route runs over this block and that comes there sooner goes first.
+    /// One whose next block is in the way of this train cannot, so it does not count.
+    fn precedence_denied(&self, train: &Train, s_sig: f64, s_to: f64, pieces: &[Piece]) -> bool {
+        let overlaps = |a: &[Piece], b: &[Piece]| a.iter().any(|p| b.iter().any(|q| p.0 == q.0 && p.1 < q.2 - 0.01 && q.1 < p.2 - 0.01));
+        let mine = self.eta(train, s_sig);
+        let held_now = self.train_pieces(train);
+        let own_stop = train.target.filter(|&t| s_sig < t && t <= s_to + 0.5);
+        for o in self.trains.values().filter(|o| o.id != train.id && o.state != State::Done) {
+            let s0 = (o.eoa - o.odo).max(0.0);
+            let end = self.route_length(o);
+            if end <= s0 + 0.5 {
+                continue;
+            }
+            // where its waiting route first runs over this block
+            let mut s = -o.front.1;
+            let mut s_conflict = None;
+            for &seg in &o.route {
+                let length = self.router.length(seg);
+                let (a, b) = (s0.max(s), end.min(s + length));
+                if b > a + 1e-6 && overlaps(&[self.router.canonical_piece(seg, a - s, b - s)], pieces) {
+                    s_conflict = Some(a);
+                    break;
+                }
+                s += length;
+                if s >= end {
+                    break;
+                }
+            }
+            let Some(s_c) = s_conflict else { continue };
+            let (next_end, _) = self.next_boundary(o, s0);
+            if overlaps(&self.pieces_between(o, s0, next_end), &held_now) {
+                continue;
+            }
+            let src = self.block_route_signals(o, s0, s_c + 0.5).last().map_or(s0, |x| x.0.max(s0));
+            let theirs = self.eta(o, src);
+            // both run into the same platform: the one leaving first
+            let their_stop = o.target.filter(|&t| src < t && t <= self.next_boundary(o, src).0 + 0.5);
+            if let (Some(t_own), Some(t_their)) = (own_stop, their_stop) {
+                let same = |x: &Train| x.leg.as_ref().map(|l| (x.stop_at(l.stop).station.clone(), l.platform.clone(), x.stop_at(l.stop).alt_platforms.is_empty()));
+                if let (Some(a), Some(b)) = (same(train), same(o)) {
+                    if a.0 == b.0 && a.1 == b.1 && a.2 && b.2 {
+                        let etd = |x: &Train, from: f64, t: f64| {
+                            let arrive = self.eta(x, from) + (t - from) / clearance::ETA_SPEED / 60.0;
+                            let departure = x.leg.as_ref().map_or(0.0, |l| x.stop_departure(l.stop) - self.clock.minutes);
+                            arrive.max(departure)
+                        };
+                        if etd(o, src, t_their) < etd(train, s_sig, t_own) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if theirs < mine {
+                return true;
+            }
+        }
+        false
+    }
+
     // -- signals -------------------------------------------------------------------------
 
     /// 1-based index of the signal's route that fits the path `tail` (segments from the
@@ -1323,6 +1796,18 @@ impl Traffic {
         previous + self.route_set_time / 60.0
     }
 
+    /// When the clients show a route set now: where routes are set one after the other, after
+    /// the route setting delay (0-1.5 s) and the signal's routing time; else as before.
+    fn shown_at(&mut self, train: &mut Train, sig: usize) -> f64 {
+        if !self.clearance.sequential {
+            return self.chained_clear_at(train);
+        }
+        let now = self.clock.minutes;
+        let previous = train.signal_routes.iter().map(|e| e.clear_at).fold(now, f64::max);
+        let delay = train.rng.gen_range(0.0..clearance::ROUTE_SETTING_DELAY_MAX);
+        now.max(previous - ROUTE_SET_MARGIN / 60.0) + (delay + self.clearance.routing_time[sig] + ROUTE_SET_MARGIN) / 60.0
+    }
+
     /// Routes for the main signals the train may now pass: from the old end of authority
     /// (a signal there is passed now) to before the new one.
     fn set_routes(&mut self, train: &mut Train, s_from: f64, s_to: f64, occupancy: &Occupancy) {
@@ -1355,7 +1840,7 @@ impl Traffic {
                     target: self.map.signals[sig].routes[index - 1].target.clone().unwrap_or_default(),
                     odo,
                     segment: seg,
-                    clear_at: self.chained_clear_at(train),
+                    clear_at: self.shown_at(train, sig),
                     tt: Self::timetable_limit(train),
                     speed: None,
                     self_block: None,
@@ -1880,6 +2365,7 @@ impl Traffic {
 
     /// Leave the current stop towards the next one.
     fn depart(&mut self, train: &mut Train) {
+        train.departure_offsets.clear();
         match self.next_stop(train) {
             NextStop::End => {
                 self.remove(train, RemoveReason::Finished);
@@ -1933,14 +2419,10 @@ impl Traffic {
     /// departure (InterlockingManager._allowsDepartureClearance: math.random(min, max) s).
     fn schedule_preclear(&self, train: &mut Train) {
         train.next_leg = None;
-        match self.departure_signal_delay {
-            None => train.preclear_at = Some(f64::NEG_INFINITY),
-            Some((lo, hi)) => {
-                let (lo, hi) = (lo as i64, (lo.max(hi)) as i64);
-                let offset = train.rng.gen_range(lo..=hi) as f64;
-                train.preclear_at = Some(train.depart_at - offset / 60.0);
-            }
-        }
+        // the route out may be set from the longest departure signal delay before the
+        // departure on; the delay of its own route decides (clearance_denied)
+        let delay = self.clearance.max_departure_delay();
+        train.preclear_at = Some(if delay > 0.0 { train.depart_at - delay / 60.0 } else { f64::NEG_INFINITY });
     }
 
     /// The stop the train leaves for next, without moving the timetable pointer; None at
@@ -2056,12 +2538,21 @@ impl Traffic {
                 }
             }
         }
-        for _ in 0..3 {
-            let s_eoa = train.eoa - train.odo;
-            if s_eoa >= 300.0 || !self.request_authority(train, occupancy) {
+        self.extend_authority(train, occupancy);
+    }
+
+    /// Extend the movement authority block by block as far as the game would set routes.
+    /// False: the next block is not given now.
+    fn extend_authority(&mut self, train: &mut Train, occupancy: &mut Occupancy) -> bool {
+        for _ in 0..8 {
+            if !self.request_authority(train, occupancy) {
+                return train.blocked_by.is_none() && train.waiting_for.is_none();
+            }
+            if train.eoa >= train.odo + self.route_length(train) - 0.5 {
                 break;
             }
         }
+        true
     }
 
     /// Give up a route set before departure (another path or a player drives on).
@@ -2330,9 +2821,7 @@ impl Traffic {
                 ));
                 train.eoa = train.odo; // count once; authority goes on from here
             }
-            if s_eoa < train.speed * train.speed / (2.0 * BRAKE) + 200.0 || s_eoa < 300.0 {
-                self.request_authority(train, occupancy);
-            }
+            self.extend_authority(train, occupancy);
             if train.target.is_some_and(|t| t <= PLAYER_STOP_TOLERANCE) && train.player_still >= PLAYER_STOP_STILL {
                 self.arrive(train, now);
             }
@@ -2418,13 +2907,12 @@ impl Traffic {
         }
 
         // movement authority
-        let s_eoa = train.eoa - train.odo;
-        if s_eoa < train.speed * train.speed / (2.0 * BRAKE) + 200.0 || s_eoa < 300.0 {
-            if !self.request_authority(train, occupancy) && train.blocked_by.is_some() {
-                self.maybe_replan(train, now, occupancy);
-            } else if train.blocked_by.is_none() {
-                train.blocked_since = None;
-            }
+        if self.extend_authority(train, occupancy) {
+            train.blocked_since = None;
+        } else if train.eoa - train.odo < WAIT_NEAR && train.speed < WAIT_SPEED {
+            self.maybe_replan(train, now, occupancy);
+        } else {
+            train.blocked_since = None;
         }
 
         self.follow_self_block(train, occupancy);
@@ -2529,18 +3017,61 @@ enum NextStop {
 mod tests {
     use super::*;
 
-    /// A route stays locked in parts, each until the whole train has left it and 1-5 s more.
+    /// Routes are set as the game sets them: one after the other, each when the one before
+    /// shows, and a signal with an approach distance only once the train is that close.
     #[test]
-    fn routes_stay_locked_behind_the_train() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
-        let (Some(map), Some(data)) = (crate::maps::find_export("Berlin", &dir), crate::maps::find_data("Berlin", &dir)) else {
+    fn routes_wait_for_the_game_rules() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
             return;
         };
-        let (map, mut data) = (MapData::load(&map).unwrap(), GameData::load(&data).unwrap());
+        let mut seen: HashSet<(u16, String, i64)> = HashSet::new();
+        let (mut checked, mut chained) = (0, 0);
+        for _ in 0..(15 * 60 * 4) {
+            let before: HashMap<u16, (f64, f64, State)> = tr.trains.values().map(|t| (t.id, (t.odo, t.speed, t.state))).collect();
+            tr.clock.advance(0.25);
+            tr.update(0.25);
+            let now = tr.clock.minutes;
+            for t in tr.trains.values() {
+                let Some(&(odo, speed, state)) = before.get(&t.id) else { continue };
+                let new: Vec<&RouteEntry> = t.signal_routes.iter().filter(|e| seen.insert((t.id, e.signal.clone(), e.odo.round() as i64))).collect();
+                for e in &new {
+                    let sig = tr.map.signal_index[&e.signal];
+                    let name = tr.map.signals[sig].name.clone().unwrap_or_default();
+                    if let Some(approach) = tr.clearance.max_approach(&name).filter(|_| state == State::Running) {
+                        let d = e.odo - odo;
+                        assert!(d <= approach + speed * (tr.clearance.routing_time[sig] + 1.0) + 1.0, "train {} {name}: route set {d:.0} m ahead", t.id);
+                        checked += 1;
+                    }
+                    // shown after the routing time, not before the train's previous route
+                    let routing = tr.clearance.routing_time[sig] / 60.0;
+                    assert!(e.clear_at >= now + routing - 1e-9, "train {} {name}: shown too soon", t.id);
+                    let earlier = t.signal_routes.iter().filter(|o| o.odo < e.odo - 0.5).map(|o| o.clear_at).fold(f64::MIN, f64::max);
+                    assert!(e.clear_at >= earlier - 1e-9, "train {} {name}: shown before the route behind it", t.id);
+                    chained += 1;
+                }
+            }
+        }
+        assert!(checked > 20 && chained > 500, "{checked} {chained}");
+        assert!(tr.stats.route_waits.get("approachDistance").is_some_and(|&n| n > 0), "{:?}", tr.stats.route_waits);
+    }
+
+    fn berlin(minute: f64) -> Option<Traffic> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
+        let (map, data) = (crate::maps::find_export("Berlin", &dir)?, crate::maps::find_data("Berlin", &dir)?);
+        let (map, mut data) = (MapData::load(&map).ok()?, GameData::load(&data).ok()?);
         let off_map = data.mark_off_map(&map);
-        let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), 20.0 * 60.0 + 27.0, 1.0);
-        let mut tr = Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map);
+        let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), minute, 1.0);
+        Some(Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map))
+    }
+
+    /// A route stays locked in parts, each until the whole train has left it and 1-5 s more.
+    #[test]
+    fn routes_stay_locked_behind_the_train() {
+        let Some(mut tr) = berlin(20.0 * 60.0 + 27.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
         let release = |name: &str| {
             let i = tr.map.signals.iter().position(|s| s.name.as_deref() == Some(name)).unwrap();
             (tr.release_times[i] * 60.0).round()

@@ -3,6 +3,7 @@
 //! The world sends nothing itself: update(), welcome() and the player calls return the
 //! messages for the server to send (`Out`).
 
+pub mod clearance;
 pub mod clock;
 pub mod relay;
 pub mod routing;

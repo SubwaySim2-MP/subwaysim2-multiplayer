@@ -200,6 +200,8 @@ fn departures_routes_speed_limits() {
         let (mut too_early, mut moved_in_dwell, mut over, mut at_signal_limit) = (0, 0, 0, 0);
         let (mut chained, mut unchained) = (0, 0);
         let mut worst = 0.0f64;
+        // stops whose first route out was counted: (train, minute it stopped)
+        let mut counted: std::collections::HashSet<(u16, u64)> = Default::default();
         while tr.clock.minutes < 7.0 * 60.0 + 40.0 {
             step(&mut tr, 0.5);
             let now = tr.clock.minutes;
@@ -213,18 +215,19 @@ fn departures_routes_speed_limits() {
                     // the speed the signal shows (km/h, -1: no limit)
                     *route_speeds.entry(e.speed.map_or(-1, |v| v.round() as i64)).or_default() += 1;
                 }
-                if train.state == State::Dwell {
-                    // until it may leave: departure time, or the minimum dwell of a late train
+                if train.state == State::Dwell && counted.insert((train.id, train.stopped_since.unwrap_or(now).to_bits())) {
+                    // the first route out: until it may leave (departure time, or the minimum
+                    // dwell of a late train); the routes after it follow one by one
                     early_exit.push((train.depart_at.max(train.ready_at) - now) * 60.0);
                 }
             }
             for t in tr.trains.values() {
-                // the game sets a train's routes one after the other, each taking the
-                // routing time: the server's clear times are that far apart
-                let mut clear: Vec<f64> = t.signal_routes.iter().map(|e| e.clear_at).collect();
-                clear.sort_by(f64::total_cmp);
+                // the game sets a train's routes one after the other: in the order of the
+                // signals (the routing time of each: unit test routes_wait_for_the_game_rules)
+                let mut clear: Vec<(f64, f64)> = t.signal_routes.iter().map(|e| (e.odo, e.clear_at)).collect();
+                clear.sort_by(|a, b| a.0.total_cmp(&b.0));
                 for w in clear.windows(2) {
-                    if w[1] - w[0] + 1e-9 >= tr.route_set_time / 60.0 {
+                    if w[1].1 + 1e-9 >= w[0].1 {
                         chained += 1;
                     } else {
                         unchained += 1;
@@ -249,9 +252,13 @@ fn departures_routes_speed_limits() {
                     }
                 }
             }
-            pending.retain(|(id, _, t0, odo)| match tr.trains.get(id) {
+            pending.retain(|(id, sig_id, t0, odo)| match tr.trains.get(id) {
                 Some(t) if t.odo > odo + 0.5 => {
-                    leads.push((now - t0) * 60.0);
+                    // self-block signals: the game sets them without routing time, a train
+                    // following another gets the route as soon as the block ahead is free
+                    if !tr.map.signal(sig_id).is_some_and(|s| s.auto_block) {
+                        leads.push((now - t0) * 60.0);
+                    }
                     false
                 }
                 Some(_) => true,
@@ -267,7 +274,9 @@ fn departures_routes_speed_limits() {
         );
         println!("route speeds set: {route_speeds:?}; signal speeds: {:?}, one-block aspects {}", tr.signal_speeds.stats, tr.stats.one_block_aspects);
         assert!(!early_exit.is_empty() && well_before as f64 >= 0.8 * early_exit.len() as f64, "routes out of a station are set well before departure");
-        assert!(late as f64 <= 0.01 * leads.len() as f64, "routes reach the clients early (under 1 % less than 10 s ahead)");
+        // a train close behind another gets its route only when the game has released the
+        // track behind the other (release time): then it may come less than 10 s ahead
+        assert!(late as f64 <= 0.025 * leads.len() as f64, "routes reach the clients early (under 2.5 % less than 10 s ahead)");
         assert_eq!(too_early, 0, "no train passes a signal before the routing time has gone by");
         assert!(chained > 0 && unchained == 0, "a train's routes clear one after the other ({chained} chained, {unchained} not)");
         assert_eq!(moved_in_dwell, 0, "trains stay at the stop until their departure");
