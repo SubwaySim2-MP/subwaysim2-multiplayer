@@ -283,3 +283,37 @@ fn departures_routes_speed_limits() {
         );
     }
 }
+
+/// A train that changes ends keeps its limits, as in the game: out of Innsbrucker Platz
+/// (15 km/h at the platform) it stays at 15 until the sign past the exit signal Ip#A2, and
+/// is faster after it.
+#[test]
+fn limits_survive_a_change_of_ends() {
+    let Some(mut tr) = traffic("Berlin", "2026-12-21", 13.0 * 60.0) else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    let mut came_in = std::collections::HashSet::new(); // trains seen arriving under the limit
+    let (mut left, mut faster) = (0, 0);
+    let mut last = std::collections::HashMap::new();
+    for _ in 0..(75 * 60 * 2) {
+        step(&mut tr, 0.5);
+        for t in tr.trains.values() {
+            let before = last.insert(t.id, t.front.0);
+            let kmh = t.speed * 3.6;
+            match t.front.0 {
+                1572 if kmh > 1.0 => {
+                    came_in.insert(t.id);
+                }
+                1573 if came_in.contains(&t.id) => {
+                    assert!(kmh <= 15.5, "{}: train {} leaves at {kmh:.0} km/h", tr.clock, t.id);
+                    left += (kmh > 14.0) as u32;
+                }
+                1625 if came_in.contains(&t.id) && kmh > 40.0 => faster += (before == Some(1625)) as u32,
+                _ => {}
+            }
+        }
+    }
+    println!("{} trains came in, {left} steps out at 15 km/h, {faster} steps faster after the sign", came_in.len());
+    assert!(left > 0 && faster > 0, "trains left the terminus under its limit and sped up after it");
+}

@@ -16,9 +16,12 @@
 //! time, trains; `{"type": "mod"}`: the mod's Lua files the server was made for, see
 //! mp_proto::modfiles). A connection may use both kinds of messages.
 //!
+//! Browsers: a plain HTTP request on the WebSocket port gets the live map's page, which
+//! asks with `{"type": "map"}` and `{"type": "live"}` (see `web`; only with web_map).
+//!
 //! Password (config file): a WebSocket connection must log in first (`challenge` and
-//! `auth` requests, see mp_proto::auth) before the server takes its datagrams or hands
-//! out the mod; `info` stays open and says `"password": true`. A connection that sends
+//! `auth` requests, see mp_proto::auth) before the server takes its datagrams, hands
+//! out the mod or shows the live map; `info` stays open and says `"password": true`. A connection that sends
 //! datagrams without logging in gets `{"type": "error"}` and is closed. Over UDP only the
 //! game on the server's own PC gets through (its broadcast comes from one of this PC's
 //! addresses, not loopback); LAN players use the launcher.
@@ -41,6 +44,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
+use crate::web;
 use crate::world::traffic::State;
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
 
@@ -53,6 +57,8 @@ pub const MAX_CHAT_LENGTH: usize = 200;
 /// wrong passwords from one address before it has to wait AUTH_LOCK
 pub const AUTH_MAX_FAILURES: u32 = 5;
 pub const AUTH_LOCK: Duration = Duration::from_secs(60);
+/// browsers asking for the live map within this time get the same answer
+const LIVE_CACHE: Duration = Duration::from_millis(400);
 const STEP: Duration = Duration::from_millis(50);
 const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | quit";
 
@@ -123,6 +129,8 @@ pub struct Config {
     pub mod_files: ModFiles,
     /// players must log in with it (None: open server)
     pub password: Option<String>,
+    /// serve the live map (see `web`) on the WebSocket port
+    pub web_map: bool,
 }
 
 /// Login state of a WebSocket connection (servers with a password).
@@ -153,6 +161,9 @@ pub struct Server {
     avatars: Avatars,
     /// when the last AVATARS batch went out
     avatars_flushed: Instant,
+    /// the live map's answers: the track network, and the last traffic with its time
+    web_map: Option<Message>,
+    web_live: Option<(Instant, Message)>,
     running: bool,
     /// PONG serverTime counts from here
     start: Instant,
@@ -797,8 +808,44 @@ impl Server {
         }
     }
 
+    /// The live map's answers (web_map), or an error.
+    fn web_answer(&mut self, id: u64, kind: &str) -> Message {
+        let error = |text: &str| Message::Text(json!({"type": "error", "error": text}).to_string().into());
+        if !self.cfg.web_map {
+            return error("the live map is off");
+        }
+        if !self.logged_in(id) {
+            return error("this server needs a password");
+        }
+        let Some(world) = &self.world else { return error("the server runs no trains") };
+        if kind == "map" {
+            let name = &self.cfg.name;
+            return self
+                .web_map
+                .get_or_insert_with(|| Message::Text(web::map_json(world, name).to_string().into()))
+                .clone();
+        }
+        if let Some((at, answer)) = &self.web_live {
+            if at.elapsed() < LIVE_CACHE {
+                return answer.clone();
+            }
+        }
+        let mut players: Vec<(u16, String)> = self.peers.values().map(|p| (p.id, p.name.clone())).collect();
+        players.sort();
+        let answer = Message::Text(web::live_json(world, &players).to_string().into());
+        self.web_live = Some((Instant::now(), answer.clone()));
+        answer
+    }
+
     fn on_query(&mut self, id: u64, text: &str) {
         let request: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        if let Some(kind @ ("map" | "live")) = request.get("type").and_then(Value::as_str) {
+            let answer = self.web_answer(id, kind);
+            if let Some((tx, _)) = self.ws.get(&id) {
+                let _ = tx.send(answer);
+            }
+            return;
+        }
         let answer = match request.get("type").and_then(Value::as_str) {
             Some("info") => self.info(),
             Some("challenge") => {
@@ -860,7 +907,10 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
                 modfiles::version(&cfg.mod_files)
             ));
         }
-        tokio::spawn(accept_ws(listener, tx.clone()));
+        if cfg.web_map {
+            log(format!("Live map for browsers on http://{ws_addr}/"));
+        }
+        tokio::spawn(accept_ws(listener, tx.clone(), cfg.web_map));
     }
     tokio::spawn(recv_udp(udp.clone(), tx.clone()));
     spawn_console(tx.clone());
@@ -881,6 +931,8 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         world,
         avatars: Avatars::default(),
         avatars_flushed: Instant::now(),
+        web_map: None,
+        web_live: None,
         running: true,
         start: Instant::now(),
     };
@@ -945,7 +997,7 @@ async fn recv_udp(udp: Arc<UdpSocket>, tx: UnboundedSender<Event>) {
     }
 }
 
-async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>) {
+async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: bool) {
     let mut next_id: u64 = 1;
     loop {
         let (stream, addr) = match listener.accept().await {
@@ -961,6 +1013,14 @@ async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>) {
         let tx = tx.clone();
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
+            match tokio::time::timeout(Duration::from_secs(10), web::is_websocket(&stream)).await {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(30), web::serve(stream, web_map)).await;
+                    return;
+                }
+                _ => return,
+            }
             let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(stream)).await {
                 Ok(Ok(ws)) => ws,
                 Ok(Err(e)) => {

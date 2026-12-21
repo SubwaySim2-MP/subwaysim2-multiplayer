@@ -23,7 +23,7 @@ PROFILE = "release" if "--release" in sys.argv else "debug"
 EXE = ".exe" if os.name == "nt" else ""
 
 SCRIPTS = ["MP_Config.lua", "MP_Gate.lua", "MP_Texts.lua", "MP_Protocol.lua", "MP_Net.lua", "MP_Doors.lua", "MP_World.lua", "MP_Session.lua", "MP_MenuDialog.lua", "MP_GameMode.lua", "MP_Puppets.lua", "MP_Signals.lua", "MP_Takeover.lua", "MP_Vehicle.lua", "MP_Avatars.lua",
-           "MP_WireProbe.lua", "MP_Debug.lua"]
+           "MP_Debug.lua"]
 LOSS = {"value": 0.0}
 
 LUA_GLUE = r'''

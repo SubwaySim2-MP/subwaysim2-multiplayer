@@ -27,6 +27,17 @@ fn loads_and_queries_the_export() {
     assert!(m.segments[&1].is_switch() && m.segments[&1].next == [2, 3], "switch successors");
     assert_eq!(m.segments[&1].reverse, Some(101));
 
+    // geometry: both directions of a segment are the same track
+    for (seg, reverse) in [(1, 101), (2, 102), (3, 103)] {
+        let len = m.segments[&seg].length;
+        for d in [0.0, len * 0.3, len] {
+            let (a, b) = (m.position(seg, d).expect("geometry"), m.position(reverse, len - d).expect("geometry"));
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 0.01, "segment {seg} at {d}: {a:?} {b:?}");
+        }
+    }
+    let (end, start) = (m.position(1, 100.0).unwrap(), m.position(2, 0.0).unwrap());
+    assert!((end[0] - start[0]).hypot(end[1] - start[1]) < 0.01, "segments join: {end:?} {start:?}");
+
     // speed limits (traffic.rs: the SpeedLimit channel; > 0 only)
     let limit = |seg: i64, channel: &str, d: f64| m.segments[&seg].channels.get(channel).and_then(|c| c.at(d)).filter(|v| *v > 0.0);
     assert_eq!((limit(1, "SpeedLimit", 10.0), limit(1, "SpeedLimit", 50.0)), (Some(60.0), Some(40.0)), "sign channel incl. string value");

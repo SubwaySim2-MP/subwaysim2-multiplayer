@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live map</title>
+<style>
+:root{color-scheme:light dark;
+ --bg:light-dark(#fff,#121417);--panel:light-dark(#f3f3f1,#1b1e22);--ink:light-dark(#16181b,#eceef0);
+ --dim:light-dark(#5a6068,#9ba3ac);--rule:light-dark(#d8d9d6,#30353b);
+ --track:light-dark(#a9adb1,#545b63);--route:light-dark(#1f7a3d,#4fc277);--stop:light-dark(#c62828,#ff6b62);
+ --ok:light-dark(#1d2a3a,#dfe6ee);--late:light-dark(#b45309,#f5a742);--held:light-dark(#c62828,#ff6b62);--player:light-dark(#0b63ce,#62a8ff)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{display:grid;grid-template:auto minmax(0,1fr)/minmax(0,1fr) 350px;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,"Segoe UI",sans-serif}
+header{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 20px;align-items:baseline;padding:10px 16px;border-bottom:1px solid var(--rule)}
+h1{font-size:17px;margin:0;margin-right:auto;overflow-wrap:anywhere}
+#clock{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums}
+#facts{color:var(--dim)}
+#stage{position:relative;overflow:hidden}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+#zoom{position:absolute;left:12px;bottom:12px;display:flex;gap:6px}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--rule);background:var(--panel);border-radius:6px;min-height:38px;padding:4px 12px}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+:focus-visible{outline:2px solid var(--player);outline-offset:1px}
+#note{position:absolute;left:50%;top:14px;translate:-50% 0;background:var(--ink);color:var(--bg);padding:6px 14px;border-radius:6px;max-width:92%}
+[hidden]{display:none!important}
+aside{display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--rule)}
+#tools{padding:10px 12px;display:grid;gap:8px;border-bottom:1px solid var(--rule)}
+input{width:100%;min-height:38px;padding:4px 10px;border:1px solid var(--rule);border-radius:6px;background:var(--bg);font-size:16px}
+#filters{display:flex;flex-wrap:wrap;gap:6px}
+#filters button{padding:4px 10px;background:var(--bg)}
+#filters button[aria-pressed=true]{background:var(--ink)}
+#detail{padding:12px;border-bottom:1px solid var(--rule);background:var(--bg)}
+#detail h2{font-size:16px;margin:0 0 6px;overflow-wrap:anywhere}
+dl{display:grid;grid-template-columns:88px minmax(0,1fr);gap:2px 10px;margin:0 0 10px}
+dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}
+#list{flex:1;overflow-y:auto;overscroll-behavior:contain}
+.row{display:grid;grid-template-columns:52px minmax(0,1fr) auto;gap:0 10px;width:100%;text-align:left;border:0;border-bottom:1px solid var(--rule);border-radius:0;background:none;padding:8px 12px}
+.row:hover{background:var(--bg)}
+.row[aria-current=true]{background:var(--bg);box-shadow:inset 4px 0 var(--player)}
+.row b{grid-row:span 2;align-self:center;overflow:hidden;text-overflow:ellipsis;color:var(--c)}
+.row span,.row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row small{color:var(--dim);font-size:13px;grid-column:2/-1}
+.row i{font-style:normal;font-variant-numeric:tabular-nums;color:var(--c)}
+#empty{padding:20px 12px;color:var(--dim);margin:0}
+#login{position:fixed;inset:0;display:grid;place-items:center;background:var(--bg);padding:16px}
+#login form{width:min(340px,100%);display:grid;gap:10px}
+#login p{margin:0}#fail{color:var(--held)}
+@media(max-width:760px){body{grid-template:auto minmax(0,1.1fr) minmax(0,1fr)/minmax(0,1fr)}aside{border-left:0;border-top:1px solid var(--rule);overflow-y:auto}#list{flex:none;overflow:visible}}
+</style>
+</head>
+<body>
+<header><h1 id="name">Live map</h1><span id="facts"></span><span id="clock"></span></header>
+<main id="stage">
+ <canvas id="map" aria-label="Track map with the trains. The list beside it has the same trains as text."></canvas>
+ <div id="note" role="status">Connecting…</div>
+ <div id="zoom"><button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">−</button><button id="fit">Whole map</button></div>
+</main>
+<aside>
+ <div id="tools">
+  <input id="search" type="search" placeholder="Line, station, player or train number" aria-label="Search trains">
+  <div id="filters"></div>
+ </div>
+ <section id="detail" hidden><h2 id="dtitle"></h2><dl id="dlist"></dl>
+  <button id="follow" aria-pressed="false">Follow</button> <button id="close">Close</button></section>
+ <div id="list"></div><p id="empty" hidden>No trains match.</p>
+</aside>
+<div id="login" hidden><form id="form"><h1>This server needs a password</h1><input id="password" type="password" autocomplete="current-password" aria-label="Password" required><p id="fail" role="alert"></p><button>Log in</button></form></div>
+<script>
+"use strict";
+{
+const $=id=>document.getElementById(id), cv=$("map"), g=cv.getContext("2d");
+const LATE=3, POLL=1000;         // minutes late that count as late; ms between requests
+let ws, net=null, live=null, liveAt=0, span=POLL, password=null, retry=1000, timer=0, waiting=false;
+let view={x:0,y:0,s:.1}, sel=null, follow=false, filter="all", dirty=true, W=0, H=0;
+const trains=new Map(), rows=new Map();
+const css=n=>C[n]; let C={};
+function colours(){
+  const s=document.createElement("i");document.body.append(s);
+  for(const n of["bg","ink","dim","track","route","stop","ok","late","held","player"]){s.style.color=`var(--${n})`;C[n]=getComputedStyle(s).color}
+  s.remove();dirty=true;
+}
+
+// -- login: HMAC-SHA256 (crypto.subtle only exists on https pages)
+const K=[],H0=[];
+for(let n=2;K.length<64;n++){let p=true;for(let i=2;i*i<=n;i++)if(n%i===0)p=false;
+  if(p){const f=x=>(x-Math.floor(x))*2**32|0;if(H0.length<8)H0.push(f(Math.sqrt(n)));K.push(f(Math.cbrt(n)))}}
+function sha256(m){
+  const n=m.length,b=new Uint8Array((n+72>>6)<<6),d=new DataView(b.buffer),h=[...H0],w=new Int32Array(64);
+  b.set(m);b[n]=128;d.setUint32(b.length-4,n*8);
+  const r=(x,k)=>x>>>k|x<<32-k;
+  for(let o=0;o<b.length;o+=64){
+    for(let i=0;i<64;i++)w[i]=i<16?d.getInt32(o+i*4):w[i-16]+w[i-7]+(r(w[i-15],7)^r(w[i-15],18)^w[i-15]>>>3)+(r(w[i-2],17)^r(w[i-2],19)^w[i-2]>>>10);
+    let [a,b2,c,e0,e,f,gg,hh]=h;
+    for(let i=0;i<64;i++){
+      const t=hh+(r(e,6)^r(e,11)^r(e,25))+(e&f^~e&gg)+K[i]+w[i]|0,u=(r(a,2)^r(a,13)^r(a,22))+(a&b2^a&c^b2&c)|0;
+      hh=gg;gg=f;f=e;e=e0+t|0;e0=c;c=b2;b2=a;a=t+u|0;
+    }
+    [a,b2,c,e0,e,f,gg,hh].forEach((v,i)=>h[i]=h[i]+v|0);
+  }
+  const out=new Uint8Array(32),v=new DataView(out.buffer);h.forEach((x,i)=>v.setInt32(i*4,x));return out;
+}
+function hmac(key,text){
+  const e=new TextEncoder();let k=e.encode(key);if(k.length>64)k=sha256(k);
+  const pad=x=>{const p=new Uint8Array(64).fill(x);k.forEach((b,i)=>p[i]^=b);return p};
+  const join=(a,b)=>{const c=new Uint8Array(a.length+b.length);c.set(a);c.set(b,a.length);return c};
+  return[...sha256(join(pad(0x5c),sha256(join(pad(0x36),e.encode(text)))))].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+
+// -- connection
+const ask=type=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(typeof type==="string"?{type}:type))};
+function note(t){$("note").hidden=!t;$("note").textContent=t||""}
+function connect(){
+  const u=new URL(".",location.href);u.protocol=u.protocol==="https:"?"wss:":"ws:";
+  ws=new WebSocket(u);
+  ws.onopen=()=>{retry=1000;ask("info")};
+  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}receive(m)};
+  ws.onclose=()=>{clearTimeout(timer);waiting=false;note("Connection lost. Trying again…");setTimeout(connect,retry);retry=Math.min(retry*2,15000)};
+}
+function poll(){clearTimeout(timer);if(document.hidden||waiting||!net)return;waiting=true;ask("live")}
+function askPassword(text){note("");$("password").value="";$("login").hidden=false;$("fail").textContent=text||"";$("password").focus()}
+function receive(m){
+  if(m.type==="info"){$("name").textContent=m.name;document.title=m.name+" live map";
+    if(!m.password)ask("map");else if(password!==null)ask("challenge");else askPassword()}
+  else if(m.type==="challenge")ask({type:"auth",proof:hmac(password,m.nonce)});
+  else if(m.type==="auth"){if(m.ok){$("login").hidden=true;ask("map")}else{password=null;askPassword("Login failed: "+m.error+".")}}
+  else if(m.type==="map"){const fresh=!net||net.map!==m.map;net=m;prepare();if(fresh)fit();note("");waiting=false;poll()}
+  else if(m.type==="live"){waiting=false;update(m);timer=setTimeout(poll,POLL)}
+  else if(m.type==="error"){waiting=false;note("The server says: "+m.error+".")}
+}
+$("form").onsubmit=e=>{e.preventDefault();password=$("password").value;$("fail").textContent="";ask("challenge")};
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll()});
+
+// -- the network
+let paths={}, tracks=new Map(), box=[0,0,1,1];
+function prepare(){
+  tracks=new Map();paths=new Path2D();let a=1/0,b=1/0,c=-1/0,d=-1/0;
+  for(const[id,len,p]of net.tracks){
+    const at=[0];for(let i=1;i<p.length;i++)at.push(at[i-1]+Math.hypot(p[i][0]-p[i-1][0],p[i][1]-p[i-1][1]));
+    tracks.set(id,{p,at,k:len>0?at[at.length-1]/len:0});
+    p.forEach(([x,y],i)=>{i?paths.lineTo(x,y):paths.moveTo(x,y);a=Math.min(a,x);b=Math.min(b,y);c=Math.max(c,x);d=Math.max(d,y)});
+  }
+  box=[a,b,c,d];dirty=true;
+}
+// the piece lo..hi of a track added to a path
+function piece(path,[id,lo,hi]){
+  const t=tracks.get(id);if(!t)return;lo*=t.k;hi*=t.k;let open=false;
+  for(let i=1;i<t.p.length;i++){
+    const a=t.at[i-1],b=t.at[i];if(b<lo||a>hi||b===a)continue;
+    const q=s=>{const f=(s-a)/(b-a);return[t.p[i-1][0]+(t.p[i][0]-t.p[i-1][0])*f,t.p[i-1][1]+(t.p[i][1]-t.p[i-1][1])*f]};
+    if(!open){path.moveTo(...q(Math.max(a,lo)));open=true}
+    path.lineTo(...q(Math.min(b,hi)));
+  }
+}
+function fit(){if(!net)return;const[a,b,c,d]=box;view={x:(a+c)/2,y:(b+d)/2,s:Math.min(W/(c-a||1),H/(d-b||1))*.92};follow=false;detail();dirty=true}
+
+// -- the traffic
+const stat=t=>t.background?"dim":t.held!==null&&t.held>=.5&&t.driver===null?"held":t.driver!==null?"player":t.delay>=LATE?"late":"ok";
+const lineOf=t=>t.line?t.line.replace(/^.*\./,"").replace(/_Dir\d.*$/,""):t.service?"Empty":"–";
+const driver=t=>(live.players.find(p=>p[0]===t.driver)||[0,"Player "+t.driver])[1];
+const late=t=>t.delay>=1?"+"+Math.round(t.delay)+" min":"on time";
+const nameOf=id=>{const t=trains.get(id);return t?`${lineOf(t)} to ${t.to} (no. ${id})`:"train "+id};
+const doing=(t,short)=>{
+  const s=t.stop?`${t.stop[0]}${short?"":", platform "+t.stop[1]}`:"";
+  if(t.held!==null&&t.held>=.5)return`Blocked for ${Math.max(1,Math.round(t.held))} min before ${s}`;
+  return t.atStop?`At ${s}, departs ${t.departs}`:`Next ${s}, ${t.speed} km/h`;
+};
+const now=()=>Math.min(1,(performance.now()-liveAt)/span);
+function shown(t){const f=now();return t.line_xy.map((p,i)=>{const o=t.old[i]||p;return[o[0]+(p[0]-o[0])*f,o[1]+(p[1]-o[1])*f]})}
+function update(m){
+  const at=performance.now(),before=new Map();
+  for(const[id,t]of trains)before.set(id,shown(t));
+  if(live)span=Math.min(3000,Math.max(300,at-liveAt));
+  live=m;liveAt=at;trains.clear();
+  const far=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+  for(const t of m.trains){
+    let o=before.get(t.id)||t.line_xy;const p=t.line_xy,n=p.length-1;
+    if(p.length&&o.length===p.length){
+      if(far(o[n],p[0])<far(o[0],p[0]))o=[...o].reverse();   // changed ends
+      if(far(o[0],p[0])>400*Math.max(1,m.timescale))o=p;       // put somewhere else
+    }
+    t.old=o;trains.set(t.id,t);
+  }
+  if(sel!==null&&!trains.has(sel)){sel=null;follow=false}
+  $("facts").textContent=`${m.trains.filter(t=>!t.background).length} trains, ${m.players.length} player${m.players.length===1?"":"s"}, ${m.weather.replace(/([a-z])([A-Z])/g,"$1 $2").toLowerCase()}${m.timescale!==1?`, time ×${m.timescale}`:""}`;
+  list();detail();dirty=true;
+}
+const filters=[["all","All",t=>!t.background],["late","Late",t=>!t.background&&t.delay>=LATE],["held","Blocked",t=>stat(t)==="held"],["player","Players",t=>t.driver!==null],["other","Background",t=>t.background]];
+for(const[k,label]of filters){const b=document.createElement("button");b.dataset.k=k;b.textContent=label;b.onclick=()=>{filter=k;list()};$("filters").append(b)}
+function list(){
+  if(!live)return;
+  for(const b of $("filters").children){const f=filters.find(f=>f[0]===b.dataset.k);b.setAttribute("aria-pressed",filter===f[0]);b.textContent=`${f[1]} ${live.trains.filter(f[2]).length}`}
+  const words=$("search").value.toLowerCase().split(/\s+/).filter(Boolean),test=filters.find(f=>f[0]===filter)[2];
+  const hit=live.trains.filter(t=>{const s=`${t.id} ${t.line} ${lineOf(t)} ${t.from} ${t.to} ${t.stop?t.stop[0]:""} ${t.driver!==null?driver(t):""}`.toLowerCase();return test(t)&&words.every(w=>s.includes(w))})
+    .sort((a,b)=>lineOf(a).localeCompare(lineOf(b),undefined,{numeric:true})||a.to.localeCompare(b.to)||a.id-b.id);
+  const box=$("list"),seen=new Set();
+  hit.forEach((t,i)=>{
+    let r=rows.get(t.id);seen.add(t.id);
+    if(!r){r=document.createElement("button");r.className="row";r.append(...["b","span","i","small"].map(n=>document.createElement(n)));r.onclick=()=>pick(t.id,true);rows.set(t.id,r)}
+    const[l,to,d,s]=r.children,set=(e,v)=>{if(e.textContent!==v)e.textContent=v};
+    set(l,lineOf(t));set(to,t.to);set(d,late(t));set(s,(t.driver!==null?driver(t)+" · ":"")+doing(t,true));
+    r.style.setProperty("--c",`var(--${stat(t)})`);r.setAttribute("aria-current",t.id===sel);
+    if(box.children[i]!==r)box.insertBefore(r,box.children[i]||null);
+  });
+  for(const[id,r]of rows)if(!seen.has(id)){r.remove();rows.delete(id)}
+  $("empty").hidden=hit.length>0;
+}
+$("search").oninput=list;
+function detail(){
+  const t=sel===null?null:trains.get(sel);$("detail").hidden=!t;if(!t)return;
+  $("dtitle").textContent=`${lineOf(t)} ${t.from} to ${t.to}`;
+  const f=[["Train",`${t.id}, started ${t.start}`],["Now",doing(t)],["Timetable",late(t)],["Driver",t.driver!==null?driver(t):t.background?"AI only":"AI"],
+    ["Doors",t.doors?"open":"closed"],["Load",`${t.load} % of seats`],["Vehicle",`${t.train.replace(/^mods\.[^.]+\./,"")}, ${t.length} m`]];
+  if(t.blockedBy!==null)f.splice(2,0,["Waits for",nameOf(t.blockedBy)]);
+  $("dlist").replaceChildren(...f.flatMap(([a,b])=>{const x=document.createElement("dt"),y=document.createElement("dd");x.textContent=a;y.textContent=b;return[x,y]}));
+  $("follow").setAttribute("aria-pressed",follow);
+}
+function pick(id,go){
+  sel=id;const t=trains.get(id);
+  if(t&&go&&t.line_xy.length){view.x=t.line_xy[0][0];view.y=t.line_xy[0][1];view.s=Math.max(view.s,.5)}
+  if(id===null)follow=false;
+  list();detail();dirty=true;
+}
+$("follow").onclick=()=>{follow=!follow;detail();dirty=true};
+$("close").onclick=()=>pick(null);
+
+// -- drawing
+const px=([x,y])=>[(x-view.x)*view.s+W/2,(y-view.y)*view.s+H/2];
+const inside=([x,y],m=60)=>x>-m&&y>-m&&x<W+m&&y<H+m;
+function draw(){
+  requestAnimationFrame(draw);
+  if(live){const m=live.minute+(performance.now()-liveAt)/60000*live.timescale,s=Math.floor(m*60)%86400,z=n=>String(n).padStart(2,"0");
+    const c=`${z(Math.floor(s/3600))}:${z(Math.floor(s/60)%60)}:${z(s%60)}`;if($("clock").textContent!==c)$("clock").textContent=c}
+  if(!net||!(dirty||live&&now()<1))return;
+  dirty=now()<1;
+  const f=sel!==null&&trains.get(sel);
+  if(follow&&f&&f.line_xy.length)[view.x,view.y]=shown(f)[0];
+  const r=devicePixelRatio||1,s=view.s;
+  g.setTransform(r,0,0,r,0,0);g.fillStyle=css("bg");g.fillRect(0,0,W,H);
+  const world=()=>g.setTransform(r*s,0,0,r*s,r*(W/2-view.x*s),r*(H/2-view.y*s)),screen=()=>g.setTransform(r,0,0,r,0,0);
+  world();g.lineCap=g.lineJoin="round";
+  g.strokeStyle=css("track");g.lineWidth=(s>.4?2.5:1.5)/s;g.stroke(paths);
+  if(live){const p=new Path2D();for(const t of trains.values())for(const q of t.route)piece(p,q);
+    g.strokeStyle=css("route");g.lineWidth=(s>.4?3.5:2.5)/s;g.stroke(p)}
+  screen();
+  const taken=[];                                            // labels never overlap
+  const label=(x,y,text,font,col,must)=>{
+    g.font=font;const w=g.measureText(text).width;if(x+w>W&&x<W)x=Math.max(4,x-w-16);const b=[x-3,y-9,x+w+3,y+9];
+    if(!must&&taken.some(o=>b[0]<o[2]&&b[2]>o[0]&&b[1]<o[3]&&b[3]>o[1]))return;
+    taken.push(b);g.textBaseline="middle";g.lineWidth=4;g.strokeStyle=css("bg");g.strokeText(text,x,y);g.fillStyle=col;g.fillText(text,x,y);
+  };
+  if(s>.3&&live){                                            // signals: post beside the track, right of travel
+    const on=new Map(live.signals);
+    net.signals.forEach(([name,at,a],i)=>{
+      if(!at)return;const[x0,y0]=px(at);if(!inside([x0,y0]))return;
+      const o=Math.min(12,5+s*2),x=x0-Math.sin(a||0)*o,y=y0+Math.cos(a||0)*o,k=on.get(i);
+      g.save();g.translate(x,y);g.rotate(a||0);g.beginPath();g.moveTo(5,0);g.lineTo(-3.5,-4);g.lineTo(-3.5,4);g.closePath();
+      g.lineWidth=1.5;g.strokeStyle=g.fillStyle=k?css("route"):css("stop");k===1?g.stroke():g.fill();g.restore();
+      if(s>1.4&&name)label(x+8,y+9,name,"12px system-ui,sans-serif",css("dim"));
+    });
+  }
+  // station dots under the trains, names above them
+  if(s<=.8)for(const st of net.stations){
+    if(!st.public&&s<.3)continue;const p=px(st.at);if(!inside(p))continue;
+    g.beginPath();g.arc(...p,3.5,0,7);g.fillStyle=css("bg");g.fill();g.lineWidth=1.5;g.strokeStyle=css("ink");g.stroke();
+  }
+  // trains
+  const order=[...trains.values()].sort((a,b)=>(a.id===sel)-(b.id===sel)||b.background-a.background),tags=[];
+  for(const t of order){
+    const p=shown(t).map(px);if(!p.length||!p.some(q=>inside(q)))continue;
+    const col=css(stat(t)),w=Math.max(6,Math.min(3.2*s,16));
+    g.beginPath();p.forEach((q,i)=>i?g.lineTo(...q):g.moveTo(...q));
+    if(t.id===sel){g.strokeStyle=css("player");g.lineWidth=w+8;g.stroke()}
+    g.strokeStyle=css("bg");g.lineWidth=w+3;g.stroke();g.strokeStyle=col;g.lineWidth=w;g.stroke();
+    tags.push([t,p[0],col]);
+  }
+  tags.reverse();
+  for(const[t,[x,y],col]of tags)label(x+9,y-11,lineOf(t)+(t.delay>=LATE?" +"+Math.round(t.delay):"")+(t.driver!==null?" "+driver(t):""),"650 13px system-ui,sans-serif",col,t.id===sel);
+  // stations
+  for(const st of net.stations){
+    if(!st.public&&s<.3)continue;const p=px(st.at);if(!inside(p,200))continue;
+    label(p[0]+8,p[1]+13,st.name,(s>.8?"650 16px":"13px")+" system-ui,sans-serif",css("ink"));
+    if(s>.8)for(const[n,at]of st.platforms){const q=px(at);if(inside(q))label(q[0]-4,q[1],n,"650 12px system-ui,sans-serif",css("dim"))}
+  }
+}
+
+// -- pan, zoom, pick
+function zoom(k,x=W/2,y=H/2){
+  const a=(x-W/2)/view.s+view.x,b=(y-H/2)/view.s+view.y;view.s=Math.min(12,Math.max(.01,view.s*k));
+  if(!follow){view.x=a-(x-W/2)/view.s;view.y=b-(y-H/2)/view.s}dirty=true;
+}
+$("in").onclick=()=>zoom(1.6);$("out").onclick=()=>zoom(1/1.6);$("fit").onclick=fit;
+const spot=e=>{const b=cv.getBoundingClientRect();return[e.clientX-b.left,e.clientY-b.top]};
+cv.addEventListener("wheel",e=>{e.preventDefault();zoom(Math.exp(-e.deltaY*(e.deltaMode?.05:.0015)),...spot(e))},{passive:false});
+const fingers=new Map();let moved=0;
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);if(!fingers.size)moved=0;fingers.set(e.pointerId,spot(e))};
+cv.onpointermove=e=>{
+  const o=fingers.get(e.pointerId);if(!o)return;const p=spot(e),d=[p[0]-o[0],p[1]-o[1]];moved+=Math.hypot(...d);
+  if(fingers.size===2){const q=[...fingers].find(([i])=>i!==e.pointerId)[1],l=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1])||1;zoom(l(p,q)/l(o,q),(p[0]+q[0])/2,(p[1]+q[1])/2)}
+  if(moved>5){if(follow){follow=false;detail()}const n=fingers.size;view.x-=d[0]/view.s/n;view.y-=d[1]/view.s/n;dirty=true}
+  fingers.set(e.pointerId,p);
+};
+cv.onpointerup=e=>{
+  if(fingers.delete(e.pointerId)&&!fingers.size&&moved<=5){
+    const p=spot(e);let best=null,d=18;
+    for(const t of trains.values())for(const q of shown(t).map(px)){const l=Math.hypot(q[0]-p[0],q[1]-p[1]);if(l<d){d=l;best=t.id}}
+    pick(best);
+  }
+};
+cv.onpointercancel=e=>fingers.delete(e.pointerId);
+const size=new ResizeObserver(()=>{const first=!W;W=cv.clientWidth;H=cv.clientHeight;const r=devicePixelRatio||1;cv.width=W*r;cv.height=H*r;if(first)fit();dirty=true});
+size.observe(cv);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",colours);
+colours();connect();requestAnimationFrame(draw);
+}
+</script>
+</body>
+</html>

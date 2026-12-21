@@ -38,7 +38,7 @@
 //!
 //! All distances in metres, speeds in m/s, times in simulated seconds or minutes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use mp_proto::{msg, Data};
@@ -219,7 +219,7 @@ pub struct Train {
     pub eoa_is_signal: bool,
     /// (physical seg, lo, hi, odo where the front leaves it)
     pub reserved: Vec<(SegId, f64, f64, f64)>,
-    sign_limit: Option<f64>,
+    pub sign_limit: Option<f64>,
     pending_signs: Vec<(f64, Option<f64>)>,
     pub signal_limit: Option<f64>,
     pending_signal: Vec<(f64, Option<f64>)>,
@@ -400,6 +400,8 @@ pub struct Traffic {
     physical: Option<Occupancy>,
     sign_limits: HashMap<SegId, Vec<(f64, f64)>>,
     pub off_map_stations: Vec<String>,
+    /// (station, platform) where some timetable lets passengers on
+    pub passenger_platforms: HashSet<(String, String)>,
 }
 
 fn conflicts(pieces: &[Piece], occupancy: &Occupancy, own_id: Option<u16>) -> Option<u16> {
@@ -468,6 +470,15 @@ impl Traffic {
                 signal_speeds.unprobed, signal_speeds.route_signals
             ));
         }
+        let mut passenger_platforms = HashSet::new();
+        // empty runs to and from sidings do not say that their doors stay shut
+        for t in data.timetables.values().filter(|t| !t.is_service_run) {
+            for s in t.stops.iter().filter(|s| s.open_doors && !s.is_virtual()) {
+                for p in s.platform.iter().chain(&s.alt_platforms) {
+                    passenger_platforms.insert((s.station.clone(), p.clone()));
+                }
+            }
+        }
         Self {
             router: Router::new(map.clone()),
             map,
@@ -493,6 +504,7 @@ impl Traffic {
             physical: None,
             sign_limits,
             off_map_stations: off_map,
+            passenger_platforms,
         }
     }
 
@@ -1007,6 +1019,7 @@ impl Traffic {
         }
         train.reserved.extend(pieces);
         self.set_routes(train, s_eoa, s_end);
+        self.look_further(train, s_end);
         train.eoa = train.odo + s_end;
         train.eoa_is_signal = is_signal;
         true
@@ -1098,7 +1111,7 @@ impl Traffic {
                     speed: None,
                     self_block: None,
                 };
-                let path = self.path_signals(train, i, d);
+                let path = self.path_signals(train, i, d, s_to);
                 self.route_speed(&mut entry, sig, &path);
                 if entry.speed.is_some() {
                     self.stats.signal_limits += 1;
@@ -1112,6 +1125,22 @@ impl Traffic {
             }
             s += self.router.length(seg);
         }
+    }
+
+    /// New authority up to s_end: signals whose route the clients are still setting pick
+    /// their aspect knowing the train's routes behind it too (once shown, it stays:
+    /// Berlin's interlockings have no aspectUpgrade).
+    fn look_further(&mut self, train: &mut Train, s_end: f64) {
+        let map = self.map.clone();
+        let now = self.clock.minutes;
+        let mut routes = std::mem::take(&mut train.signal_routes);
+        for e in routes.iter_mut().filter(|e| e.clear_at > now && e.odo > train.odo) {
+            let Some(&sig) = map.signal_index.get(&e.signal) else { continue };
+            let Some(i) = train.route.iter().position(|&seg| seg == e.segment) else { continue };
+            let path = self.path_signals(train, i, map.signals[sig].distance, s_end);
+            self.route_speed(e, sig, &path);
+        }
+        train.signal_routes = routes;
     }
 
     /// The signal's speed for the entry's route; a self-block signal that shows another
@@ -1171,14 +1200,20 @@ impl Traffic {
     }
 
     /// Signals on the train's path after the one at distance d of train.route[i], up to
-    /// MATCH_LOOKAHEAD_SECTIONS main signals (the interlocking's look-ahead).
-    fn path_signals(&self, train: &Train, i: usize, d: f64) -> Vec<usize> {
+    /// MATCH_LOOKAHEAD_SECTIONS main signals (the interlocking's look-ahead) and no further
+    /// than the train's authority (s_end from its front): the clients' interlocking only
+    /// knows the routes given so far, and picks the aspect from those.
+    fn path_signals(&self, train: &Train, i: usize, d: f64, s_end: f64) -> Vec<usize> {
         let mut result = Vec::new();
         let mut mains = 0;
+        let mut s = train.route[..i].iter().map(|&seg| self.router.length(seg)).sum::<f64>() - train.front.1;
         for k in i..train.route.len() {
             for &sig in self.map.signals_by_segment.get(&train.route[k]).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if k == i && self.map.signals[sig].distance <= d + 1e-6 {
                     continue;
+                }
+                if s + self.map.signals[sig].distance > s_end + 1.0 {
+                    return result;
                 }
                 result.push(sig);
                 if !self.map.signals[sig].routes.is_empty() {
@@ -1188,6 +1223,7 @@ impl Traffic {
                     }
                 }
             }
+            s += self.router.length(train.route[k]);
         }
         result
     }
@@ -1457,9 +1493,9 @@ impl Traffic {
         train.target = Some(0.0);
         train.reserved.clear();
         train.eoa = train.odo;
-        train.sign_limit = None;
+        // the limits stay, as in the game (TrainComposition.speedLimits): out of a terminus the
+        // train keeps to the limit it came in with until a sign or signal on its way raises it
         train.pending_signs.clear();
-        train.signal_limit = None;
         train.pending_signal.clear();
     }
 
@@ -1822,7 +1858,7 @@ impl Traffic {
                 ..e
             };
             let i = train.route.iter().position(|&s| s == entry.segment).unwrap_or(0);
-            let path = self.path_signals(train, i, map.signals[si].distance);
+            let path = self.path_signals(train, i, map.signals[si].distance, train.eoa - train.odo);
             self.route_speed(&mut entry, si, &path);
             self.stats.routes_set += 1;
             self.notify_route_set(train, &entry);

@@ -19,12 +19,11 @@ Build: `cargo build --release` (Rust 1.82 or newer). The programs are in `target
 |---|---|
 | `mp-proto/`, `mp-server/`, `mp-relay/`, `mp-launcher/` | the Rust workspace |
 | `tests/` | end-to-end tests in Python: the mod's real Lua client against the Rust programs |
-| `tools/` | `wire_probe.py` (shows the game's UDP datagrams) |
 | `data/` | the maps' server data for local runs and tests; not in git (derived game content) |
 
 The game mods (**SWS2_Multiplayer**, the client, and **SWS2_MultiplayerServerExport**,
-which makes the server's data) are not part of this repository and not public yet.
-Building and running the server, relay and launcher needs neither.
+which makes the server's data) are not part of this repository; find them in the
+[SubwaySim2-MP](https://github.com/SubwaySim2-MP) organization. Building and running the server, relay and launcher needs neither.
 
 The protocol is defined by the mod (`Lua/MP_Protocol.lua`, `Lua/MP_Config.lua`). With the
 mod at hand, `cargo test` checks the Rust schemas against it, and the end-to-end tests
@@ -68,7 +67,7 @@ mp-server --map Berlin --name "My server"
 
 Options: `--config <file>`, `--port` (UDP, default 47820), `--ws-port` (TCP for relays,
 default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD`,
-`--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`,
+`--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`, `--web-map`,
 `--map-file`, `--data-file`.
 Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
 `timescale <x>`, `weather <preset>`, `quit`. Ctrl+C (or SIGTERM) stops it.
@@ -87,6 +86,7 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
   Five wrong passwords lock an address out for a minute. Over UDP only the game on the
   server's own PC joins without logging in; other PCs on the LAN use the launcher, which
   finds such a server by its address (it does not answer the LAN search).
+- **Live map:** `web_map = true` (or `--web-map`), see below.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:
@@ -102,18 +102,29 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
   in its game data (export the map with the repaint mods installed, so it knows their
   length) and about repaints of another length.
 
+### Live map
+
+With `web_map = true` the server shows its traffic in the browser, at
+`http://<server>:47820/` (the WebSocket port, nothing else to open): tracks, signals,
+trains with their delay and what holds them up, and which player drives what. It is off
+by default, because it shows the players' names and trains and sends the track layout
+(derived game content) to every visitor. A server with a password asks for it. Over plain `http` the page and the traffic are not encrypted (the password
+itself is never sent); for `https`, use the same reverse proxy as for `wss://`.
+
 ### Players on the same LAN
-Nothing else is needed. In the game's main menu Ctrl+Shift+J searches for the server.
-(Not with a password: then LAN players use the launcher too.)
+
+Each player runs **`mp-launcher`**: servers on the LAN show up in the list on their own.
+A server with a password doesn't answer the LAN search: add it by its address.
 
 ### Players over the internet
 Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the
 server's address (`my-server.example.org`, or `host:port`, `wss://...`) and clicks
 Play. The launcher installs the server's mod, starts its relay and the game; the game
-joins from its main menu by itself. Servers on the LAN show up in the list on their own.
+joins from its main menu by itself.
 
-Without the launcher, a player runs the plain relay and presses Ctrl+Shift+J in the
-game's main menu:
+Without the launcher (for development), run the plain relay and press Ctrl+Shift+J in the
+game's main menu. The mod only reacts to that key in developer mode: create
+`Documents\My Games\SubwaySim 2\MP_Dev.lua` containing `return { debugKeys = true };`.
 
 ```
 mp-relay --server ws://my-server.example.org:47820 [--password <password>]
@@ -173,6 +184,8 @@ files that are derived game content and stay out of git: put `MP_Map_<map>.lua` 
   `cargo build`; needs Berlin's data and `MP_MOD_DIR`): the mod's Lua client against `mp-server`, directly
   and through `mp-relay`, and `mp-launcher` without its window. `CARGO_TARGET_DIR` points
   it at a build elsewhere (e.g. while a running program locks `target/`).
+- `python tests/test_livemap.py [-v] [--release]` (as above): the live map's page, login and
+  answers.
 - `python tests/test_mapexport.py` (lupa, `MP_MOD_DIR` and `MP_EXPORT_DIR`): the export mod's real scripts on a fake
   network; the Rust server loads the result.
 

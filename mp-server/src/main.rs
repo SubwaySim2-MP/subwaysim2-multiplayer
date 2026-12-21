@@ -83,6 +83,9 @@ struct Args {
     /// weather preset (name or number)
     #[arg(long, default_value = "PartlyCloudy")]
     weather: String,
+    /// live map for browsers on the WebSocket port (or web_map = true in the config file)
+    #[arg(long)]
+    web_map: bool,
     /// no world simulation (chat only)
     #[arg(long)]
     no_traffic: bool,
@@ -285,6 +288,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         map_name,
         mod_files: load_mod(&args)?,
         password: file.password(),
+        web_map: args.web_map || file.web_map,
     };
     if cfg.password.is_some() && cfg.ws_port == 0 {
         log("The server has a password but no WebSocket port (--ws-port 0): only a game on this PC can join.");

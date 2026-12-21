@@ -62,6 +62,8 @@ pub struct Segment {
     pub reverse: Option<SegId>,
     pub next: Vec<SegId>,
     pub channels: HashMap<String, Channel>,
+    /// the track from above, x and y in metres (only on one of the two directions)
+    pub points: Vec<[f64; 2]>,
 }
 
 impl Segment {
@@ -268,6 +270,13 @@ impl MapData {
                     reverse: as_i64(obj_get(s, "reverse")),
                     next: arr(obj_get(s, "next")).iter().filter_map(|n| as_i64(Some(n))).collect(),
                     channels,
+                    points: arr(obj_get(s, "points"))
+                        .iter()
+                        .filter_map(|p| {
+                            let p = p.as_array()?;
+                            Some([as_f64(p.first())?, as_f64(p.get(1))?])
+                        })
+                        .collect(),
                 },
             );
         }
@@ -375,6 +384,29 @@ impl MapData {
 
     pub fn signal(&self, id: &str) -> Option<&Signal> {
         self.signal_index.get(id).map(|&i| &self.signals[i])
+    }
+
+    /// Where a point of the track is from above (x, y in metres), None without geometry.
+    pub fn position(&self, segment: SegId, distance: f64) -> Option<[f64; 2]> {
+        let mut seg = self.segments.get(&segment)?;
+        let mut distance = distance;
+        if seg.points.is_empty() {
+            distance = seg.length - distance;
+            seg = self.segments.get(&seg.reverse?)?;
+        }
+        let steps: Vec<f64> =
+            seg.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).collect();
+        let total: f64 = steps.iter().sum();
+        // the samples cut corners and leave out the gradient: scale to the track's length
+        let mut left = if seg.length > 0.0 { distance.clamp(0.0, seg.length) / seg.length * total } else { 0.0 };
+        for (i, &step) in steps.iter().enumerate() {
+            if left <= step && step > 0.0 {
+                let (a, b, f) = (seg.points[i], seg.points[i + 1], left / step);
+                return Some([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+            }
+            left -= step;
+        }
+        seg.points.last().copied()
     }
 
     /// Problems; an empty list means the network is consistent.

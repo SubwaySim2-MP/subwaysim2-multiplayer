@@ -169,6 +169,11 @@ impl World {
         out
     }
 
+    /// The station's full name.
+    pub fn station_name(&self, id: &str) -> String {
+        self.traffic.map.stations.get(id).and_then(|s| s.name_full.clone()).unwrap_or_else(|| id.to_string())
+    }
+
     pub fn player_report(&mut self, player_id: u16, d: &Data) -> bool {
         self.traffic.player_report(
             d.int("trainId") as u16,

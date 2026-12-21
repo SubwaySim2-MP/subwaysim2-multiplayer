@@ -19,6 +19,12 @@ password = ""
 # 1 to 255.
 max_players = 16
 
+# Live map: a web page with the tracks, trains, signals and players, at
+# http://<server>:<WebSocket port>/ (default port 47820). Off by default: with it, anybody
+# who can reach the port sees the traffic and who drives what, and the browser loads the
+# track layout, which is derived game content. With a password, visitors have to enter it.
+web_map = false
+
 # Repaints: for a train composition the timetables ask for, the compositions the server
 # spawns instead, with weights. In SubwaySim 2 a repaint is its own train composition
 # (a repaint mod's trainComposition). Names are content names as the game knows them;

@@ -6,6 +6,7 @@
 //! map = "Berlin"               # missing: the only map the data folder has
 //! password = "secret"          # empty or missing: open server
 //! max_players = 16
+//! web_map = true               # live map for browsers on the WebSocket port
 //!
 //! # Repaints: for a composition a timetable asks for, the compositions spawned instead,
 //! # with weights (a repaint mod's trainComposition, see the game's sample repaint mods).
@@ -37,6 +38,8 @@ pub struct FileConfig {
     pub map: Option<String>,
     pub password: Option<String>,
     pub max_players: Option<usize>,
+    /// serve the live map on the WebSocket port (default: no)
+    pub web_map: bool,
     /// composition -> repaint composition -> weight
     pub repaints: BTreeMap<String, BTreeMap<String, f64>>,
 }
@@ -150,6 +153,7 @@ name = "Test"
 map = "Berlin"
 password = ""
 max_players = 4
+web_map = true
 
 [repaints."A3L92_2x"]
 "A3L92_2x" = 3
@@ -165,6 +169,7 @@ max_players = 4
         assert_eq!(c.map.as_deref(), Some("Berlin"));
         assert_eq!(c.password(), None);
         assert_eq!(c.max_players, Some(4));
+        assert!(c.web_map && !FileConfig::default().web_map);
         let (t, w) = c.repaint_table(None);
         assert_eq!(t.len(), 1);
         assert_eq!(t["A3L92_2x"], vec![("A3L92_2x".to_string(), 3.0), ("mods.R.A3L92_2x_Red".to_string(), 1.0)]);

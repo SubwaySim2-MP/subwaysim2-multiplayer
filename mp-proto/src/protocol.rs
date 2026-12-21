@@ -49,9 +49,6 @@ pub mod msg {
     pub const INTEREST: u8 = 57;
     pub const PLAYER_AVATAR: u8 = 58;
     pub const PLAYER_LOOK: u8 = 59;
-    pub const PROBE_RAW: u8 = 90;
-    pub const PROBE: u8 = 91;
-    pub const PROBE_LONG: u8 = 92;
 }
 
 pub const NAMES: &[(u8, &str)] = &[
@@ -89,9 +86,6 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::INTEREST, "INTEREST"),
     (msg::PLAYER_AVATAR, "PLAYER_AVATAR"),
     (msg::PLAYER_LOOK, "PLAYER_LOOK"),
-    (msg::PROBE_RAW, "PROBE_RAW"),
-    (msg::PROBE, "PROBE"),
-    (msg::PROBE_LONG, "PROBE_LONG"),
 ];
 
 pub fn name(t: u8) -> String {
@@ -169,8 +163,7 @@ const AVATAR_ITEM: &[Field] = &[
     ("lyaw", Fix),
 ];
 
-/// The schema of a message type, None for unknown types (and the probe messages, which
-/// are written by hand).
+/// The schema of a message type, None for unknown types (and the RELIABLE wrapper).
 pub fn schema(t: u8) -> Option<&'static [Field]> {
     Some(match t {
         msg::DISCOVER => &[("nonce", U32), ("version", U16)],

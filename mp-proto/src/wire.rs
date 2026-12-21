@@ -1,5 +1,4 @@
-//! Byte format of the game's native `Network` module (measured 2026-12-15 with
-//! tools/wire_probe.py).
+//! Byte format of the game's native `Network` module.
 //!
 //! Datagram = length prefix + body.
 //! - length prefix: number of body bytes; below 128 one byte, else two bytes
