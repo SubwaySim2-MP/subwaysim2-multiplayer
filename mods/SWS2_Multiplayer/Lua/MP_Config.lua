@@ -13,8 +13,8 @@
 
 MP_Config = MP_Config or {};
 
-MP_Config.PROTOCOL_VERSION		= 15;
-MP_Config.MOD_VERSION			= "0.9.1";	-- the same as in mod.lua and the .uplugin; the server turns down older mods than it needs
+MP_Config.PROTOCOL_VERSION		= 16;
+MP_Config.MOD_VERSION			= "0.9.2";	-- the same as in mod.lua and the .uplugin; the server turns down older mods than it needs
 MP_Config.PACKET_HEADER			= 180;		-- first byte of every packet of this mod (the engine's own ids are 199-255)
 MP_Config.PORT					= 47820;	-- UDP; server and clients bind the same port (broadcast goes to it)
 

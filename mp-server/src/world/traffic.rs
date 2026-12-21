@@ -48,8 +48,8 @@ use serde_json::Value;
 
 use super::clock::WorldClock;
 use super::routing::{Piece, Pos, Router};
-use super::selfblock::{Occupancy, SelfBlock};
-use super::signalspeed::{SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
+use super::selfblock::{taken, Occupancy, SelfBlock};
+use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
 use crate::gamedata::{Draw, GameData, Stop, Timetable};
 use crate::json::{as_f64, obj_get};
 use crate::mapdata::{MapData, SegId};
@@ -70,6 +70,7 @@ const PLAYER_JUMP: f64 = 80.0; // m: a report further ahead than this per report
 const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed
 const REVERSE_PENALTY: f64 = 2000.0; // m: prefer paths without reversing mid-trip
 const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point belongs to the stop
+const FROM_LOOKBACK: usize = 4; // InterlockingManager.FROM_LOOKBACK_SECTIONS
 const REPLAN_AFTER: f64 = 30.0; // s blocked before trying an alternative platform
 const DOOR_CLOSE_TIME: f64 = 4.0; // s from "doors closing" until the train moves
 const ROUTE_SET_MARGIN: f64 = 1.0; // s added to the routing time for the message to reach the clients
@@ -186,6 +187,8 @@ pub struct RouteEntry {
     pub speed: Option<f64>,
     /// self-block signal: (speed with free blocks, speed with one free block)
     pub self_block: Option<(Option<f64>, Option<f64>)>,
+    /// the interlocking route its aspect comes from
+    pub aspect: Option<Choice>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -313,6 +316,8 @@ pub struct Train {
     closing_until: f64,
     blocked_since: Option<f64>,
     pub signal_routes: Vec<RouteEntry>,
+    /// names of the signals of its last routes, the newest last (interlocking routes' `from`)
+    recent_signals: Vec<String>,
     pub driver: Option<u16>,
     report: Option<Report>,
     report_new: bool,
@@ -650,6 +655,7 @@ impl Traffic {
             .with("route", e.route)
             .with("target", &e.target)
             .with("speed", e.tt.map(|v| round_half_even(v) as i64).unwrap_or(0))
+            .with("aspectRoute", e.aspect.as_ref().map(|c| c.route.as_str()).unwrap_or(""))
     }
 
     fn notify_stop(&mut self, train: &Train) {
@@ -754,6 +760,7 @@ impl Traffic {
                 closing_until: 0.0,
                 blocked_since: None,
                 signal_routes: vec![],
+                recent_signals: vec![],
                 driver: None,
                 report: None,
                 report_new: false,
@@ -1124,8 +1131,11 @@ impl Traffic {
             occupancy.entry(s).or_default().push((lo, hi, train.id));
         }
         train.reserved.extend(pieces);
-        self.set_routes(train, s_eoa, s_end);
-        self.look_further(train, s_end);
+        let known = train.signal_routes.len();
+        self.set_routes(train, s_eoa, s_end, occupancy);
+        if train.signal_routes.len() > known {
+            self.upgrade_aspects(train, known, s_end, occupancy);
+        }
         train.eoa = train.odo + s_end;
         train.eoa_is_signal = is_signal;
         true
@@ -1184,7 +1194,7 @@ impl Traffic {
 
     /// Routes for the main signals the train may now pass: from the old end of authority
     /// (a signal there is passed now) to before the new one.
-    fn set_routes(&mut self, train: &mut Train, s_from: f64, s_to: f64) {
+    fn set_routes(&mut self, train: &mut Train, s_from: f64, s_to: f64, occupancy: &Occupancy) {
         let mut s = -train.front.1;
         let route = train.route.clone();
         for (i, &seg) in route.iter().enumerate() {
@@ -1216,6 +1226,7 @@ impl Traffic {
                     tt: Self::timetable_limit(train),
                     speed: None,
                     self_block: None,
+                    aspect: self.choose_aspect(train, sig, odo, s_to, occupancy),
                 };
                 let path = self.path_signals(train, i, d, s_to);
                 self.route_speed(&mut entry, sig, &path);
@@ -1227,24 +1238,49 @@ impl Traffic {
                     self.stats.routes_partial += 1;
                 }
                 self.notify_route_set(train, &entry);
+                train.recent_signals.push(self.map.signals[sig].name.clone().unwrap_or_default());
+                if train.recent_signals.len() > FROM_LOOKBACK {
+                    train.recent_signals.remove(0);
+                }
                 train.signal_routes.push(entry);
             }
             s += self.router.length(seg);
         }
     }
 
-    /// New authority up to s_end: signals whose route the clients are still setting pick
-    /// their aspect knowing the train's routes behind it too (once shown, it stays:
-    /// Berlin's interlockings have no aspectUpgrade).
-    fn look_further(&mut self, train: &mut Train, s_end: f64) {
+    /// The interlocking route a signal at `odo` takes its aspect from, with the train's
+    /// authority ending s_end metres ahead of its front.
+    fn choose_aspect(&self, train: &Train, sig: usize, odo: f64, s_end: f64, occupancy: &Occupancy) -> Option<Choice> {
+        let authority = train.odo + s_end - odo;
+        self.signal_speeds.choose(&self.router, &self.map.signals[sig], &train.recent_signals, authority, &|pieces| {
+            !taken(pieces, occupancy, train.id)
+        })
+    }
+
+    /// New routes behind the first `known`: signals of interlockings with aspectUpgrade
+    /// (Uhlandstrasse) up to three routes before them choose again and may show more.
+    fn upgrade_aspects(&mut self, train: &mut Train, known: usize, s_end: f64, occupancy: &Occupancy) {
         let map = self.map.clone();
-        let now = self.clock.minutes;
         let mut routes = std::mem::take(&mut train.signal_routes);
-        for e in routes.iter_mut().filter(|e| e.clear_at > now && e.odo > train.odo) {
+        let first = known.saturating_sub(MATCH_LOOKAHEAD_SECTIONS - 1);
+        for e in &mut routes[first..known] {
+            if e.odo <= train.odo || !e.aspect.as_ref().is_some_and(|c| c.upgrade) {
+                continue;
+            }
             let Some(&sig) = map.signal_index.get(&e.signal) else { continue };
             let Some(i) = train.route.iter().position(|&seg| seg == e.segment) else { continue };
+            let aspect = self.choose_aspect(train, sig, e.odo, s_end, occupancy);
+            if aspect == e.aspect {
+                continue;
+            }
+            let mut new = RouteEntry { aspect, ..e.clone() };
             let path = self.path_signals(train, i, map.signals[sig].distance, s_end);
-            self.route_speed(e, sig, &path);
+            self.route_speed(&mut new, sig, &path);
+            // never less than shown before: the train may be too close to brake for it
+            if new.speed.unwrap_or(f64::INFINITY) >= e.speed.unwrap_or(f64::INFINITY) {
+                *e = new;
+                self.notify_route_set(train, e);
+            }
         }
         train.signal_routes = routes;
     }
@@ -1253,7 +1289,8 @@ impl Traffic {
     /// speed with one free block keeps both (see follow_self_block).
     fn route_speed(&mut self, entry: &mut RouteEntry, sig: usize, path: &[usize]) {
         let map = self.map.clone();
-        let (mut speed, mut one) = self.signal_speeds.speeds(&map.signals[sig], entry.route, path);
+        let aspect = entry.aspect.as_ref().and_then(|c| c.aspect.as_deref());
+        let (mut speed, mut one) = self.signal_speeds.speeds(&map.signals[sig], entry.route, path, aspect);
         if let Some(tt) = entry.tt {
             // the stop's timetable speed limit (RouteSection.getTimetableSpeedLimit): the
             // signal shows at most that much (MainSignal.getSpeedLimit)
@@ -1962,8 +1999,10 @@ impl Traffic {
                 self.notify_route_cancel(train, &e);
             }
         }
+        let occupancy = if redo.is_empty() { Occupancy::new() } else { self.occupancy(Some(train)) };
         for (e, index, si) in redo {
             let mut entry = RouteEntry {
+                aspect: self.choose_aspect(train, si, e.odo, train.eoa - train.odo, &occupancy),
                 route: index,
                 target: map.signals[si].routes[index - 1].target.clone().unwrap_or_default(),
                 tt: Self::timetable_limit(train),

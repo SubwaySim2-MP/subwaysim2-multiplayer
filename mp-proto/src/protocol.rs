@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 pub const HEADER: u8 = 180;
 
 #[allow(dead_code)]
@@ -227,7 +227,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         ],
         msg::TRAIN_DEPART => &[("trainId", U16), ("load", U8)],
         // speed: timetable speed limit of the stop the route leads to (km/h, 0 none; v9)
-        msg::ROUTE_SET => &[("trainId", U16), ("signal", Str), ("route", U8), ("target", Str), ("speed", U16)],
+        msg::ROUTE_SET => &[("trainId", U16), ("signal", Str), ("route", U8), ("target", Str), ("speed", U16), ("aspectRoute", Str)],
         msg::ROUTE_CANCEL => &[("trainId", U16), ("signal", Str)],
         msg::TAKEOVER_REQUEST => &[("trainId", U16)],
         msg::TAKEOVER_REPLY => &[("trainId", U16), ("ok", U8), ("reason", Str)],

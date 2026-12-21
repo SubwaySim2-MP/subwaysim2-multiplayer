@@ -19,28 +19,53 @@
 //! Without probe data (map exported before the probe existed) the core rules apply: the
 //! interlocking aspect's speed, else the route's signal speed, else no limit.
 //!
-//! Not modelled: interlocking routes with `from`, target free checks (the dispatcher only
-//! sets routes into free track anyway), excludeDestinations.
+//! Which interlocking route gives the aspect (`choose`) follows the game's aspect check:
+//! the first one whose target is *free*, whether or not the train goes there (Fehrbelliner
+//! Platz: the way on taken but the siding free gives the siding's Hp3, 25 km/h, also to a
+//! train that only runs into the platform). The server chooses once, when it announces the
+//! route, and tells the clients (ROUTE_SET aspectRoute), so all show the same.
+//!
+//! Not modelled: excludeDestinations.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::routing::{Piece, Pos, Router};
+
 use crate::gamedata::GameData;
-use crate::json::{arr, as_str, obj_get, truthy};
+use crate::json::{arr, as_str, obj_get};
 use crate::mapdata::{MapData, RouteSpeeds, Signal};
 
 /// InterlockingManager.MATCH_LOOKAHEAD_SECTIONS
 pub const MATCH_LOOKAHEAD_SECTIONS: usize = 4;
 pub const NO_LIMIT: f64 = 999.0;
+/// m: InterlockingManager.CLEAR_UNTIL_EXTENSION
+const CLEAR_UNTIL_EXTENSION: f64 = 500.0;
+
+fn pieces(router: &Router, way: &[Piece]) -> Vec<Piece> {
+    way.iter().filter(|p| p.2 > p.1).map(|&(seg, lo, hi)| router.canonical_piece(seg, lo, hi)).collect()
+}
 
 #[derive(Debug, Clone)]
 struct IlRoute {
-    from: bool,
+    name: String,
+    from: Vec<String>,
     target: Option<String>,
     via: Vec<String>,
+    free_until: Option<String>,
     aspect: Option<String>,
+    upgrade: bool,
+}
+
+/// The interlocking route a signal takes its aspect from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub route: String,
+    pub aspect: Option<String>,
+    /// chosen again when the train's next route is set (aspectUpgrade)
+    pub upgrade: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -54,6 +79,8 @@ pub struct SpeedStats {
 pub struct SignalSpeeds {
     map: Arc<MapData>,
     routes_by_signal: HashMap<String, Vec<IlRoute>>,
+    /// signals and markers by name
+    by_name: HashMap<String, usize>,
     pub unprobed: usize,
     pub route_signals: usize,
     pub stats: SpeedStats,
@@ -63,17 +90,32 @@ pub fn limit(v: Option<f64>) -> Option<f64> {
     v.filter(|v| *v > 0.0 && *v < NO_LIMIT)
 }
 
+fn texts(route: &Value, key: &str) -> Vec<String> {
+    arr(obj_get(route, key)).iter().filter_map(|v: &Value| v.as_str().map(str::to_string)).collect()
+}
+
+/// As Interlocking._resolveRoute names it.
+fn route_name(route: &Value, signal: &str) -> String {
+    let text = |key: &str| as_str(obj_get(route, key));
+    text("name").map(str::to_string).unwrap_or_else(|| {
+        format!("{signal}-{}", text("target").or(text("aspect")).unwrap_or(""))
+    })
+}
+
 impl SignalSpeeds {
     pub fn new(map: Arc<MapData>, data: Option<&GameData>) -> Self {
         let mut routes_by_signal: HashMap<String, Vec<IlRoute>> = HashMap::new();
         if let Some(data) = data {
-            for (_, route) in &data.interlocking_routes {
+            for (interlocking, route) in &data.interlocking_routes {
                 if let Some(sig) = as_str(obj_get(route, "signal")) {
                     routes_by_signal.entry(sig.to_string()).or_default().push(IlRoute {
-                        from: truthy(obj_get(route, "from")),
+                        name: route_name(route, sig),
+                        from: texts(route, "from"),
                         target: as_str(obj_get(route, "target")).map(str::to_string),
-                        via: arr(obj_get(route, "via")).iter().filter_map(|v: &Value| v.as_str().map(str::to_string)).collect(),
+                        via: texts(route, "via"),
+                        free_until: as_str(obj_get(route, "freeUntil")).map(str::to_string),
                         aspect: as_str(obj_get(route, "aspect")).map(str::to_string),
+                        upgrade: data.interlocking_upgrades.contains(interlocking),
                     });
                 }
             }
@@ -81,35 +123,87 @@ impl SignalSpeeds {
         let route_signals: Vec<&Signal> = map.signals.iter().filter(|s| !s.routes.is_empty()).collect();
         let unprobed = route_signals.iter().filter(|s| s.route_speeds.is_none()).count();
         let n = route_signals.len();
-        Self { map: map.clone(), routes_by_signal, unprobed, route_signals: n, stats: SpeedStats::default() }
+        let by_name = map.signals.iter().enumerate().filter_map(|(i, s)| Some((s.name.clone()?, i))).collect();
+        Self { map: map.clone(), routes_by_signal, by_name, unprobed, route_signals: n, stats: SpeedStats::default() }
     }
 
-    /// InterlockingManager._findRouteTargetOnPath on signal names.
-    fn target_on_path(route: &IlRoute, names: &[Option<&str>]) -> bool {
-        let mut next_via = 0;
-        for name in names {
-            if next_via < route.via.len() && *name == Some(route.via[next_via].as_str()) {
-                next_via += 1;
-            } else if name.is_some() && *name == route.target.as_deref() && next_via >= route.via.len() {
-                return true;
+    /// The first interlocking route of `sig` that fits, as InterlockingManager.
+    /// _findMatchingRoute does for an aspect; None: the signal has none.
+    /// `came_from`: names of the signals of the train's routes before this one (`from`),
+    /// `authority`: metres from the signal to the end of the train's routes so far,
+    /// `is_free`: no other train on these pieces or with a route over them.
+    pub fn choose(
+        &self,
+        router: &Router,
+        sig: &Signal,
+        came_from: &[String],
+        authority: f64,
+        is_free: &dyn Fn(&[Piece]) -> bool,
+    ) -> Option<Choice> {
+        let from = (sig.segment?, sig.distance);
+        let route = self.routes_by_signal.get(sig.name.as_deref()?)?.iter().find(|route| {
+            if !route.from.is_empty() && !route.from.iter().any(|f| came_from.contains(f)) {
+                return false;
             }
-        }
-        false
+            if let Some(target) = &route.target {
+                // _isTargetFree
+                match self.way_to(router, from, target) {
+                    Some((_, way)) if self.vias_on(&route.via, &way) && is_free(&pieces(router, &way)) => {}
+                    _ => return false,
+                }
+            }
+            if let Some(marker) = &route.free_until {
+                // _isPathFreeUntil: a marker the train's routes don't come near is not asked
+                if let Some((length, way)) = self.way_to(router, from, marker) {
+                    if length - authority <= CLEAR_UNTIL_EXTENSION && !is_free(&pieces(router, &way)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })?;
+        Some(Choice { route: route.name.clone(), aspect: route.aspect.clone(), upgrade: route.upgrade })
     }
 
-    /// Aspect name of the first interlocking route of `sig` that fits the path, else None.
-    pub fn interlocking_aspect(&self, sig: &Signal, path: &[usize]) -> Option<String> {
-        let routes = self.routes_by_signal.get(sig.name.as_deref()?)?;
-        let names: Vec<Option<&str>> = path.iter().map(|&i| self.map.signals[i].name.as_deref()).collect();
-        for route in routes {
-            if route.from {
-                continue;
-            }
-            if route.target.is_none() || Self::target_on_path(route, &names) {
-                return route.aspect.clone();
+    /// The shortest way to a signal or marker: (length, (segment, from, to) in driving
+    /// order). Markers count in both directions of the track.
+    fn way_to(&self, router: &Router, from: Pos, name: &str) -> Option<(f64, Vec<Piece>)> {
+        let target = &self.map.signals[*self.by_name.get(name)?];
+        let to = (target.segment?, target.distance);
+        let mut best = router.path(from, to);
+        if target.routes.is_empty() {
+            if let Some(back) = router.reverse(to.0) {
+                if let Some(other) = router.path(from, (back, router.length(back) - to.1)) {
+                    if best.as_ref().is_none_or(|b| other.0 < b.0) {
+                        best = Some(other);
+                    }
+                }
             }
         }
-        None
+        let (length, segments) = best?;
+        let mut left = length;
+        let mut way = Vec::with_capacity(segments.len());
+        for (k, &seg) in segments.iter().enumerate() {
+            let lo = if k == 0 { from.1 } else { 0.0 };
+            let hi = router.length(seg).min(lo + left);
+            left -= hi - lo;
+            way.push((seg, lo, hi));
+        }
+        Some((length, way))
+    }
+
+    /// InterlockingManager._findRouteTargetOnPath: the vias on the way, in their order.
+    fn vias_on(&self, vias: &[String], way: &[Piece]) -> bool {
+        let mut next = 0;
+        for &(seg, lo, hi) in way {
+            for &i in self.map.signals_by_segment.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let s = &self.map.signals[i];
+                if next < vias.len() && lo < s.distance && s.distance < hi && s.name.as_ref() == Some(&vias[next]) {
+                    next += 1;
+                }
+            }
+        }
+        next == vias.len()
     }
 
     /// RouteSection.getSignalSpeedLimit: lowest signal speed along the route section.
@@ -155,17 +249,18 @@ impl SignalSpeeds {
     /// (speed, one_block): the speed (km/h) the signal shows for its route `route_index`
     /// (1-based) with the train's `path` ahead (signals after `sig`), and for a self-block
     /// signal the speed it shows with only one free block ahead, else the same speed.
-    pub fn speeds(&mut self, sig: &Signal, route_index: usize, path: &[usize]) -> (Option<f64>, Option<f64>) {
+    /// `aspect`: of the interlocking route chosen for it.
+    pub fn speeds(&mut self, sig: &Signal, route_index: usize, path: &[usize], aspect: Option<&str>) -> (Option<f64>, Option<f64>) {
         let probe = sig.route_speeds.as_ref();
-        if let Some(aspect) = self.interlocking_aspect(sig, path) {
+        if let Some(aspect) = aspect {
             // an interlocking route: no self-block aspect (getInterlockingAspect ~= nil)
             if let Some(p) = probe {
-                if let Some(v) = p.interlocking_limit(&aspect) {
+                if let Some(v) = p.interlocking_limit(aspect) {
                     self.stats.interlocking += 1;
                     let v = limit(v);
                     return (v, v);
                 }
-            } else if let Some(v) = sig.aspect_speed(&aspect) {
+            } else if let Some(v) = sig.aspect_speed(aspect) {
                 self.stats.interlocking += 1;
                 let v = limit(v);
                 return (v, v);

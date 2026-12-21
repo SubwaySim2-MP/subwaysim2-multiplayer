@@ -613,6 +613,7 @@ def main():
     L.execute("MP_World.trains[5] = nil")
     run(0.5)
     check(g.puppet() is None and L.eval("compositions[#compositions].killPending == true"), "puppet destroyed")
+    check(L.eval("compositions[#compositions].timetable") is None, "without its timetable (the ControlCenter would warn about it)")
 
     print("== background traffic (timetable hidden from the menus) is shown, but not taken over")
     L.execute('''MP_World.trains[7] = { id = 7, line = "U2", composition = "Berlin_G1E_2x_NP", hidden = true, load = 20, doors = "open",

@@ -796,6 +796,7 @@ function MP_Puppets:remove(trainId)
 		MP_Signals:onPuppetGone(trainId);		-- no route may keep watching a destroyed train
 	end;
 	if puppet ~= nil and not puppet.composition.killPending then
+		puppet.composition.timetable = nil;		-- no "Cannot unassign timetable" warning: the ControlCenter never knew it
 		pcall(puppet.composition.destroy, puppet.composition, true);
 	end;
 end;

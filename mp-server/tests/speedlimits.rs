@@ -1,6 +1,6 @@
 //! Speed limits of main signals on made-up signals, with probe data as the map export
 //! records it (a Berlin-like signal, a Hamburg-like one, an on-sight-only one):
-//! interlocking route order, targets and vias on the path, route signal speeds between
+//! the choice of the interlocking route (free targets, vias, `from`, freeUntil), route signal speeds between
 //! the probed ones, on-sight caps, the fallback for exports without probe data, and
 //! self-block signals (the one-block answer; free blocks counted as the game does in the
 //! modes blocks, hp1only and overlap). The same on real traffic: tests/traffic.rs.
@@ -73,9 +73,15 @@ impl Speeds {
         Self { ss: SignalSpeeds::new(map.clone(), Some(gd)), map }
     }
     fn both(&mut self, sig: &str, path: &[&str]) -> (Option<f64>, Option<f64>) {
+        self.look_up(sig, path, None)
+    }
+    fn with(&mut self, sig: &str, aspect: &str, path: &[&str]) -> (Option<f64>, Option<f64>) {
+        self.look_up(sig, path, Some(aspect))
+    }
+    fn look_up(&mut self, sig: &str, path: &[&str], aspect: Option<&str>) -> (Option<f64>, Option<f64>) {
         let sig = self.map.signal(sig).unwrap().clone();
         let path: Vec<usize> = path.iter().map(|id| self.map.signal_index[*id]).collect();
-        self.ss.speeds(&sig, 1, &path)
+        self.ss.speeds(&sig, 1, &path, aspect)
     }
     fn speed(&mut self, sig: &str, path: &[&str]) -> Option<f64> {
         self.both(sig, path).0
@@ -130,13 +136,12 @@ fn route_speeds() {
     let mut s = Speeds::new(m, &gd);
 
     // signal speed of a route
-    assert_eq!(s.speed("D1", &["M5", "N"]), Some(25.), "first route whose target is on the path: Hp3, 25 km/h");
-    assert_eq!(s.speed("D1", &["M6", "N"]), Some(40.), "target there but not its via: next route, Hp2 40");
-    assert_eq!(s.speed("D1", &["V", "M6", "N"]), Some(25.), "via then target: Hp3");
-    assert_eq!(s.speed("D1", &["N"]), Some(40.), "routes with `from` are skipped; route without target: Hp2");
-    assert_eq!(s.speed("E1", &["N"]), Some(25.), "on sight Hp4: 25");
-    assert_eq!(s.speed("P1", &["N"]), Some(70.), "aspect of the interlocking route missing on the signal: speed based, Hp1 70");
-    assert_eq!(s.speed("H1", &["N"]), Some(80.), "a signal that ignores interlockings: its own speed (H2 80)");
+    // the aspect of the interlocking route chosen for the signal
+    assert_eq!(s.with("D1", "Hp3", &["N"]).0, Some(25.), "Hp3: 25 km/h");
+    assert_eq!(s.with("D1", "Hp2", &["C", "N"]).0, Some(40.), "Hp2: 40, the route speed doesn't count");
+    assert_eq!(s.with("E1", "Hp4", &["N"]).0, Some(25.), "on sight Hp4: 25");
+    assert_eq!(s.with("P1", "Hp2", &["N"]).0, Some(70.), "aspect of the interlocking route missing on the signal: speed based, Hp1 70");
+    assert_eq!(s.with("H1", "Hp2", &["N"]).0, Some(80.), "a signal that ignores interlockings: its own speed (H2 80)");
 
     // route signal speeds
     assert_eq!(s.speed("A", &["N"]), Some(70.), "no route speed: Hp1, 70");
@@ -151,7 +156,7 @@ fn route_speeds() {
     assert_eq!(s.speed("HH", &["C", "N"]), Some(35.), "Hamburg-like: the route speed");
 
     // exports without probe data
-    assert_eq!(s.speed("G", &["N"]), Some(40.), "interlocking aspect: its exported speed");
+    assert_eq!(s.with("G", "Hp2", &["N"]).0, Some(40.), "interlocking aspect: its exported speed");
     assert_eq!(s.speed("B", &["N"]), None, "otherwise no limit");
     assert_eq!(s.speed("B", &["C", "N"]), Some(35.), "or the route signal speed");
 
@@ -178,7 +183,7 @@ fn self_block_speeds() {
     let mut s = Speeds::new(m, &gd);
     assert_eq!(s.both("Q", &["N"]), (Some(70.), Some(40.)), "one free block: the oneBlock answer (Hp2 40), else Hp1 70");
     assert_eq!(s.both("Q", &["C", "N"]), (Some(35.), Some(35.)), "with a route speed below both: the same speed");
-    assert_eq!(s.both("Q2", &["N"]), (Some(70.), Some(70.)), "an interlocking route: no self-block aspect");
+    assert_eq!(s.with("Q2", "Hp1", &["N"]), (Some(70.), Some(70.)), "an interlocking route: no self-block aspect");
     assert_eq!(s.both("Q3", &["N"]), (Some(70.), Some(70.)), "a signal the game does not run as self-block: one speed");
 }
 
@@ -230,4 +235,74 @@ fn self_block_free_blocks() {
     assert_eq!(blocks("A", &[], &[(2, 98., 99., 9)], ov.clone()), 1, "overlap mode, a train within hp1Overlap: 1");
     assert_eq!(blocks("A", &[(2, 50., 60., 9)], &[], ov), 2, "overlap mode ignores the next section");
     assert_eq!(blocks("T", &[], &[], none), 1, "two departing routes: no block route, 1");
+}
+
+/// The aspect a signal takes is that of the first interlocking route whose target is free,
+/// also when the train goes elsewhere.
+#[test]
+fn interlocking_choice() {
+    //            /-> 3 (siding, marker "Gl5" at 50)
+    // 1 (D1) -> 2 -> 4 (marker "Way" at 50) -> 5 -> 6 (marker "Far" at 50)
+    let segments = json!([
+        { "id": 1, "length": 100.0, "next": [2] }, { "id": 2, "length": 100.0, "next": [3, 4] },
+        { "id": 3, "length": 100.0, "next": [] }, { "id": 4, "length": 100.0, "next": [5], "reverse": 14 },
+        { "id": 14, "length": 100.0, "next": [], "reverse": 4 },
+        { "id": 5, "length": 600.0, "next": [6] }, { "id": 6, "length": 100.0, "next": [] },
+    ]);
+    let at = |mut s: Value, seg: i64, distance: f64| {
+        s["segment"] = json!(seg);
+        s["distance"] = json!(distance);
+        s
+    };
+    let m = map(
+        vec![
+            at(main_signal("D1", "X#D1", "A1", None), 1, 10.),
+            at(main_signal("E1", "X#E1", "A1", None), 1, 20.),
+            at(main_signal("U1", "X#U1", "A1", None), 1, 30.),
+            at(main_signal("V1", "X#V1", "A1", None), 1, 40.),
+            at(marker("V", "W1"), 2, 50.),
+            at(marker("M5", "Gl5"), 3, 50.),
+            at(marker("W", "Way"), 14, 50.), // placed on the other direction's track
+            at(marker("F", "Far"), 6, 50.),
+        ],
+        segments,
+    );
+    let mut gd = game(
+        json!([
+            { "signal": "X#D1", "name": "d1-way", "target": "Way", "aspect": "Hp1" },
+            { "signal": "X#D1", "name": "d1-5", "target": "Gl5", "aspect": "Hp3" },
+            { "signal": "X#D1", "name": "d1", "aspect": "Hp2" },
+            { "signal": "X#E1", "name": "e1-k", "from": ["X#K2"], "aspect": "Hp3" },
+            { "signal": "X#E1", "name": "e1", "aspect": "Hp1" },
+            { "signal": "X#U1", "freeUntil": "Far", "aspect": "Hp1" },
+            { "signal": "X#U1", "name": "u1", "aspect": "Hp2" },
+            { "signal": "X#V1", "name": "v1-no", "target": "Way", "via": ["Gl5"], "aspect": "Hp1" },
+            { "signal": "X#V1", "name": "v1-way", "target": "Way", "via": ["W1"], "aspect": "Hp2" }
+        ]),
+        Value::Null,
+    );
+    gd.interlocking_upgrades.insert("Il".into());
+    let router = Router::new(m.clone());
+    let ss = SignalSpeeds::new(m.clone(), Some(&gd));
+    // `taken`: segments other trains are on
+    let choose = |sig: &str, taken: &[i64], from: &[&str], authority: f64| {
+        let from: Vec<String> = from.iter().map(|s| s.to_string()).collect();
+        let free = |pieces: &[(i64, f64, f64)]| {
+            !pieces.iter().any(|p| taken.iter().any(|&t| router.canonical(t, 0.).0 == p.0))
+        };
+        ss.choose(&router, m.signal(sig).unwrap(), &from, authority, &free).map(|c| c.route)
+    };
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(choose("D1", &[], &[], 190.), some("d1-way"), "the way on is free: Hp1, though the train's route ends before");
+    assert_eq!(choose("D1", &[4], &[], 190.), some("d1-5"), "the way on taken, the siding free: the siding's aspect");
+    assert_eq!(choose("D1", &[3, 4], &[], 190.), some("d1"), "both taken: the route without a target");
+    assert_eq!(choose("D1", &[5], &[], 190.), some("d1-way"), "a train beyond the target doesn't matter");
+    assert_eq!(choose("E1", &[], &["X#A1", "X#K2"], 190.), some("e1-k"), "`from` a signal passed before");
+    assert_eq!(choose("E1", &[], &["X#A1"], 190.), some("e1"));
+    assert_eq!(choose("U1", &[], &[], 190.), some("X#U1-Hp1"), "nameless routes are named as the game does");
+    assert_eq!(choose("U1", &[6], &[], 190.), some("X#U1-Hp1"), "freeUntil over 500 m past the train's routes: not asked");
+    assert_eq!(choose("U1", &[6], &[], 700.), some("u1"), "freeUntil taken");
+    assert_eq!(choose("V1", &[], &[], 190.), some("v1-way"), "the vias must be on the way");
+    assert_eq!(choose("V", &[], &[], 190.), None, "no interlocking routes");
+    assert!(ss.choose(&router, m.signal("D1").unwrap(), &[], 190., &|_| true).unwrap().upgrade);
 }

@@ -267,6 +267,8 @@ pub struct GameData {
     pub interlocking_system: Value,
     /// (interlocking name, route) for all routes, by interlocking name
     pub interlocking_routes: Vec<(String, Value)>,
+    /// interlockings whose signals pick their aspect again when the train's next route is set
+    pub interlocking_upgrades: HashSet<String>,
     pub interlocking_count: usize,
     pub map_plugin: Option<(String, String)>,
     pub warnings: usize,
@@ -341,11 +343,15 @@ impl GameData {
             .map(|m| m.iter().map(|(k, d)| (k.clone(), Draw::parse_list(Some(d)))).collect());
         let mut interlocking_routes = Vec::new();
         let mut interlocking_count = 0;
+        let mut interlocking_upgrades = HashSet::new();
         if let Some(m) = obj_get(v, "interlockings").and_then(|t| t.as_object()) {
             let mut names: Vec<&String> = m.keys().collect();
             names.sort();
             interlocking_count = names.len();
             for name in names {
+                if truthy(obj_get(&m[name], "aspectUpgrade")) {
+                    interlocking_upgrades.insert(name.clone());
+                }
                 for route in arr(obj_get(&m[name], "routes")) {
                     interlocking_routes.push((name.clone(), route.clone()));
                 }
@@ -372,6 +378,7 @@ impl GameData {
             composition_draws,
             interlocking_system: obj_get(v, "interlockingSystem").cloned().unwrap_or(Value::Null),
             interlocking_routes,
+            interlocking_upgrades,
             interlocking_count,
             map_plugin,
             warnings: arr(obj_get(v, "warnings")).len(),

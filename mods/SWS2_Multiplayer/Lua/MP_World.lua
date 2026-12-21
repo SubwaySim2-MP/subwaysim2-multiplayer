@@ -179,12 +179,17 @@ function MP_World:onReliableMessage(msgType, data)
 
 	elseif msgType == MP_Msg.ROUTE_SET then
 		local key = routeKey(data.trainId, data.signal);
+		local known = self.routes[key];
+		if known ~= nil and known.route == data.route and known.target == data.target then
+			known.aspectRoute = data.aspectRoute;		-- the same route, the signal shows more now (MP_Signals)
+			return true;
+		end;
 		if self.routes[key] == nil then
 			self.routeCount = self.routeCount + 1;
 		end;
 		self.routeSeq = (self.routeSeq or 0) + 1;
 		self.routes[key] = { key = key, trainId = data.trainId, signal = data.signal, route = data.route, target = data.target,
-							 speed = (data.speed or 0) > 0 and data.speed or nil, receivedAt = MP_Net.now(), seq = self.routeSeq };
+							 speed = (data.speed or 0) > 0 and data.speed or nil, aspectRoute = data.aspectRoute, receivedAt = MP_Net.now(), seq = self.routeSeq };
 		return true;
 
 	elseif msgType == MP_Msg.TRAIN_CONTROL then

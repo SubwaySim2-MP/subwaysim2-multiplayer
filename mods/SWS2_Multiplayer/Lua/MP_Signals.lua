@@ -176,8 +176,33 @@ function MP_Signals.installOwnLocks(controlCenter)
 				return isPartFree(manager, routeSection, segments, sourceDistance, targetDistance);
 			end;
 			return asTrain(routeSection.mpTrainId, function()
-				return isPartFree(manager, routeSection, segments, sourceDistance, targetDistance);
+				local isFree = isPartFree(manager, routeSection, segments, sourceDistance, targetDistance);
+				if not isFree and MP_Signals.inTheWay ~= nil then
+					table.insert(MP_Signals.inTheWay, MP_Signals.describeBlocker(routeSection, segments, sourceDistance, targetDistance));
+				end;
+				return isFree;
 			end);
+		end;
+	end;
+
+	-- The interlocking gives a signal the aspect of its first route whose target is free, also
+	-- if the train doesn't go there. A moment decides, so each game could choose another: the
+	-- server's choice counts.
+	if interlocking ~= nil and interlocking.getAspectForSection ~= nil then
+		local getAspectForSection = interlocking.getAspectForSection;
+		interlocking.getAspectForSection = function(manager, routeSection, ...)
+			local wanted = routeSection.mpWanted ~= nil and routeSection.mpWanted.aspectRoute or "";
+			if wanted ~= "" and manager._routesBySignal ~= nil and routeSection.sourceTrigger ~= nil then
+				for _, route in ipairs(manager._routesBySignal[routeSection.sourceTrigger.signal] or {}) do
+					if route.name == wanted then
+						MP_Signals.compareChoice(routeSection, route, function()
+							return getAspectForSection(manager, routeSection);
+						end);
+						return route.aspect, route;
+					end;
+				end;
+			end;
+			return getAspectForSection(manager, routeSection, ...);
 		end;
 	end;
 
@@ -193,6 +218,36 @@ function MP_Signals.installOwnLocks(controlCenter)
 			return onRouteShown(manager, routeSection, route, ...);
 		end;
 	end;
+end;
+
+--- Logs (once per signal and pair of routes) when the game itself would have taken another
+--- interlocking route than the server, and what was in the way of those it did not take.
+function MP_Signals.compareChoice(routeSection, route, choose)
+	MP_Signals.inTheWay = {};
+	local ok, _, own = pcall(choose);
+	local inTheWay = MP_Signals.inTheWay;
+	MP_Signals.inTheWay = nil;
+	local ownName = ok and own ~= nil and tostring(own.name) or "none";
+	if not ok or ownName == route.name then
+		return;
+	end;
+	local signal = tostring(routeSection.sourceTrigger.signal.name);
+	warnOnce("choice:" .. signal .. ownName .. route.name, "Signal %s, train %s: route %s from the server, the game here would show %s (in the way: %s)",
+		signal, tostring(routeSection.mpTrainId), route.name, ownName, #inTheWay > 0 and table.concat(inTheWay, "; ") or "nothing");
+end;
+
+--- What keeps a stretch of track from being free, for the log.
+function MP_Signals.describeBlocker(routeSection, segments, sourceDistance, targetDistance)
+	local ok, text = pcall(function()
+		local occupied, composition = g_controlCenter:isPathOccupied(segments, sourceDistance, targetDistance, routeSection.trainComposition);
+		if occupied then
+			return "train " .. tostring(composition ~= nil and composition.mpTrainId or "of the game");
+		end;
+		local _, section = g_controlCenter:isPathLocked(segments, sourceDistance, targetDistance, nil);
+		local source = section ~= nil and section.sourceTrigger ~= nil and section.sourceTrigger.signal or nil;
+		return string.format("route of train %s from %s", tostring(section ~= nil and section.mpTrainId or "of the game"), tostring(source ~= nil and source.name or "-"));
+	end);
+	return ok and text or "?";
 end;
 
 --- "d1-6 (train 6 Go#D1>Go#A1, train 6 Go#A1>-)": the interlocking route and the train's
@@ -250,6 +305,8 @@ function MP_Signals:apply(wanted)
 	MP_Signals.installOwnBlocks(signal);
 	local routeSection = RouteSection:new(route.sourceTrigger, route.targetTrigger, composition, route.route);
 	routeSection.mpTrainId = wanted.trainId;
+	routeSection.mpWanted = wanted;
+	routeSection.mpAspectRoute = wanted.aspectRoute;
 	if wanted.speed ~= nil then
 		-- the timetable speed limit of the stop the route leads to, as ControlCenterTrip sets
 		-- it for the game's trains: the signal shows it (getSpeedLimit) and passes it on
@@ -421,6 +478,13 @@ function MP_Signals:manage()
 			local composition = MP_Signals.compositionOf(applied.route.trainId);
 			if routeSection.trainComposition ~= composition then
 				routeSection.trainComposition = composition;
+			end;
+			if routeSection.mpAspectRoute ~= applied.route.aspectRoute then
+				-- the server's signal shows more now: so does this one, if its route is set already
+				routeSection.mpAspectRoute = applied.route.aspectRoute;
+				if routeSection.onRouteSetCalled and not routeSection._hasTrainEntered and applied.signal.onRouteSet ~= nil then
+					applied.signal:onRouteSet(routeSection);
+				end;
 			end;
 			self:noteAspect(applied);
 			if applied.turnAt == nil and MP_Signals.isItsTurn(routeSection) then

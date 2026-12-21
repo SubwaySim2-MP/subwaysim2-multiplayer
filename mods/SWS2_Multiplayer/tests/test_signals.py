@@ -194,6 +194,18 @@ def aspects():
     L.execute("MP_Signals.installOwnLocks(cc); MP_Signals.installOwnBlocks(S); MP_Signals.installOwnLocks(cc); MP_Signals.installOwnBlocks(S)")
     check(aspect() == "Hp1" and blocks() == 2, "its own lock doesn't count: Hp1 and two free blocks")
     L.execute("ahead = section(5, 31); lock(31, ahead)")
+    L.execute("table.insert(il._routesBySignal[S], { name = 'siding', aspect = 'Hp3', vias = {} }); own.mpWanted = { aspectRoute = 'siding' }")
+    L.execute("logged = {}; MP_Net.log = function(text, ...) table.insert(logged, string.format(text, ...)) end; S.name = 'X#S'")
+    check(aspect() == "Hp3" and aspect() == "Hp3", "the server's choice of the interlocking route counts")
+    check(L.eval("#logged == 1 and logged[1]:find('route siding from the server, the game here would show far (in the way: nothing)', 1, true) ~= nil"),
+          "the game's own choice is logged once if it differs")
+    L.execute("logged = {}; MP_Signals.warned = {}; lock(11, section(6, 11))")
+    check(aspect() == "Hp3" and L.eval("#logged == 1 and logged[1]:find('would show any (in the way: route of train 6 from X#S)', 1, true) ~= nil"),
+          "with the train in the way")
+    L.execute("cc._lockedSegmentsPartial[11] = nil; lock(11, own)")
+    L.execute("own.mpWanted.aspectRoute = 'gone'")
+    check(aspect() == "Hp1", "a route this game doesn't have: its own choice")
+    L.execute("own.mpWanted.aspectRoute = ''")
     check(blocks() == 2, "nor does the train's next route")
     check(L.eval("own.trip == nil and ahead.trip == nil and MP_Signals.askingFor == nil"), "nothing left behind")
     check(L.eval("cc:isPathLocked({ 11 }, 0, 100, nil)")[0] is True, "for anybody else the track is locked")
@@ -239,6 +251,18 @@ def main():
           "no local clearance logic: clearance given directly")
     check(ev("last().isRouteSet and A.aspect == 'Hp1'"), "the game sets it: signal A shows proceed")
     check(stat("set") == 1, "counted")
+
+    print("== the same route again: only the signal's aspect changes")
+    ex('shown = {}; function A:onRouteSet(section) table.insert(shown, section.mpWanted.aspectRoute) end')
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", aspectRoute = "a-1" }); step()')
+    check(ev("count()") == 1 and ev("#shown") == 0 and stat("cancelled") == 0, "same route section; not shown yet, so nothing to show again")
+    ex("last().onRouteSetCalled = true")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", aspectRoute = "a-2" }); step(1)')
+    check(ev("count()") == 1 and ev("#shown") == 1 and ev("shown[1]") == "a-2", "the signal shows the new choice, once")
+    ex("last()._hasTrainEntered = true")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", aspectRoute = "a-3" }); step(1)')
+    check(ev("#shown") == 1, "not once the train has passed it")
+    ex("A.onRouteSet = nil")
 
     print("== released by the game when the train has passed")
     ex("last().isKilled = true")       # the game released the route behind the puppet
