@@ -476,17 +476,16 @@ mod tests {
     }
 
     /// The schemas equal the mod's Lua/MP_Protocol.lua (message ids, field names and kinds)
-    /// and the protocol version equals MP_Config.lua. The mod's folder comes from
-    /// MP_MOD_DIR; without it the test is skipped (the mod is not part of this repository).
+    /// and the protocol version equals MP_Config.lua. The mod is in
+    /// mods/SWS2_Multiplayer; MP_MOD_DIR points at another copy.
     #[test]
     fn matches_lua() {
-        let Some(mod_dir) = std::env::var_os("MP_MOD_DIR").map(std::path::PathBuf::from) else {
-            eprintln!("MP_MOD_DIR not set: skipped");
-            return;
-        };
+        let mod_dir = std::env::var_os("MP_MOD_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mods/SWS2_Multiplayer")
+        });
         let lua_dir = mod_dir.join("Lua");
         let proto = std::fs::read_to_string(lua_dir.join("MP_Protocol.lua"))
-            .unwrap_or_else(|e| panic!("MP_MOD_DIR: {}: {e}", lua_dir.join("MP_Protocol.lua").display()));
+            .unwrap_or_else(|e| panic!("{}: {e}", lua_dir.join("MP_Protocol.lua").display()));
         let config = std::fs::read_to_string(lua_dir.join("MP_Config.lua")).unwrap();
         let version: u16 = config
             .lines()

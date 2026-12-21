@@ -1,0 +1,221 @@
+--
+--
+-- U-Bahn Sim Berlin
+-- Module MP_Protocol.lua
+--
+-- Message types and their schemas. A packet is:
+--   u8 MP_Config.PACKET_HEADER, u8 message type, fields of the schema
+-- A reliable message is wrapped:
+--   u8 header, u8 MP_Msg.RELIABLE, u16 sequence, u8 inner type, fields of the inner schema
+--
+-- Field kinds: u8 u16 u32 i32 str, fix (i32 in 1/1000, the native Network has no
+-- floats) and list (u8 count, then the sub-schema per item).
+--
+-- Messages are decoded completely into a table before they are handled, so a handler
+-- may write a reply without mixing up the native read and write buffers.
+--
+--
+-- Author:	divadsn
+-- Date:	15/12/2026
+--
+--
+
+MP_Protocol = MP_Protocol or {};
+
+MP_Msg = {
+	DISCOVER		= 1,	-- client -> broadcast
+	SERVER_INFO		= 2,	-- server -> client
+	JOIN_REQUEST	= 3,	-- client -> server, repeated until answered
+	JOIN_ACCEPT		= 4,	-- server -> client
+	JOIN_REJECT		= 5,	-- server -> client
+	PING			= 6,	-- client -> server
+	PONG			= 7,	-- server -> client
+	LEAVE			= 8,	-- both directions
+	RELIABLE		= 9,	-- wrapper, see above
+	ACK				= 10,	-- acknowledges one reliable sequence number
+
+	-- reliable
+	PLAYER_LIST		= 20,	-- server -> clients
+	CHAT			= 21,	-- both directions (server relays)
+	PLAYER_STATE	= 22,	-- client -> server: loading (long timeout) or playing
+	TRAIN_SPAWN		= 31,	-- server -> clients: a train appeared (AI traffic)
+	TRAIN_REMOVE	= 32,	-- server -> clients: a train left the world (reason: 0 finished, 1 stuck, 2 taken over)
+	TRAIN_STOP		= 33,	-- server -> clients: a train stopped (doors open or not), load after people got off, trip and stop
+	TRAIN_DEPART	= 34,	-- server -> clients: doors closing, load after people got on
+	ROUTE_SET		= 35,	-- server -> clients: a main signal's route set for a train
+	ROUTE_CANCEL	= 36,	-- server -> clients: that route is no longer wanted (path changed)
+	TRAIN_VEHICLE	= 37,	-- server -> clients: lights, cabs, announcements of a player's train, as far as seen
+	TAKEOVER_REQUEST = 50,	-- client -> server: I want to drive this train
+	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
+	HANDBACK		= 52,	-- client -> server: the AI may drive it again
+	TRAIN_CONTROL	= 53,	-- server -> clients: who drives a train (0: the AI)
+	PLAYER_TRAIN	= 54,	-- client -> server, 10 Hz: position of the train the player drives
+	PLAYER_DOORS	= 55,	-- client -> server, on change and 1 Hz: doors of the train the player drives
+	PLAYER_VEHICLE	= 56,	-- client -> server, on change: lights, cabs, announcements of the train the player drives
+	INTEREST		= 57,	-- client -> server, on change: how much of each player's train can be seen here
+	PLAYER_LOOK		= 59,	-- both directions: a player's character (client: playerId 0; server: whose)
+
+	-- unreliable, frequent
+	WORLD_CLOCK		= 40,	-- server -> clients, 1 Hz: date, time of day, time scale, weather preset
+	TRAIN_STATES	= 41,	-- server -> clients, 5 Hz: positions of all trains (in chunks)
+	TRAIN_DOORS		= 42,	-- server -> clients, on change and 1 Hz: doors of a player's train
+	AVATARS			= 43,	-- server -> clients, 10 Hz: avatars of the players near
+	PLAYER_AVATAR	= 58,	-- client -> server, 10 Hz moving, 1 Hz still: where the player's avatar is
+};
+
+MP_Protocol.SCHEMA = {
+	[MP_Msg.DISCOVER]		= { {"nonce", "u32"}, {"version", "u16"} },
+	[MP_Msg.SERVER_INFO]	= { {"nonce", "u32"}, {"version", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"players", "u8"}, {"maxPlayers", "u8"} },
+	[MP_Msg.JOIN_REQUEST]	= { {"nonce", "u32"}, {"version", "u16"}, {"playerName", "str"}, {"mapName", "str"} },
+	[MP_Msg.JOIN_ACCEPT]	= { {"nonce", "u32"}, {"playerId", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"worldTime", "u32"} },
+	[MP_Msg.JOIN_REJECT]	= { {"nonce", "u32"}, {"reason", "str"} },
+	[MP_Msg.PING]			= { {"seq", "u16"}, {"clientTime", "u32"}, {"rtt", "u16"} },
+	[MP_Msg.PONG]			= { {"seq", "u16"}, {"clientTime", "u32"}, {"serverTime", "u32"} },
+	[MP_Msg.LEAVE]			= {},
+	[MP_Msg.ACK]			= { {"seq", "u16"} },
+
+	[MP_Msg.PLAYER_LIST]	= { {"players", "list", { {"id", "u16"}, {"name", "str"}, {"rtt", "u16"} } } },
+	[MP_Msg.CHAT]			= { {"fromId", "u16"}, {"text", "str"} },
+	[MP_Msg.PLAYER_STATE]	= { {"state", "u8"} },
+
+	[MP_Msg.TRAIN_SPAWN]	= { {"trainId", "u16"}, {"line", "str"}, {"service", "str"}, {"composition", "str"}, {"length", "fix"}, {"hidden", "u8"}, {"load", "u8"},
+								{"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"},
+								{"baseComposition", "str"} },	-- fallback when `composition` is a repaint
+	[MP_Msg.TRAIN_STOP]		= { {"trainId", "u16"}, {"doors", "u8"}, {"load", "u8"},
+								{"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"} },
+	[MP_Msg.TRAIN_DEPART]	= { {"trainId", "u16"}, {"load", "u8"} },
+	-- speed: timetable speed limit of the stop the route leads to (km/h, 0 none)
+	[MP_Msg.ROUTE_SET]		= { {"trainId", "u16"}, {"signal", "str"}, {"route", "u8"}, {"target", "str"}, {"speed", "u16"} },
+	[MP_Msg.ROUTE_CANCEL]	= { {"trainId", "u16"}, {"signal", "str"} },
+	[MP_Msg.TAKEOVER_REQUEST]	= { {"trainId", "u16"} },
+	[MP_Msg.TAKEOVER_REPLY]	= { {"trainId", "u16"}, {"ok", "u8"}, {"reason", "str"} },
+	[MP_Msg.HANDBACK]		= { {"trainId", "u16"} },
+	[MP_Msg.TRAIN_CONTROL]	= { {"trainId", "u16"}, {"playerId", "u16"} },
+	[MP_Msg.PLAYER_TRAIN]	= { {"trainId", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"}, {"doors", "u8"} },
+	-- doors of a player's train (MP_Doors): `segment`/`distance` is the end the cars are
+	-- counted from; per car the unlocked sides (bit 0 left, bit 1 right, facing away from
+	-- that end) and per side a bit per door, front to back, set while it opens or is open
+	[MP_Msg.PLAYER_DOORS]	= { {"trainId", "u16"}, {"seq", "u16"}, {"segment", "u16"}, {"distance", "fix"},
+								{"cars", "list", { {"unlocked", "u8"}, {"left", "u16"}, {"right", "u16"} } } },
+	[MP_Msg.TRAIN_DOORS]	= { {"trainId", "u16"}, {"seq", "u16"}, {"segment", "u16"}, {"distance", "fix"},
+								{"cars", "list", { {"unlocked", "u8"}, {"left", "u16"}, {"right", "u16"} } } },
+	-- what else of a player's train others see (MP_Vehicle): level 1 outside, 2 cabs, 3 events;
+	-- cars counted as in PLAYER_DOORS, keys see MP_Vehicle.lua
+	[MP_Msg.PLAYER_VEHICLE]	= { {"trainId", "u16"}, {"level", "u8"},
+								{"entries", "list", { {"car", "u8"}, {"key", "str"}, {"num", "fix"}, {"text", "str"} } } },
+	[MP_Msg.TRAIN_VEHICLE]	= { {"trainId", "u16"}, {"level", "u8"},
+								{"entries", "list", { {"car", "u8"}, {"key", "str"}, {"num", "fix"}, {"text", "str"} } } },
+	-- per train another player drives: 1 near (outside seen), 2 cabs seen; missing: 0
+	[MP_Msg.INTEREST]		= { {"trains", "list", { {"id", "u16"}, {"level", "u8"} } } },
+	-- a player's avatar (MP_Avatars): state 0 none, 1 on foot, 2 in a train, 3 in a cab; world
+	-- position and yaw always (the server's distance check); in a train or cab also the train,
+	-- the car (counted from the end at segment/distance) and the place in the car
+	[MP_Msg.PLAYER_AVATAR]	= { {"seq", "u16"}, {"state", "u8"}, {"x", "fix"}, {"y", "fix"}, {"z", "fix"}, {"yaw", "fix"}, {"speed", "fix"},
+								{"trainId", "u16"}, {"car", "u8"}, {"segment", "u16"}, {"distance", "fix"},
+								{"lx", "fix"}, {"ly", "fix"}, {"lz", "fix"}, {"lyaw", "fix"} },
+	[MP_Msg.AVATARS]		= { {"avatars", "list", { {"id", "u16"}, {"seq", "u16"}, {"state", "u8"}, {"x", "fix"}, {"y", "fix"}, {"z", "fix"}, {"yaw", "fix"}, {"speed", "fix"},
+								{"trainId", "u16"}, {"car", "u8"}, {"segment", "u16"}, {"distance", "fix"},
+								{"lx", "fix"}, {"ly", "fix"}, {"lz", "fix"}, {"lyaw", "fix"} } } },
+	[MP_Msg.PLAYER_LOOK]	= { {"playerId", "u16"}, {"character", "str"} },
+	[MP_Msg.TRAIN_REMOVE]	= { {"trainId", "u16"}, {"reason", "u8"} },
+	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"} },
+	[MP_Msg.TRAIN_STATES]	= { {"serverTime", "u32"}, {"trains", "list", { {"id", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"} } } },
+};
+
+MP_Protocol.NAMES = {};
+for name, id in pairs(MP_Msg) do
+	MP_Protocol.NAMES[id] = name;
+end;
+
+local writers = {
+	u8		= function(v) Network.writeUInt8(v); end,
+	u16		= function(v) Network.writeUInt16(v); end,
+	u32		= function(v) Network.writeUInt32(v); end,
+	i32		= function(v) Network.writeInt32(v); end,
+	str		= function(v) Network.writeString(v); end,
+	fix		= function(v) Network.writeInt32(math.floor(v * 1000 + 0.5)); end,
+};
+
+local readers = {
+	u8		= function() return Network.readUInt8(); end,
+	u16		= function() return Network.readUInt16(); end,
+	u32		= function() return Network.readUInt32(); end,
+	i32		= function() return Network.readInt32(); end,
+	str		= function() return Network.readString(); end,
+	fix		= function() return Network.readInt32() / 1000; end,
+};
+
+local defaults = { u8 = 0, u16 = 0, u32 = 0, i32 = 0, str = "", fix = 0 };
+
+local ranges = {
+	u8		= { 0, 255 },
+	u16		= { 0, 65535 },
+	u32		= { 0, 4294967295 },
+	i32		= { -2147483648, 2147483647 },
+};
+
+--- Writes the fields of a schema from data into the native write buffer.
+function MP_Protocol.writeFields(schema, data)
+	for _, field in ipairs(schema) do
+		local name, kind, subSchema = field[1], field[2], field[3];
+		local value = data[name];
+
+		if kind == "list" then
+			value = value or {};
+			local count = math.min(#value, 255);
+			Network.writeUInt8(count);
+			for i = 1, count do
+				MP_Protocol.writeFields(subSchema, value[i]);
+			end;
+		else
+			if value == nil then
+				value = defaults[kind];
+			end;
+
+			local range = ranges[kind];
+			if range ~= nil then
+				value = math.floor(value);
+				value = math.max(range[1], math.min(range[2], value));
+			end;
+
+			writers[kind](value);
+		end;
+	end;
+end;
+
+--- Reads the fields of a schema from the native read buffer.
+function MP_Protocol.readFields(schema)
+	local data = {};
+
+	for _, field in ipairs(schema) do
+		local name, kind, subSchema = field[1], field[2], field[3];
+
+		if kind == "list" then
+			local count = Network.readUInt8();
+			local list = {};
+			for i = 1, count do
+				list[i] = MP_Protocol.readFields(subSchema);
+			end;
+			data[name] = list;
+		else
+			data[name] = readers[kind]();
+		end;
+	end;
+
+	return data;
+end;
+
+--- Starts a packet: header byte and message type.
+function MP_Protocol.beginPacket(msgType)
+	Network.writeUInt8(MP_Config.PACKET_HEADER, true);
+	Network.writeUInt8(msgType);
+end;
+
+--- Difference of two u16 sequence numbers, -32768..32767.
+function MP_Protocol.seqDiff(a, b)
+	return ((a - b + 32768) % 65536) - 32768;
+end;
+
+function MP_Protocol.getName(msgType)
+	return MP_Protocol.NAMES[msgType] or tostring(msgType);
+end;

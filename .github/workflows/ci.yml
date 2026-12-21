@@ -12,9 +12,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # skip themselves here: the tests on real map data (data/ is not in git) and the
-      # protocol check against the mod (MP_MOD_DIR; the mod is not in this repository)
+      # the tests on real map data skip themselves here (data/ is not in git)
       - run: cargo test --workspace --release
+
+  mods:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install lupa
+      - name: Lua tests
+        run: |
+          status=0
+          for t in mods/SWS2_Multiplayer/tests/test_*.py tests/test_mapexport.py; do
+            echo "::group::$t"
+            python "$t" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
 
   linux-server:
     runs-on: ubuntu-latest

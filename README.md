@@ -1,6 +1,6 @@
-# SubwaySim 2 Multiplayer: server, launcher and relay
+# SubwaySim 2 Multiplayer
 
-The programs of the SubwaySim 2 multiplayer mod. Players run the launcher; a host runs the
+The SubwaySim 2 multiplayer mod with its server, launcher and relay. Players run the launcher; a host runs the
 dedicated server, which owns the world (clock, weather, AI traffic, signals) while each
 game is only a client.
 
@@ -18,20 +18,26 @@ Build: `cargo build --release` (Rust 1.82 or newer). The programs are in `target
 | Path | What |
 |---|---|
 | `mp-proto/`, `mp-server/`, `mp-relay/`, `mp-launcher/` | the Rust workspace |
+| `mods/SWS2_Multiplayer/` | the [game mod](mods/SWS2_Multiplayer/README.md) players install (the client) |
+| `mods/SWS2_MultiplayerServerExport/` | the [export mod](mods/SWS2_MultiplayerServerExport/README.md) that makes the server's data |
 | `tests/` | end-to-end tests in Python: the mod's real Lua client against the Rust programs |
 | `data/` | the maps' server data for local runs and tests; not in git (derived game content) |
 
-The game mods (**SWS2_Multiplayer**, the client, and **SWS2_MultiplayerServerExport**,
-which makes the server's data) are not part of this repository; find them in the
-[SubwaySim2-MP](https://github.com/SubwaySim2-MP) organization. Building and running the server, relay and launcher needs neither.
+The protocol is defined by the mod (`Lua/MP_Protocol.lua`, `Lua/MP_Config.lua`).
+`cargo test` checks the Rust schemas against it, and the end-to-end tests run its Lua
+client. (`MP_MOD_DIR` and `MP_EXPORT_DIR` point the tests at other copies of the mods.)
 
-The protocol is defined by the mod (`Lua/MP_Protocol.lua`, `Lua/MP_Config.lua`). With the
-mod at hand, `cargo test` checks the Rust schemas against it, and the end-to-end tests
-run its Lua client. Point both at the plugin folders:
+### Building the mods
+
+The paks are built in the SubwaySim 2 modding kit, which looks for mods in its
+`Plugins/SubwaySim_Extern` folder. Link them there (PowerShell), so the files stay in this
+repository:
 
 ```
-set MP_MOD_DIR=C:\path\to\Plugins\SubwaySim_Extern\SWS2_Multiplayer
-set MP_EXPORT_DIR=C:\path\to\Plugins\SubwaySim_Extern\SWS2_MultiplayerServerExport
+$kit = "C:\path\to\ModdingKit\Plugins\SubwaySim_Extern"
+foreach ($mod in "SWS2_Multiplayer", "SWS2_MultiplayerServerExport") {
+  New-Item -ItemType Junction -Path "$kit\$mod" -Target "$PWD\mods\$mod"
+}
 ```
 
 ## The server's data
@@ -170,29 +176,30 @@ docker run -d --name mp-server -p 47820:47820/tcp -p 47820:47820/udp \
 
 ## Checks
 
-CI runs `cargo test`. The tests on real map data need
+CI runs `cargo test`, the mod's Lua tests and the map export test. The tests on real map data need
 files that are derived game content and stay out of git: put `MP_Map_<map>.lua` and
 `MP_Data_<map>.lua` (or `.json`) into `data/`, or keep them in `My Games`.
 
 - `cargo test` (`--release`: the traffic tests run much faster): wire format, schemas
-  against the mod's `Lua/MP_Protocol.lua` (with `MP_MOD_DIR`), config, dates, game data, signal speeds, the
+  against the mod's `Lua/MP_Protocol.lua`, config, dates, game data, signal speeds, the
   door and vehicle relay, a map export, and on the real data (skipped without) a
   player's take-over and 40 minutes of traffic per map.
 - `mp-sim --data-dir data --date 2026-12-16 --from 7:00 --hours 1`: the AI
   traffic for an hour; reports overspeed, overlapping trains and problems.
 - `python tests/test_server.py [-v] [--release]` (Python with `pip install lupa`, after
-  `cargo build`; needs Berlin's data and `MP_MOD_DIR`): the mod's Lua client against `mp-server`, directly
+  `cargo build`; needs Berlin's data): the mod's Lua client against `mp-server`, directly
   and through `mp-relay`, and `mp-launcher` without its window. `CARGO_TARGET_DIR` points
   it at a build elsewhere (e.g. while a running program locks `target/`).
 - `python tests/test_livemap.py [-v] [--release]` (as above): the live map's page, login and
   answers.
-- `python tests/test_mapexport.py` (lupa, `MP_MOD_DIR` and `MP_EXPORT_DIR`): the export mod's real scripts on a fake
+- `python tests/test_mapexport.py` (lupa): the export mod's real scripts on a fake
   network; the Rust server loads the result.
 
-The mod's own Lua tests (puppets, doors, vehicle state, signals, menus) are with the mod.
+The mod's own Lua tests (puppets, doors, vehicle state, signals, menus) are in
+`mods/SWS2_Multiplayer/tests/`.
 
 ## License
 
 Copyright (C) 2026 the SubwaySim2-MP contributors.
 
-Licensed under the [GNU Affero General Public License v3.0](LICENSE) or later. You may use, change and share it; if you distribute a changed version, or run a changed server that others connect to, you must publish its source under the same license. SubwaySim 2 and its content belong to their owners and are not covered by this license; the map data the export mod writes is derived game content and is not part of this repository.
+The mods in `mods/` are licensed under the GNU General Public License v3.0 or later (see the `LICENSE` in each folder). Everything else is licensed under the [GNU Affero General Public License v3.0](LICENSE) or later. You may use, change and share it; if you distribute a changed version, or run a changed server that others connect to, you must publish its source under the same license. SubwaySim 2 and its content belong to their owners and are not covered by this license; the map data the export mod writes is derived game content and is not part of this repository.

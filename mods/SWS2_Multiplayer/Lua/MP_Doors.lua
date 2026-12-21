@@ -1,0 +1,290 @@
+--
+--
+-- U-Bahn Sim Berlin
+-- Module MP_Doors.lua
+--
+-- The doors of a train a player drives, as everybody else sees them.
+--
+-- The driver's game runs the doors: the player unlocks a side, passengers (or the player)
+-- open single doors, the doors close by themselves or when the side is locked. Every
+-- 0.1 s the driver's client reads them and, when something changed (else once a second),
+-- sends PLAYER_DOORS; the server passes it on to everyone as TRAIN_DOORS and repeats the
+-- last one every second (lost packets, players who join later).
+--
+-- Every client may have spawned the train from the other end (puppets spawn at the
+-- server's front, which changes when the train reverses), so cars and doors are counted
+-- in a frame both can find on the track:
+--   * cars from the end at `segment`/`distance` (the driver's composition front; the
+--     receiver takes its end nearest to that point)
+--   * sides as seen facing away from that end: bit 0 left, bit 1 right of `unlocked`
+--   * per side the car's doors from front to back (by their place along the train), a
+--     bit each in `left` / `right`: set while the door opens or is open
+--
+-- The receiving puppet unlocks and locks the sides as the driver's train does, and
+-- opens or closes a door when its bit changes (or when the car gets a body): passengers
+-- on the receiving side may still open a door of an unlocked side by themselves.
+--
+--
+-- Author:	divadsn
+-- Date:	19/12/2026
+--
+--
+
+MP_Doors = MP_Doors or {};
+
+MP_Doors.REPEAT_INTERVAL	= 1.0;		-- s: the driver sends its doors at least this often
+MP_Doors.APPLY_INTERVAL		= 0.2;		-- s between applying a received state to a puppet
+MP_Doors.MAX_DOORS			= 16;		-- per car and side (u16 masks)
+
+MP_Doors.stats = MP_Doors.stats or { sent = 0, received = 0, opened = 0, closed = 0, unlocked = 0, locked = 0 };
+
+local LEFT, RIGHT = -1, 1;			-- RVDM_DoorSide
+
+local function hasBit(mask, k)
+	return math.floor((mask or 0) / 2 ^ (k - 1)) % 2 == 1;
+end;
+
+local function sideBit(side)
+	return side == LEFT and 1 or 2;
+end;
+
+local function location(segment, distance)
+	if segment == nil then
+		return nil;
+	end;
+	local ok, loc = pcall(RailwaySystem.getLocation, segment, distance);
+	return ok and loc or nil;
+end;
+
+--- The composition's ends: front (vehicle 1's end) and rear, as track positions.
+local function ends(composition)
+	local fs, fd = composition:getTrainFront(true, true);
+	local rs, rd = composition:getTrainRear(true, true);
+	return fs, fd, rs, rd;
+end;
+
+--- Cars counted from one end (f = 1: the composition's front, -1: its rear). Per car:
+--- vehicle, doorManager, o (the vehicle's orientation in this frame) and per side (LEFT,
+--- RIGHT, facing away from that end) its doors from front to back.
+function MP_Doors.layout(composition, f)
+	local vehicles = composition:getVehicles();
+	local fs, fd, rs, rd = ends(composition);
+	local a, b = location(fs, fd), location(rs, rd);
+	local axis = (a ~= nil and b ~= nil) and (a - b) or nil;	-- along the composition, rear to front
+	local cars = {};
+	for i = 1, #vehicles do
+		local vehicle = vehicles[f > 0 and i or #vehicles + 1 - i];
+		local doorManager = vehicle:getComponent(DoorManager);
+		local car = { vehicle = vehicle, doorManager = doorManager, o = (vehicle:getOrientation() or 1) * f,
+					  sides = { [LEFT] = {}, [RIGHT] = {} } };
+		if doorManager ~= nil then
+			for index, door in ipairs(doorManager.passengerDoors or {}) do
+				local side = (door.side or LEFT) * car.o;
+				local x = index * car.o;		-- without a track position: the car's list order
+				if axis ~= nil then
+					local ok, loc = pcall(door.getExteriorLocation, door);
+					if ok and loc ~= nil then
+						x = Vector3.dotProduct(loc, axis) * f;
+					end;
+				end;
+				table.insert(car.sides[side], { door = door, x = x });
+			end;
+			for _, list in pairs(car.sides) do
+				table.sort(list, function(p, q) return p.x > q.x; end);
+			end;
+		end;
+		cars[i] = car;
+	end;
+	return cars;
+end;
+
+--- whether a door opens or is open (its animation target), as the driver's game has it
+local function doorWantsOpen(door)
+	return (door.animTimeTarget or 0) > 0.5;
+end;
+
+--- The doors of a composition, in the frame of its front: { segment, distance, cars }.
+function MP_Doors.capture(composition)
+	local segment, distance = ends(composition);
+	local out = { segment = segment, distance = distance, cars = {} };
+	for i, car in ipairs(MP_Doors.layout(composition, 1)) do
+		local unlocked, masks = 0, { [LEFT] = 0, [RIGHT] = 0 };
+		local dm = car.doorManager;
+		if dm ~= nil then
+			for _, localSide in ipairs({ LEFT, RIGHT }) do
+				if dm.doorsUnlocked ~= nil and dm.doorsUnlocked[localSide] then
+					unlocked = unlocked + sideBit(localSide * car.o);
+				end;
+			end;
+			for side, list in pairs(car.sides) do
+				for k, entry in ipairs(list) do
+					if k <= MP_Doors.MAX_DOORS and doorWantsOpen(entry.door) then
+						masks[side] = masks[side] + 2 ^ (k - 1);
+					end;
+				end;
+			end;
+		end;
+		out.cars[i] = { unlocked = unlocked, left = masks[LEFT], right = masks[RIGHT] };
+	end;
+	return out;
+end;
+
+local function stateKey(state)
+	local parts = {};
+	for i, car in ipairs(state.cars) do
+		parts[i] = car.unlocked .. ":" .. car.left .. ":" .. car.right;
+	end;
+	return table.concat(parts, ",");
+end;
+
+---------------------------------------------------------------------------------------
+-- the driver's side
+
+--- Sends the doors of the train the player drives when they changed, else every
+--- REPEAT_INTERVAL. `driving` is MP_Takeover's { trainId, composition }.
+function MP_Doors.report(driving, send)
+	local state = MP_Doors.capture(driving.composition);
+	if state.segment == nil then
+		return;
+	end;
+	local key = stateKey(state);
+	local time = MP_Net.now();
+	if key == driving.doorsKey and time - (driving.doorsSentAt or 0) < MP_Doors.REPEAT_INTERVAL then
+		return;
+	end;
+	driving.doorsKey	= key;
+	driving.doorsSentAt	= time;
+	driving.doorsSeq	= ((driving.doorsSeq or 0) + 1) % 65536;
+	send({
+		trainId		= driving.trainId,
+		seq			= driving.doorsSeq,
+		segment		= state.segment,
+		distance	= state.distance,
+		cars		= state.cars,
+	});
+	MP_Doors.stats.sent = MP_Doors.stats.sent + 1;
+end;
+
+---------------------------------------------------------------------------------------
+-- everybody else
+
+--- TRAIN_DOORS: keeps the newest state of a train another player drives.
+function MP_Doors.receive(train, data, myPlayerId)
+	if train == nil or train.driverId == nil or train.driverId == myPlayerId then
+		return;
+	end;
+	local old = train.doorMirror;
+	if old ~= nil then
+		local delta = (data.seq - old.seq) % 65536;
+		if delta == 0 or delta >= 32768 then
+			return;		-- the same or an older state
+		end;
+	end;
+	train.doorMirror = { seq = data.seq, segment = data.segment, distance = data.distance, cars = data.cars,
+						 receivedAt = MP_Net.now() };
+	MP_Doors.stats.received = MP_Doors.stats.received + 1;
+end;
+
+--- Which end of our composition the driver counted from: the one nearest to its point.
+local function frameOf(composition, mirror)
+	local target = location(mirror.segment, mirror.distance);
+	if target == nil then
+		return 1;
+	end;
+	local fs, fd, rs, rd = ends(composition);
+	local a, b = location(fs, fd), location(rs, rd);
+	if a ~= nil and b ~= nil and Vector3.distanceTo(b, target) < Vector3.distanceTo(a, target) then
+		return -1;
+	end;
+	return 1;
+end;
+
+--- The frame of the driver's cars on a puppet (1: counted from our front, -1: from our
+--- rear), or nil while it cannot be told. Found from the newest door state while the
+--- train has not moved far since (else its end may have passed ours), then kept for the
+--- puppet as long as the same player drives: both compositions keep their ends.
+function MP_Doors.frameFor(controller, train)
+	local mirror = train ~= nil and train.doorMirror or nil;
+	if controller.mpFrame ~= nil and controller.mpFrameDriver == train.driverId then
+		return controller.mpFrame;
+	end;
+	if mirror == nil then
+		return nil;
+	end;
+	local composition = controller.trainComposition;
+	local fs, fd, rs, rd = ends(composition);
+	local a, b = location(fs, fd), location(rs, rd);
+	local length = (a ~= nil and b ~= nil) and Vector3.distanceTo(a, b) or 0;
+	local moved = math.abs(train.speed or 0) * (MP_Net.now() - (mirror.receivedAt or 0) + 0.3);
+	if moved > 0.4 * length then
+		return nil;		-- too far since: ask again with a newer state
+	end;
+	controller.mpFrame			= frameOf(composition, mirror);
+	controller.mpFrameDriver	= train.driverId;
+	return controller.mpFrame;
+end;
+
+--- Applies a received state to a puppet (MP_PuppetController). Returns whether any side
+--- is unlocked or any door open.
+function MP_Doors.apply(controller, mirror)
+	local composition = controller.trainComposition;
+	local applied = controller.doorsApplied;
+	if applied == nil then
+		applied = setmetatable({}, { __mode = "k" });		-- door -> the bit last applied
+		controller.doorsApplied = applied;
+	end;
+	local stats = MP_Doors.stats;
+	local any = false;
+	for i, car in ipairs(MP_Doors.layout(composition, frameOf(composition, mirror))) do
+		local m, dm = mirror.cars[i], car.doorManager;
+		if m ~= nil and dm ~= nil then
+			local orientation = car.vehicle:getOrientation() or 1;
+			for _, side in ipairs({ LEFT, RIGHT }) do
+				-- the side: unlocked or locked as on the driver's train
+				local localSide = side * car.o;
+				local want = hasBit(m.unlocked, sideBit(side));
+				local is = (dm.doorsUnlocked ~= nil and dm.doorsUnlocked[localSide])
+					or (dm.doorsToUnlock ~= nil and dm.doorsToUnlock[localSide]) or false;
+				if want and not is then
+					dm:unlockDoors(localSide * orientation);		-- DoorManager sides are the composition's
+					stats.unlocked = stats.unlocked + 1;
+				elseif is and not want then
+					dm:lockDoors(localSide * orientation);
+					stats.locked = stats.locked + 1;
+				end;
+				any = any or want;
+				-- the doors: opened or closed when the driver's changed
+				local mask = side == LEFT and m.left or m.right;
+				for k, entry in ipairs(car.sides[side]) do
+					if k > MP_Doors.MAX_DOORS then
+						break;
+					end;
+					local open = hasBit(mask, k);
+					any = any or open;
+					if applied[entry.door] ~= open then
+						if open then
+							entry.door:openDoor(true);
+							if doorWantsOpen(entry.door) then		-- else not unlocked yet: again next time
+								applied[entry.door] = true;
+								stats.opened = stats.opened + 1;
+							end;
+						else
+							if doorWantsOpen(entry.door) then
+								entry.door:closeDoor();
+								stats.closed = stats.closed + 1;
+							end;
+							applied[entry.door] = false;
+						end;
+					end;
+				end;
+			end;
+		end;
+	end;
+	return any;
+end;
+
+function MP_Doors.getStatusText()
+	local s = MP_Doors.stats;
+	return string.format("doors: sent %d, received %d, unlocked %d, locked %d, opened %d, closed %d",
+		s.sent, s.received, s.unlocked, s.locked, s.opened, s.closed);
+end;

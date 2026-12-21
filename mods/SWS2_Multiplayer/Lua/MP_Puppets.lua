@@ -1,0 +1,891 @@
+--
+--
+-- U-Bahn Sim Berlin
+-- Module MP_Puppets.lua
+--
+-- Shows the server's AI trains in the multiplayer game mode.
+--
+-- Every visible server train becomes a game train ("puppet"): a TrainComposition spawned
+-- without a trip, flagged as AI-controlled, with MP_PuppetController as its AI. The
+-- game moves it along the track by its speed and shows or hides the vehicle bodies by
+-- camera distance, as for its own AI trains. The controller only sets the speed:
+--   * about 5 times a second it looks up the path from the train's front to the
+--     server's front (RailwaySystem.getDistanceBetweenSegments) and sets the switches
+--     along it, so the train takes the server's route
+--   * it follows with the server's speed plus a correction for the gap and never drives
+--     past the server's position (limitDeltaWay)
+--   * it never drives faster than the game allows where it is: the lowest of the
+--     train's own speed limits (track under the whole train, signs, the signal passed
+--     last, the vehicle), as the game's AI and the player keep to them. A red signal's 0
+--     is left out: the server's route may not be set here yet
+--   * when the server's front is at the other end (the train reversed), it drives the
+--     other way; when there is no path, it respawns the train at the server's position
+--
+-- Doors and passengers: when the server's train stops with doors (TRAIN_STOP), the
+-- puppet unlocks the doors on the platform side of every car once it stands there (side
+-- from the platform the game detected the car at); the game then lets seated passengers
+-- get off. On "doors closing" (TRAIN_DEPART) it gives the closing warning, closes the
+-- doors and holds until they are shut, then sets every car's passenger count to the
+-- server's load (cars without a body keep only the number; cars with one get passengers
+-- seated). The server owns the numbers; the people shown are local. A train another
+-- player drives shows that player's doors instead (MP_Doors: sides and single doors).
+--
+-- Destination displays and announcements: the multiplayer mode registers the same
+-- timetables the server runs, so the server names each train's trip by the game's
+-- timetable id (without date prefix) and day. The puppet gets that timetable assigned
+-- (without telling the ControlCenter: no trip, no routes) and drives its displays (PIS)
+-- like the game's AI: the stop it is at, and the next stop once it has left.
+--
+-- The game destroys AI trains that pass a red signal, derail, collide or turn around
+-- without permission. Puppets override these handlers: the server decides where they
+-- may go (its routes may be set here a little later, see MP_Signals).
+--
+--
+-- Author:	divadsn
+-- Date:	17/12/2026
+--
+--
+
+MP_Puppets = MP_Puppets or {};
+
+local MANAGE_INTERVAL	= 0.25;		-- s between spawn/remove checks
+local PATH_INTERVAL		= 0.2;		-- s between path lookups per train
+local HOP_LIMIT			= 12;		-- segments to search for the server's position
+local MAX_FOLLOW		= 400;		-- m: further ahead, respawn at the server's position
+local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove past it)
+local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap
+local MAX_CORRECTION	= 3.0;		-- m/s, slower than the server (catching a train that is behind us)
+local MAX_CATCH_UP		= 1.0;		-- m/s, faster than the server: stays within the signals' limits
+local WALK_SPEED		= 1.3888888888888888;	-- m/s: the driver walks to the other cab (TrainAIController)
+local ACCEL_MAX			= 1.0;		-- m/s2: the server drives with 0.7, a little more to catch up
+local BRAKE				= 0.8;		-- m/s2: braking curve to the server's position (TrainAIController.deceleration)
+local BRAKE_MAX			= 1.3;		-- m/s2: at most, as the server's controller
+local ACCEL_SMOOTHING	= 0.5;		-- s: lastAcceleration (engine sound) as TrainAIController smooths it
+local RETRY_SPAWN		= 2.0;		-- s until a failed spawn is tried again
+local STATE_TIMEOUT		= 3.0;		-- s without a state from the server: stand still
+local DOOR_STOP_GAP		= 3.0;		-- m from the server's position: close enough to open the doors
+local DOOR_UNLOCK_GIVE_UP = 10.0;	-- s trying to find the platform side
+local DOORS_WARNING		= 2.0;		-- s of closing warning (TrainAIController.DOORS_CLOSING_WARNING_TIME)
+local DOORS_CLOSE_MAX	= 10.0;		-- s at most holding for the doors to close
+local PIS_AFTER			= 30;		-- m after departure: displays show the next stop
+local TIMETABLE_RETRY	= 5.0;		-- s until a trip that wasn't found is looked up again
+local INDEX_REBUILD		= 30.0;		-- s between rebuilds of the timetable index
+local LIMIT_WARN_OVER	= 5 / 3.6;	-- m/s the server may drive above the game's limit before it is logged
+local LIMIT_WARN_TIME	= 3.0;		-- s it has to last
+
+MP_Puppets.puppets	= MP_Puppets.puppets or {};		-- trainId -> puppet
+MP_Puppets.retryAt	= MP_Puppets.retryAt or {};		-- trainId -> time
+MP_Puppets.stats	= MP_Puppets.stats or { spawned = 0, failed = 0, respawned = 0, reversed = 0, doorsOpened = 0, tripsAssigned = 0, tripsMissing = 0 };
+MP_Puppets.warned	= MP_Puppets.warned or {};		-- composition name -> true
+
+local function now()
+	return MP_Net.now();
+end;
+
+local function log(text, ...)
+	MP_Net.log("[Puppets] " .. text, ...);
+end;
+
+---------------------------------------------------------------------------------------
+-- controller (the composition's aiController)
+
+MP_PuppetController = MP_PuppetController or {};
+MP_PuppetController.__index = MP_PuppetController;
+
+function MP_PuppetController.new(trainId, composition)
+	local self = setmetatable({}, MP_PuppetController);
+	self.trainId			= trainId;
+	self.trainComposition	= composition;
+	self.direction			= 1;		-- 1: the composition's front leads, -1: its rear
+	self.gap				= 0;		-- m from the leading end to the server's front at the last lookup
+	self.gapAt				= 0;		-- time of the last lookup
+	self.pathTimer			= 0;
+	self.lastSpeed			= 0;
+	self.lastAcceleration	= 0;		-- read by TrainComposition:getCurrentAcceleration()
+	self.needsRespawn		= false;
+	self.doorPhase			= "closed";	-- closed, open, closing
+	self.doorTimer			= 0;
+	self.cabChangeAt		= nil;		-- time the driver reaches the other cab after a reversal
+	-- read by the game like a TrainAIController's (AnnouncementData.getAIStop for the
+	-- vehicles' station announcements, TaskRideAsPassenger, TaskWaitForDeparture)
+	self.timetable			= nil;
+	self.currentStopIndex	= nil;
+	self.currentStop		= nil;
+	self.currentStopPhase	= TAIC_StopPhase ~= nil and TAIC_StopPhase.approaching or 1;
+	return self;
+end;
+
+--- Leading end of the composition when it drives in `direction`, as a position heading
+--- the way it drives.
+function MP_PuppetController:getLeadingEnd(direction)
+	local composition = self.trainComposition;
+	if direction > 0 then
+		return composition:getTrainFront(true, true);
+	end;
+	local segment, distance = composition:getTrainRear(true, true);
+	return RailwaySystem.flipSegment(segment, distance);
+end;
+
+--- Gap from a leading end to the server's front along the track: positive when the
+--- server is ahead, negative when it is a little behind (we drove past it). Also the path
+--- to it, for the switches. nil when it is not near on this heading.
+local function gapTo(segment, distance, state)
+	if segment == nil then
+		return nil;
+	end;
+	local connected, length, segments = RailwaySystem.getDistanceBetweenSegments(segment, distance, state.segment, state.distance, HOP_LIMIT);
+	if connected and length ~= nil and length <= MAX_FOLLOW then
+		return length, segments;
+	end;
+	connected, length = RailwaySystem.getDistanceBetweenSegments(state.segment, state.distance, segment, distance, HOP_LIMIT);
+	if connected and length ~= nil and length <= MAX_BEHIND then
+		return -length, nil;
+	end;
+	return nil;
+end;
+
+local function setSwitches(segments)
+	if segments == nil or #segments < 2 then
+		return;
+	end;
+	RailwaySystem.setSwitchesForPathSegments(segments);
+	RailwaySystem.setSwitchesForPathSegments(CCUtils.flipSegments(segments));
+end;
+
+--- Finds where the server's train is relative to ours: sets direction and gap, sets the
+--- switches on the way. Marks the puppet for a respawn when it can't be found.
+function MP_PuppetController:lookUp(state)
+	local best, bestDirection, bestPath = nil, nil, nil;
+	for _, direction in ipairs({ self.direction, -self.direction }) do
+		local segment, distance = self:getLeadingEnd(direction);
+		local gap, path = gapTo(segment, distance, state);
+		if gap ~= nil and (best == nil or math.abs(gap) < math.abs(best)) then
+			best, bestDirection, bestPath = gap, direction, path;
+		end;
+	end;
+
+	if best == nil then
+		self.needsRespawn = true;
+		return;
+	end;
+
+	if bestDirection ~= self.direction then
+		self:changeEnds(bestDirection);
+	end;
+	setSwitches(bestPath);
+	self.gap	= best;
+	self.gapAt	= now();
+end;
+
+--- The server's train reversed: change ends as the game's AI does at a turnaround
+--- (TrainAIController.updateDeactivateCab / updateWalkToOtherCab): the cab in front is
+--- switched off (its driver figure goes), the driver walks through the train, and the cab
+--- at the other end is switched on (driver figure, lights, displays, announcements). The
+--- server reverses its trains early in the dwell and leaves them the same time to walk.
+function MP_PuppetController:changeEnds(direction)
+	local composition = self.trainComposition;
+	local activeCab = composition:getActiveCab();
+	local walk = composition:getLength() or 0;
+	local newCab = composition:getCabForDirection(direction);
+	if activeCab ~= nil then
+		if newCab ~= nil and not composition.isVirtual then
+			local ok, distance = pcall(function()
+				return (activeCab:getTransform().location - newCab:getTransform().location):magnitude();
+			end);
+			if ok and type(distance) == "number" then
+				walk = distance;
+			end;
+		end;
+		composition:deactivateCab(activeCab);
+	end;
+	self.direction = direction;
+	composition:setActiveDirection(direction);		-- the leading end, for signals and lights
+	-- a train without an active cab (no trip yet) gets one with its timetable
+	self.cabChangeAt = activeCab ~= nil and newCab ~= nil and now() + walk / WALK_SPEED or nil;
+	MP_Puppets.stats.reversed = MP_Puppets.stats.reversed + 1;
+end;
+
+--- Switches the cab at the leading end on once the driver got there, or at once when the
+--- train starts to move (the server did not wait).
+function MP_PuppetController:updateCab(serverSpeed)
+	if self.cabChangeAt == nil or (now() < self.cabChangeAt and serverSpeed < 0.1) then
+		return;
+	end;
+	self.cabChangeAt = nil;
+	local composition = self.trainComposition;
+	if composition:getActiveCab() ~= nil then
+		return;
+	end;
+	local cab = composition:getCabForDirection(self.direction);
+	if cab ~= nil then
+		composition:activateCab(cab);
+	end;
+	if composition:getActiveDirection() ~= self.direction then
+		composition:setActiveDirection(self.direction);	-- the cab's reverser may say otherwise
+	end;
+end;
+
+function MP_PuppetController:update(dt)
+	local ok, err = pcall(self.drive, self, dt);
+	if not ok then
+		log("Error driving train %d: %s", self.trainId, tostring(err));
+		self.trainComposition:setCurrentSpeed(0);
+		self.needsRespawn = true;
+	end;
+end;
+
+--- lastAcceleration drives the engine sound (AudioManager) and getCurrentAcceleration:
+--- smoothed as TrainAIController does (timeLerp over 0.5 s).
+function MP_PuppetController:setAcceleration(acceleration, dt)
+	local coeff = math.min(math.max(4 * dt / ACCEL_SMOOTHING, 0), 1);
+	self.lastAcceleration = self.lastAcceleration + (acceleration - self.lastAcceleration) * coeff;
+end;
+
+function MP_PuppetController:drive(dt)
+	local composition = self.trainComposition;
+	local state = MP_World.trains[self.trainId];
+	if state == nil or state.segment == nil or self.needsRespawn or now() - (state.updatedAt or 0) > STATE_TIMEOUT then
+		composition:setCurrentSpeed(0);
+		return;
+	end;
+
+	self.pathTimer = self.pathTimer - dt;
+	if self.pathTimer <= 0 or state.updatedAt ~= self.lastStateAt then
+		self.pathTimer		= PATH_INTERVAL;
+		self.lastStateAt	= state.updatedAt;
+		self:lookUp(state);
+		if self.needsRespawn then
+			composition:setCurrentSpeed(0);
+			return;
+		end;
+	else
+		self.gap = self.gap - math.abs(self.lastSpeed) * dt;		-- driven since the lookup
+	end;
+
+	self:updateTimetable(state, dt);
+	self:updateStopInfo(state);
+
+	if self:updateDoors(state, dt) then
+		composition:setCurrentSpeed(0);		-- doors still closing
+		composition:limitDeltaWay(0);
+		self.lastSpeed = 0;
+		self:setAcceleration(0, dt);
+		return;
+	end;
+
+	-- where the server's train is now: it moved on since its last state
+	local serverSpeed	= math.max(state.speed or 0, 0);
+	self:updateCab(serverSpeed);
+	local target		= self.gap + serverSpeed * math.max(now() - state.updatedAt, 0);
+	-- the server keeps to the signals' limits; catching up adds only a little on top
+	-- (more only to close up to a train that is (almost) standing)
+	local catchUp		= serverSpeed < 2 and MAX_CORRECTION or MAX_CATCH_UP;
+	local speed			= serverSpeed + math.max(-MAX_CORRECTION, math.min(catchUp, GAIN * target));
+	-- brake for the server's position as the game's AI brakes for a stop: when the server's
+	-- train stops, so does the puppet, smoothly
+	speed = math.min(speed, math.sqrt(serverSpeed * serverSpeed + 2 * BRAKE * math.max(target - 0.3, 0)));
+	-- no jumps when a new state comes in: limited acceleration and braking
+	local maxDt = math.max(dt, 1e-3);
+	speed = math.max(self.lastSpeed - BRAKE_MAX * maxDt, math.min(self.lastSpeed + ACCEL_MAX * maxDt, speed));
+	if target <= 0.05 and serverSpeed < 0.1 then
+		speed = 0;		-- at the server's standing train (moving: limitDeltaWay keeps us behind it)
+	end;
+	speed = math.max(speed, 0);
+	-- the game's own speed limit here: never above it (the server keeps to the same limits;
+	-- following it a little behind or catching up must not push us over them)
+	local limit = self:getLocalSpeedLimit();
+	if limit ~= nil then
+		speed = math.min(speed, limit);
+		self:checkLimit(serverSpeed, limit, dt);
+	end;
+
+	self:setAcceleration((speed - self.lastSpeed) / maxDt, dt);
+	self.lastSpeed			= speed;
+	composition:setCurrentSpeed(self.direction * speed);
+	composition:limitDeltaWay(self.direction * math.max(target, 0));
+end;
+
+--- m/s: the lowest of the train's speed limits the game keeps (TrainComposition.speedLimits,
+--- km/h by SpeedLimitType), or nil. 0 (the last signal passed showed stop: its route from
+--- the server is not set locally yet) does not count, nor does the track's limit of a train
+--- without bodies: the game only keeps that one up to date for trains with bodies
+--- (TrainComposition.updateLocation).
+function MP_PuppetController:getLocalSpeedLimit()
+	local limits = self.trainComposition.speedLimits;
+	if type(limits) ~= "table" then
+		return nil;
+	end;
+	local stale = self.trainComposition.isVirtual and SpeedLimitType ~= nil and SpeedLimitType.TrackElement or nil;
+	local lowest = nil;
+	for limitType, limit in pairs(limits) do
+		if limitType ~= stale and type(limit) == "number" and limit > 0 and limit < 999 and (lowest == nil or limit < lowest) then
+			lowest = limit;
+		end;
+	end;
+	return lowest ~= nil and lowest / 3.6 or nil;
+end;
+
+--- Logs (once per train and limit) when the server's train runs clearly faster than the
+--- game allows here: the server's and the game's limits disagree.
+function MP_PuppetController:checkLimit(serverSpeed, limit, dt)
+	if serverSpeed <= limit + LIMIT_WARN_OVER then
+		self.overLimitTime = 0;
+		return;
+	end;
+	self.overLimitTime = (self.overLimitTime or 0) + dt;
+	local kmh = math.floor(limit * 3.6 + 0.5);
+	if self.overLimitTime >= LIMIT_WARN_TIME and self.warnedLimit ~= kmh then
+		self.warnedLimit = kmh;
+		local ok, segment, distance = pcall(self.trainComposition.getTrainFront, self.trainComposition, true, true);
+		log("Train %d: the game allows %d km/h here, the server drives %d km/h (segment %s, %.0f m; %s)",
+			self.trainId, kmh, math.floor(serverSpeed * 3.6 + 0.5), tostring(ok and segment or "?"), ok and tonumber(distance) or 0,
+			self:describeLimits());
+	end;
+end;
+
+--- The limits checkLimit's message is about: every kind the game keeps for this train, and
+--- the signal it passed last.
+function MP_PuppetController:describeLimits()
+	local parts = {};
+	for name, limitType in pairs(SpeedLimitType or {}) do
+		local limit = self.trainComposition.speedLimits[limitType];
+		if type(limit) == "number" and limit < 999 then
+			table.insert(parts, string.format("%s %.0f", tostring(name), limit));
+		end;
+	end;
+	table.sort(parts);
+	local passed = MP_Signals ~= nil and MP_Signals.passed ~= nil and MP_Signals.passed[self.trainId] or nil;
+	return string.format("%s; last signal %s", table.concat(parts, ", "), tostring(passed));
+end;
+
+---------------------------------------------------------------------------------------
+-- timetable and displays
+
+--- The game's timetable for a server trip, or nil. The index maps the game's timetable
+--- ids (date prefix included) to timetables; rebuilt when the ControlCenter's list changes.
+function MP_Puppets:findTimetable(tripKey, tripDay)
+	if tripKey == nil or tripKey == "" or g_controlCenter == nil then
+		return nil;
+	end;
+	local timetables = g_controlCenter:getTimetables() or {};
+	local time = now();
+	if self.timetableIndex == nil or self.indexSource ~= timetables or time > (self.indexBuiltAt or 0) + INDEX_REBUILD then
+		self.timetableIndex	= {};
+		self.indexSource	= timetables;
+		self.indexBuiltAt	= time;
+		for _, timetable in pairs(timetables) do
+			local ok, id = pcall(timetable.getLatestUniqueId, timetable);
+			if ok and id ~= nil and id ~= "" then
+				self.timetableIndex[id] = timetable;
+			end;
+		end;
+	end;
+	return self.timetableIndex[os.date("!%y-%m-%d_", (tripDay or 0) * 86400) .. tripKey];
+end;
+
+--- Shows the stop with the game's index stopIndex on the displays. Announced only when
+--- `announce` is set, as the game's AI does when the displays move on after a stop
+--- (TrainAIController.updatePISStop: never for the first stop).
+function MP_PuppetController:showStop(stopIndex, announce)
+	local timetable = self.trainComposition.timetable;
+	if timetable == nil or self.timetablePIS == nil or stopIndex == nil or stopIndex < 1 then
+		return;
+	end;
+	stopIndex = math.min(stopIndex, timetable:getNumStops());
+	self.pisStop = stopIndex;
+	local indexPIS = timetable:getStopIndexPIS(stopIndex);
+	if indexPIS ~= self.shownPIS then
+		self.shownPIS = indexPIS;
+		self.trainComposition:onPISInfoUpdated(self.timetablePIS, indexPIS, not announce or indexPIS < 2);
+	end;
+end;
+
+--- Assigns the server train's trip and keeps the displays on its stops.
+function MP_PuppetController:updateTimetable(state, dt)
+	local composition = self.trainComposition;
+	if state.tripKey ~= self.tripKey or state.tripDay ~= self.tripDay then
+		if now() < (self.timetableRetryAt or 0) then
+			return;
+		end;
+		local timetable = MP_Puppets:findTimetable(state.tripKey, state.tripDay);
+		if timetable == nil then
+			self.timetableRetryAt = now() + TIMETABLE_RETRY;
+			if state.tripKey ~= nil and state.tripKey ~= "" and state.tripKey ~= self.missingKey then
+				self.missingKey = state.tripKey;
+				MP_Puppets.stats.tripsMissing = MP_Puppets.stats.tripsMissing + 1;
+			end;
+			return;
+		end;
+		self.tripKey, self.tripDay = state.tripKey, state.tripDay;
+		self.atStop, self.departedFrom, self.pisStop, self.shownPIS = nil, nil, nil, nil;
+		composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
+		composition:assignTimetable(timetable, false, math.max(state.stopIndex or 1, 1), true);
+		MP_Puppets.stats.tripsAssigned = MP_Puppets.stats.tripsAssigned + 1;
+	end;
+
+	-- As the game's AI: the displays move on to the next stop 30 m after the train left a
+	-- stop, and that is when the next stop is announced. Arriving changes nothing, unless
+	-- the displays are behind (then silently).
+	if composition.timetable == nil or self.tripKey == nil then
+		return;
+	end;
+	if state.atStop ~= nil and state.atStop > 0 and state.atStop ~= self.atStop then
+		self.atStop			= state.atStop;
+		self.departedFrom	= state.atStop;
+		self.sinceDeparture	= 0;
+		if self.pisStop == nil or self.pisStop < state.atStop then
+			self:showStop(state.atStop, false);
+		end;
+	end;
+	if self.departedFrom ~= nil and self.doorPhase == "closed" then
+		self.sinceDeparture = self.sinceDeparture + math.abs(self.lastSpeed) * dt;
+		if self.sinceDeparture > PIS_AFTER then
+			local nextStop = self.departedFrom + 1;
+			self.departedFrom = nil;
+			if (self.pisStop or 0) < nextStop and nextStop <= composition.timetable:getNumStops() then
+				self:showStop(nextStop, true);
+			end;
+		end;
+	end;
+end;
+
+--- Keeps timetable, currentStopIndex, currentStop and currentStopPhase as a
+--- TrainAIController would have them. The vehicles' announcement systems read them
+--- (AnnouncementData.getAIStop: the station announcement when the doors open, the
+--- terminus announcement at the last stop); without them the puppets stayed silent.
+function MP_PuppetController:updateStopInfo(state)
+	local timetable = self.tripKey ~= nil and self.trainComposition.timetable or nil;
+	self.timetable = timetable;
+	if timetable == nil then
+		self.currentStopIndex, self.currentStop = nil, nil;
+		self.currentStopPhase = TAIC_StopPhase ~= nil and TAIC_StopPhase.approaching or 1;
+		return;
+	end;
+	local numStops = timetable:getNumStops();
+	local index = math.max(state.stopIndex or 1, 1);
+	-- the game's AI heads for the next stop once its doors are shut
+	if state.departed and self.doorPhase == "closed" and index < numStops then
+		index = index + 1;
+	end;
+	index = math.min(index, numStops);
+	self.currentStopIndex = index;
+	self.currentStop = timetable:getStop(index);
+
+	local phases = TAIC_StopPhase or { approaching = 1, waitingForDeparture = 7, closingDoors = 8 };
+	if self.doorPhase == "closing" then
+		self.currentStopPhase = phases.closingDoors;
+	elseif self.doorPhase == "open" or (not state.departed and state.atStop == state.stopIndex and math.abs(self.lastSpeed) < 0.1) then
+		self.currentStopPhase = phases.waitingForDeparture;
+	else
+		self.currentStopPhase = phases.approaching;
+	end;
+end;
+
+---------------------------------------------------------------------------------------
+-- doors and passengers
+
+local function foreachDoorManager(composition, func)
+	composition:foreachVehicle(function(vehicle)
+		local doorManager = vehicle:getComponent(DoorManager);
+		if doorManager ~= nil then
+			func(vehicle, doorManager);
+		end;
+	end);
+end;
+
+--- Unlocks the doors on the platform side of every car standing at a platform.
+---@return boolean any car found at a platform
+function MP_PuppetController:unlockDoors(state)
+	local any = false;
+	foreachDoorManager(self.trainComposition, function(vehicle, doorManager)
+		local _, platform = vehicle:getCurrentStation();
+		if type(platform) ~= "table" or platform.platformSide == nil or platform.vehicles == nil then
+			return;
+		end;
+		local direction = platform.vehicles[vehicle];
+		if direction == nil then
+			return;
+		end;
+		doorManager:unlockDoors(platform.platformSide * (direction == 1 and 1 or -1));
+		if (state.load or 0) == 0 then
+			doorManager:allPassengersLeave();		-- the trip ends here
+		end;
+		any = true;
+	end);
+	return any;
+end;
+
+--- Seats passengers in free seats of a car with a body, as the game does when the body
+--- is created (RailVehicle:onBodyCreated).
+local function seatPassengers(vehicle, count)
+	if vehicle.seats == nil or count <= 0 or g_passengerStationManager == nil then
+		return;
+	end;
+	local taken = vehicle.passengersBySeat or {};
+	local free = {};
+	for _, seat in ipairs(vehicle.seats) do
+		if taken[seat] == nil then
+			table.insert(free, seat);
+		end;
+	end;
+	for i = #free, 2, -1 do
+		local j = math.random(1, i);
+		free[i], free[j] = free[j], free[i];
+	end;
+	for i = 1, math.min(count, #free) do
+		local seat = free[i];
+		local transform;
+		if seat.instanceIndex == nil then
+			transform = SkeletalMeshComponent.getSocketTransform(seat.meshId, seat.socketName);
+		else
+			transform = StaticMeshComponent.getInstanceSocketTransform(seat.meshId, seat.socketName, seat.instanceIndex);
+		end;
+		local passenger = transform ~= nil and g_passengerStationManager:borrowAgent(true) or nil;
+		if passenger == nil then
+			return;
+		end;
+		Actor.setTransform(passenger, transform);
+		passenger:enterState(PAStateSitting:new(passenger, vehicle, seat));
+	end;
+end;
+
+--- Sets the passenger count of every car to the server's load.
+function MP_PuppetController:applyLoad(load)
+	if load == nil then
+		return;
+	end;
+	self.trainComposition:foreachVehicle(function(vehicle)
+		local target = math.floor((vehicle.maxPassengerCount or 0) * load / 100 + 0.5);
+		local delta = target - (vehicle.passengerCount or 0);
+		if delta == 0 then
+			return;
+		end;
+		if vehicle.isVirtual then
+			vehicle:boardPassengersVirtual(delta);
+		elseif delta > 0 then
+			seatPassengers(vehicle, delta);
+		end;		-- too many on a car with a body: they get off at the next stops
+	end);
+end;
+
+--- Door handling at stops.
+---@return boolean hold the train is not ready to move (doors closing)
+function MP_PuppetController:updateDoors(state, dt)
+	if state.driverId ~= nil and state.doorMirror ~= nil then
+		return self:mirrorDoors(state, dt);
+	end;
+	if state.doors == "open" then
+		if self.doorPhase == "closed" then
+			if math.abs(self.lastSpeed) > 0.05 or math.abs(self.gap) > DOOR_STOP_GAP then
+				return false;		-- not there yet
+			end;
+			self.doorTimer = self.doorTimer + dt;
+			if self:unlockDoors(state) or self.doorTimer > DOOR_UNLOCK_GIVE_UP then
+				self.doorPhase	= "open";
+				self.doorTimer	= 0;
+				MP_Puppets.stats.doorsOpened = MP_Puppets.stats.doorsOpened + 1;
+			end;
+		end;
+		return false;
+	end;
+
+	if self.doorPhase == "open" then
+		self.doorPhase		= "closing";
+		self.doorTimer		= 0;
+		self.closeTimer		= DOORS_WARNING;
+		self.trainComposition:callEvent("onAIDoorsClosingSoon");
+	end;
+
+	if self.doorPhase == "closing" then
+		self.doorTimer	= self.doorTimer + dt;
+		self.closeTimer	= self.closeTimer - dt;
+		if self.closeTimer <= 0 then
+			self.closeTimer = 1;
+			foreachDoorManager(self.trainComposition, function(vehicle, doorManager)
+				doorManager:closeDoors();
+			end);
+		end;
+		local closed = self.doorTimer > DOORS_WARNING and self.trainComposition:allDoorsClosed();
+		if not closed and self.doorTimer < DOORS_CLOSE_MAX then
+			return true;
+		end;
+		self.doorPhase = "closed";
+		self.doorTimer = 0;
+		self:applyLoad(state.load);
+	end;
+
+	if state.doors == "closed" then
+		self.doorTimer = 0;
+	end;
+	return false;
+end;
+
+--- Another player drives the train: its doors as on the driver's train (MP_Doors).
+--- Never holds the train: it moves when the driver's does.
+function MP_PuppetController:mirrorDoors(state, dt)
+	self.mirrorTimer = (self.mirrorTimer or 0) - dt;
+	if self.mirrorTimer > 0 and self.mirrorSeq == state.doorMirror.seq then
+		return false;
+	end;
+	self.mirrorTimer	= MP_Doors.APPLY_INTERVAL;
+	self.mirrorSeq		= state.doorMirror.seq;
+	local ok, open = pcall(MP_Doors.apply, self, state.doorMirror);
+	if not ok then
+		if not self.mirrorWarned then
+			self.mirrorWarned = true;
+			log("Train %d: cannot apply the driver's doors: %s", self.trainId, tostring(open));
+		end;
+		return false;
+	end;
+	-- for the server's door handling once the AI drives again, and the load after a stop
+	if open then
+		self.doorPhase = "open";
+	elseif self.doorPhase == "open" then
+		self.doorPhase = "closed";
+		self:applyLoad(state.load);
+	end;
+	self.doorTimer = 0;
+	return false;
+end;
+
+--- Cab doors, cab and train interactions: only where the train may be taken over.
+function MP_PuppetController:allowUserInteractions()
+	return MP_Takeover ~= nil and MP_Takeover.canTakeOver(self.trainId);
+end;
+
+--- Called by the composition when a timetable is assigned (TrainComposition:onTimetableStarted).
+function MP_PuppetController:onTimetableChanged(timetable, stopIndex)
+	self.timetablePIS = timetable ~= nil and timetable:getTimetablePIS() or nil;
+	self.shownPIS = nil;
+	local composition = self.trainComposition;
+	if timetable ~= nil and composition:getActiveCab() == nil then
+		local cab = composition:getCabForDirection(composition:getActiveDirection());
+		if cab ~= nil then
+			composition:activateCab(cab);		-- lights and displays, as the game's AI does
+		end;
+	end;
+	self.pisStop = nil;
+	self:showStop(stopIndex or 1, false);		-- a train appearing doesn't announce
+end;
+
+function MP_PuppetController:onTimetableCompleted()
+end;
+
+function MP_PuppetController:onDestroy()
+end;
+
+---------------------------------------------------------------------------------------
+-- puppets
+
+local function overrideHandlers(composition, controller)
+	-- the server decides where its trains go: no local despawning
+	composition.onPassedStopSignal = function()
+	end;
+	composition.onIllegalTurnaroundDetected = function()
+	end;
+	composition.onCollided = function()
+	end;
+	composition.onDerailed = function()
+		controller.needsRespawn = true;
+	end;
+end;
+
+--- Spawns the game train for a server train at its position.
+---@return boolean spawned
+function MP_Puppets:spawn(train)
+	if train.composition == nil or train.composition == "" then
+		return false;
+	end;
+	if RailwaySystem.getSegmentLength(train.segment) == nil then
+		return false;
+	end;
+
+	local ok, composition = pcall(g_controlCenter.spawnTrainComposition, g_controlCenter, train.composition, train.segment, train.distance, nil, true, true);
+	-- a repaint the server picked but this game does not have: the composition the
+	-- timetable asked for
+	local base = train.baseComposition;
+	if (not ok or composition == nil) and base ~= nil and base ~= "" and base ~= train.composition then
+		if not self.warned[train.composition] then
+			self.warned[train.composition] = true;
+			log("Repaint %s not available (%s): using %s", train.composition, tostring(ok and "not found" or composition), base);
+		end;
+		ok, composition = pcall(g_controlCenter.spawnTrainComposition, g_controlCenter, base, train.segment, train.distance, nil, true, true);
+	end;
+	if not ok or composition == nil then
+		if not ok and not self.warned[train.composition] then
+			self.warned[train.composition] = true;
+			log("Cannot spawn composition %s: %s", train.composition, tostring(composition));
+		end;
+		self.stats.failed = self.stats.failed + 1;
+		return false;
+	end;
+
+	local controller = MP_PuppetController.new(train.id, composition);
+	controller.lastSpeed = math.max(train.speed or 0, 0);		-- (re)spawned on a moving train: keep up
+	composition.aiController = controller;		-- set first: no TrainAIController is created
+	composition:setIsAIControlled(true, true);
+	composition.mpTrainId = train.id;
+	overrideHandlers(composition, controller);
+
+	self.puppets[train.id] = { id = train.id, composition = composition, controller = controller };
+	controller:applyLoad(train.load);		-- still without bodies: only numbers
+	self.stats.spawned = self.stats.spawned + 1;
+	return true;
+end;
+
+--- The player takes the train over (MP_Takeover): the controller lets go and the game's
+--- own handlers for a player's train apply again (red signal, collision, derailing).
+function MP_Puppets:release(trainId)
+	local puppet = self.puppets[trainId];
+	if puppet == nil then
+		return;
+	end;
+	puppet.driven = true;
+	local composition = puppet.composition;
+	composition.onPassedStopSignal, composition.onIllegalTurnaroundDetected = nil, nil;
+	composition.onCollided, composition.onDerailed = nil, nil;
+end;
+
+--- The player handed the train back: a new controller follows the server again.
+function MP_Puppets:adopt(trainId)
+	local puppet = self.puppets[trainId];
+	if puppet == nil or puppet.composition.killPending then
+		return;
+	end;
+	local composition = puppet.composition;
+	local controller = MP_PuppetController.new(trainId, composition);
+	controller.lastSpeed = composition:getCurrentSpeed(true);
+	composition.aiController = controller;			-- set first: no TrainAIController is created
+	composition:setIsAIControlled(true, true);
+	if composition.aiController ~= controller then	-- was still AI-controlled
+		composition.aiController = controller;
+	end;
+	overrideHandlers(composition, controller);
+	puppet.controller = controller;
+	puppet.driven = false;
+end;
+
+function MP_Puppets:remove(trainId)
+	local puppet = self.puppets[trainId];
+	self.puppets[trainId] = nil;
+	if puppet ~= nil and MP_Signals ~= nil then
+		MP_Signals:onPuppetGone(trainId);		-- no route may keep watching a destroyed train
+	end;
+	if puppet ~= nil and not puppet.composition.killPending then
+		pcall(puppet.composition.destroy, puppet.composition, true);
+	end;
+end;
+
+function MP_Puppets:removeAll()
+	for id in pairs(self.puppets) do
+		self:remove(id);
+	end;
+	self.retryAt = {};
+end;
+
+function MP_Puppets.isActive()
+	local scenario = g_scenario;
+	return MP_GameMode.isMultiplayerScenario(scenario) and not scenario.isLoading and scenario.hasGameStarted
+		and g_controlCenter ~= nil and RailwaySystem ~= nil and RailwaySystem.isRailwaySystemPresent();
+end;
+
+function MP_Puppets:manage()
+	local time = now();
+
+	for id, puppet in pairs(self.puppets) do
+		local train = MP_World.trains[id];
+		if puppet.driven then
+			-- the player drives it: hands off (gone on the server: MP_Takeover ends the drive)
+			if train == nil and not MP_Takeover.isDriving(id) then
+				self:remove(id);
+			end;
+		elseif train == nil or train.hidden then
+			self:remove(id);
+		elseif puppet.composition.killPending or puppet.controller.needsRespawn then
+			self:remove(id);
+			self.stats.respawned = self.stats.respawned + 1;
+		end;
+	end;
+
+	for id, train in pairs(MP_World.trains) do
+		if self.puppets[id] == nil and not train.hidden and train.segment ~= nil
+			and time - (train.updatedAt or 0) < STATE_TIMEOUT and (self.retryAt[id] or 0) <= time then
+			if not self:spawn(train) then
+				self.retryAt[id] = time + RETRY_SPAWN;
+			end;
+		end;
+	end;
+end;
+
+function MP_Puppets:updateNoPause(dt)
+	if not MP_Puppets.isActive() then
+		if next(self.puppets) ~= nil then
+			self:removeAll();
+		end;
+		return;
+	end;
+
+	self.manageTimer = (self.manageTimer or 0) - dt;
+	if self.manageTimer > 0 then
+		return;
+	end;
+	self.manageTimer = MANAGE_INTERVAL;
+
+	local ok, err = pcall(self.manage, self);
+	if not ok then
+		log("Error: %s", tostring(err));
+	end;
+end;
+
+--- Debug: puts the player next to the front of the next server train (by id).
+function MP_Puppets:teleportToNext()
+	if not MP_Puppets.isActive() or g_scenario.freePlay == nil then
+		return false;
+	end;
+	local ids = {};
+	for id in pairs(self.puppets) do
+		table.insert(ids, id);
+	end;
+	table.sort(ids);
+	if #ids == 0 then
+		return false;
+	end;
+	local nextId = ids[1];
+	for _, id in ipairs(ids) do
+		if id > (self.lastTeleportId or -1) then
+			nextId = id;
+			break;
+		end;
+	end;
+	self.lastTeleportId = nextId;
+
+	local composition = self.puppets[nextId].composition;
+	local segment, distance = composition:getTrainFront(false, true);
+	local location, forward = RailwaySystem.getLocation(segment, distance);
+	if location == nil then
+		return false;
+	end;
+	local side = Vector3:new(-forward.y, forward.x, 0);		-- to the left of the train, 4 m away, looking at it
+	local spot = Vector3:new(location.x + 4 * side.x, location.y + 4 * side.y, location.z + 1.5);
+	local yaw = math.deg(math.atan2(-side.y, -side.x));
+	g_scenario.freePlay:_teleportCharacter(Transform:new(spot, Vector3:new(0, 0, yaw)));
+
+	local train = MP_World.trains[nextId];
+	MP_Session.notify("At server train %d: %s", nextId, train ~= nil and train.service or "?");
+	return true;
+end;
+
+function MP_Puppets:getStatusText()
+	local count, visible = 0, 0;
+	for _, puppet in pairs(self.puppets) do
+		count = count + 1;
+		if not puppet.composition.isVirtual then
+			visible = visible + 1;
+		end;
+	end;
+	local s = self.stats;
+	return string.format("puppets %d (%d with bodies), spawned %d, failed %d, respawned %d, reversed %d, doors opened %d, trips assigned %d, not found %d",
+		count, visible, s.spawned, s.failed, s.respawned, s.reversed, s.doorsOpened, s.tripsAssigned, s.tripsMissing);
+end;
+
+MP_Gate.addListener(MP_Puppets);

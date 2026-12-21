@@ -1,0 +1,437 @@
+"""Test of the vehicle state sync of player trains (Lua/MP_Vehicle.lua).
+
+One physical train of three cars, as in test_doors: the driver's composition A spawned
+from the east end, another player's puppet B from the west end (cars in the other order,
+each the other way round in it), 8 m behind. B's middle car is a mirrored one (it faces
+the other way physically too, as a car of the same type the other way round would).
+Lights, horn, cab doors, destination displays, cab switches, buttons, levers and gauges
+model the game's (LightManager, AudioManager, VehicleCabDoor, PIS, InteractableSwitch,
+InteractableButton, AnalogInputDevice, AnalogGauge). Everything the driver does must
+show on the same physical things of B, through the wire and a model of the server's
+relay (the Rust server's own is tested in world/relay.rs and tests/test_server.py), which
+passes on only what player 9 can see (INTEREST): outside when near, the cabs only when
+the camera is close. Also: announcements go to B (its own stay silent), the AI's light
+handling cannot undo the driver's lights, and after the hand-back the AI's are back.
+
+  pip install lupa
+  python tests/test_vehicle.py
+"""
+import os
+import sys
+
+from lupa import luajit21 as lj
+
+import codec as P
+from codec import LUA_DIR
+
+STUBS = r'''
+clock = 0
+MP_Net = { now = function() return clock end, log = function(...) print(string.format(...)) end }
+interestSent = {}
+function MP_Net:sendReliable(connection, t, data) table.insert(interestSent, data) end
+MP_Msg = { INTEREST = 57 }
+MP_Session = { state = "connected", server = { playerId = 9, connection = "server" } }
+EventManager = { addModListener = function() end }
+MP_Gate = { addListener = function() end }
+
+Vector3 = {}
+Vector3.__index = Vector3
+Vector3.__sub = function(a, b) return Vector3.new(a.x - b.x, a.y - b.y, a.z - b.z) end
+function Vector3.new(x, y, z) return setmetatable({ x = x, y = y, z = z }, Vector3) end
+function Vector3.dotProduct(a, b) return a.x * b.x + a.y * b.y + a.z * b.z end
+function Vector3.distanceTo(a, b) local d = a - b return math.sqrt(Vector3.dotProduct(d, d)) end
+TRACK = 2000
+RailwaySystem = {
+  getLocation = function(s, d)
+    if s == 1 then return Vector3.new(d, 0, 0) elseif s == 2 then return Vector3.new(TRACK - d, 0, 0) end
+  end,
+}
+
+timeLerp = function(a, b, t, dt) return b end
+Transform = { lerp = function(a, b, t) return t end }
+AnimInstance = { setBoneTransform = function(anim, bone, tr) anim[bone] = tr end }
+Utils = { setMaterialParameterNumber = function(mat, slots, v) mat.value = v end }
+sounds = 0
+GameplayStatics = { playSound2D = function() sounds = sounds + 1 end }
+
+-- the game's classes (Essentials/Class.lua): instances look methods up in the class
+function Class(name)
+  local c = {}
+  c._mt = { __index = c }
+  c.inheritsFrom = function(self, other) return getmetatable(self) == other._mt end
+  return c
+end
+function new(class, t) return setmetatable(t or {}, class._mt) end
+
+LightManager = Class("LightManager")
+function LightManager:setHeadLightState(direction, state, dim, index)
+  for n, h in ipairs(self.headLights) do
+    if h.direction == direction and (index == nil or index == n) then h.state = state; h.dimValue = dim or 1 end
+  end
+end
+function LightManager:_setLight(light, isOn, dim) light.isOn = isOn; light.dimValue = (dim or 1) * (isOn and 1 or 0) end
+function LightManager:setInteriorLightState(s) self.interiorLightState = s end
+-- the AI's head and tail lights (on direction and cab changes)
+function LightManager:_updateHeadTailLights(force)
+  self.aiUpdates = (self.aiUpdates or 0) + 1
+  for _, h in ipairs(self.headLights) do h.state = 1; h.dimValue = 1 end
+  for _, t in ipairs(self.tailLights) do self:_setLight(t, false) end
+end
+
+AudioManager = Class("AudioManager")
+function AudioManager:setHornState(on)
+  local h = self.audioHorn[1]
+  if on then h.isActive = true; h.wasReleased = false else h.wasReleased = true end
+end
+
+DoorManager = Class("DoorManager")
+CabDoor = Class("VehicleCabDoor")
+function CabDoor:evaluateInteraction()
+  self.doorStateIndex = self.doorStateIndex % #self.cabAnimSequences + 1
+  GameplayStatics.playSound2D()
+  return self.doorStateIndex
+end
+
+PIS = Class("PIS")
+function PIS:setDestination(d, line, text) self.destinationData = { d, line or "", text or "" } end
+function PIS:enqueueAnnouncement(a, skipQueue) table.insert(self.played, { paths = table.concat(a.audioPaths, "|"), skipBell = a.skipBell, skipQueue = skipQueue }) end
+
+InteractableSwitch = Class("InteractableSwitch")
+function InteractableSwitch:setPosition(p, noPlayer, noCallback) self.positionCurrent = p; self.quiet = noPlayer and noCallback end
+function InteractableSwitch:updatePose(dt) self.pose = self.positionCurrent end
+InteractableButton = Class("InteractableButton")
+AnalogInputDevice = Class("AnalogInputDevice")
+function AnalogInputDevice:updatePose(dt) self.pose = self.valueVisual end
+AnalogGauge = Class("AnalogGauge")
+function AnalogGauge:updateGauge(target, dt) self._valueLast = target / 100; AnimInstance.setBoneTransform(self.animInstance, self.boneName, self._valueLast) end
+Module = Class("Module")
+
+Vehicle = {}
+Vehicle.__index = Vehicle
+function Vehicle:getComponent(class) return self.components[class] end
+function Vehicle:getOrientation() return self.orientation end
+function Vehicle:getTrainComposition() return self.composition end
+function Vehicle:isCameraWithin(d) return cameraAt ~= nil and math.abs(cameraAt - self.center) <= d end
+
+function makeCab(orientation)
+  local cab = { cabOrientation = orientation, interactables = {}, modules = {} }
+  cab.interactables.reverser = new(InteractableSwitch, { positionCurrent = 2 })
+  local horn = new(InteractableButton, { isButtonDown = false, posePressed = "down", poseReleased = "up", animInstance = {},
+                                          boneName = "b", lightMaterial = {}, materialParameterSlots = {}, lamp = 0 })
+  horn.getEmissiveState = function() return horn.lamp end
+  cab.interactables.hornButton = horn
+  cab.interactables.throttle = new(AnalogInputDevice, { valueCurrent = 0, valueVisual = 0 })
+  cab.agSpeed = new(AnalogGauge, { _valueLast = 0, animInstance = {}, boneName = "needle" })
+  cab.modules[1] = new(Module, { gauges = { new(AnalogGauge, { _valueLast = 0, animInstance = {}, boneName = "p" }) } })
+  return cab
+end
+
+-- physical cars: centre x, facing (+1 east)
+PHYSICAL = { { center = 450, facing = 1 }, { center = 430, facing = -1 }, { center = 410, facing = 1 } }
+
+Composition = {}
+Composition.__index = Composition
+function makeComposition(dir, shift, mirrored)
+  local c = setmetatable({ dir = dir, shift = shift, vehicles = {} }, Composition)
+  local order = dir == 1 and { 1, 2, 3 } or { 3, 2, 1 }
+  for _, p in ipairs(order) do
+    local facing = PHYSICAL[p].facing * ((mirrored or {})[p] and -1 or 1)
+    local v = setmetatable({ composition = c, physical = p, center = PHYSICAL[p].center + shift, facing = facing,
+                             orientation = facing * dir, vehicleBody = {}, components = {} }, Vehicle)
+    local lm = new(LightManager, { interiorLightState = 3,
+      headLights = { { direction = 1, state = 1, dimValue = 1 }, { direction = -1, state = 1, dimValue = 1 } },
+      tailLights = { { direction = 1, isOn = false, dimValue = 0 }, { direction = -1, isOn = false, dimValue = 0 } },
+      interiorCabLights = { { direction = 1, isOn = false, dimValue = 0 }, { direction = -1, isOn = false, dimValue = 0 } },
+      exteriorLights = { { isOn = false, dimValue = 0 } } })
+    v.components[LightManager] = lm
+    v.components[AudioManager] = new(AudioManager, { audioHorn = { { isActive = false, wasReleased = false } } })
+    v.components[DoorManager] = new(DoorManager, { cabDoors = {
+      new(CabDoor, { doorStateIndex = 1, cabAnimSequences = { {}, {}, {} } }) } })
+    v.components[PIS] = new(PIS, { vehicle = v, played = {}, destinationData = { 1, "U1", "Uhlandstr." } })
+    v.cabs = { makeCab(1), makeCab(-1) }
+    table.insert(c.vehicles, v)
+  end
+  return c
+end
+function Composition:getVehicles() return self.vehicles end
+function Composition:getTrainFront()
+  if self.dir == 1 then return 1, 460 + self.shift end
+  return 2, TRACK - (400 + self.shift)
+end
+function Composition:getTrainRear()
+  if self.dir == 1 then return 1, 400 + self.shift end
+  return 2, TRACK - (460 + self.shift)
+end
+
+A = makeComposition(1, 0)                       -- the driver's
+B = makeComposition(-1, -8, { [2] = true })     -- player 9's puppet: other end, middle car mirrored
+B.mpTrainId = 7
+puppet = { trainComposition = B }
+
+function car(c, p) for _, v in ipairs(c.vehicles) do if v.physical == p then return v end end end
+
+local function light(l) return l.isOn and string.format("%.2f", l.dimValue) or "off" end
+
+-- what can be seen of a composition, physically: by car, by the end things face (E/W)
+function physical(c, withCabs)
+  local out = {}
+  local function add(...) table.insert(out, string.format(...)) end
+  for p = 1, 3 do
+    local v = car(c, p)
+    local function wend(direction) return direction * v.facing > 0 and "E" or "W" end
+    local lm = v.components[LightManager]
+    for _, h in ipairs(lm.headLights) do add("%d h%s=%d/%.2f", p, wend(h.direction), h.state, h.dimValue) end
+    for _, t in ipairs(lm.tailLights) do add("%d t%s=%s", p, wend(t.direction), light(t)) end
+    for _, t in ipairs(lm.interiorCabLights) do add("%d c%s=%s", p, wend(t.direction), light(t)) end
+    add("%d x=%s", p, light(lm.exteriorLights[1]))
+    add("%d il=%d", p, lm.interiorLightState)
+    local horn = v.components[AudioManager].audioHorn[1]
+    add("%d horn=%s", p, tostring(horn.isActive and not horn.wasReleased))
+    add("%d door=%d", p, v.components[DoorManager].cabDoors[1].doorStateIndex)
+    local d = v.components[PIS].destinationData
+    add("%d pis=%d/%s/%s", p, d[1], d[2], d[3])
+    if withCabs then
+      for _, cab in ipairs(v.cabs) do
+        local e = wend(cab.cabOrientation)
+        local i = cab.interactables
+        add("%d k%s rev=%d horn=%s lamp=%s throttle=%.2f speed=%.2f pressure=%.2f", p, e, i.reverser.positionCurrent,
+          tostring(i.hornButton.isButtonDown), tostring(i.hornButton.lightMaterial.value or i.hornButton.lamp),
+          i.throttle.valueCurrent, cab.agSpeed._valueLast, cab.modules[1].gauges[1]._valueLast)
+      end
+    end
+  end
+  table.sort(out)
+  return table.concat(out, "\n")
+end
+
+-- the driver's cab (east end of car 1) and its things
+function driverCab() local v = car(A, 1) for _, cab in ipairs(v.cabs) do if cab.cabOrientation * v.facing > 0 then return cab end end end
+
+sent = {}
+driving = { trainId = 7, composition = A }
+MP_Takeover = { driving = driving }
+function report() MP_Vehicle.report(driving, function(d) table.insert(sent, d) end) end
+
+train = { id = 7, driverId = 5, speed = 0, doorMirror = { segment = 1, distance = 460, receivedAt = 0 } }
+MP_World = { trains = { [7] = train } }
+MP_Puppets = { puppets = { [7] = { composition = B, controller = puppet } }, isActive = function() return true end }
+'''
+
+fails = []
+
+
+def check(cond, text):
+    print(("PASS " if cond else "FAIL ") + text, flush=True)
+    if not cond:
+        fails.append(text)
+
+
+def main():
+    lua = lj.LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(STUBS)
+    for name in ("MP_Doors.lua", "MP_Vehicle.lua"):
+        with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
+            lua.execute(f.read())
+    g = lua.globals()
+
+    def to_py(t):
+        return [dict(e) for e in t.values()]
+
+    def wire(msg_type, data):
+        return P.roundtrip(msg_type, data, reliable=True)
+
+    class Relay:
+        """The server's relay for train 7, driven by player 5, as mp-server/src/world/relay.rs:
+        levels 1 and 2 kept, passed on to who sees that much; more seen: the newly seen levels."""
+        def __init__(self):
+            self.state, self.interest, self.sent = {}, {}, []
+
+        def player_vehicle(self, player_id, d):
+            if player_id != 5 or self.driver is None:
+                return
+            if d["level"] <= 2:
+                for e in d["entries"]:
+                    self.state[(e["car"], e["key"])] = (d["level"], e["num"], e["text"])
+            needed = 1 if d["level"] == 3 else d["level"]
+            for p, lv in sorted(self.interest.items()):
+                if p != player_id and lv >= needed:
+                    self.sent.append(([p], dict(d, trainId=7)))
+
+        def player_interest(self, player_id, d):
+            now = max([min(t["level"], 2) for t in d["trains"] if t["id"] == 7] or [0])
+            before = self.interest.get(player_id, 0)
+            for level in range(before + 1, now + 1):
+                entries = [{"car": c, "key": k, "num": n, "text": t}
+                           for (c, k), (lv, n, t) in sorted(self.state.items()) if lv == level]
+                if entries and self.driver is not None:
+                    self.sent.append(([player_id], {"trainId": 7, "level": level, "entries": entries}))
+            self.interest[player_id] = now
+
+        def handed_back(self):
+            self.driver = None
+            self.state.clear()
+
+    w = Relay()
+    w.driver = 5
+
+    def to_player9():
+        """What the server sent player 9: through the wire into its client."""
+        out = [d for ids, d in w.sent]
+        for ids, d in w.sent:
+            check(ids == [9], "only to player 9") if ids != [9] else None
+        w.sent.clear()
+        for d in out:
+            msg = wire(P.Msg.TRAIN_VEHICLE, d)
+            msg["entries"] = lua.table_from([lua.table_from(e) for e in msg["entries"]])
+            g.MP_Vehicle.receive(g.train, lua.table_from(msg), 9)
+        return out
+
+    def interest():
+        """Player 9's client checks what it sees and tells the server."""
+        before = len(g.interestSent)
+        g.MP_Vehicle.updateInterest(g.MP_Vehicle, "server")
+        if len(g.interestSent) > before:
+            data = g.interestSent[len(g.interestSent)]
+            w.player_interest(9, wire(P.Msg.INTEREST, {"trains": to_py(data.trains)}))
+        return to_player9()
+
+    def step(dt=0.25):
+        """The driver reports, the server passes it on, player 9's client applies it."""
+        g.clock += dt
+        before = len(g.sent)
+        g.report()
+        for i in range(before + 1, len(g.sent) + 1):
+            d = g.sent[i]
+            w.player_vehicle(5, wire(P.Msg.PLAYER_VEHICLE, {"trainId": d.trainId, "level": d.level,
+                                                             "entries": to_py(d.entries)}))
+        got = to_player9()
+        g.MP_Vehicle.applyAll(g.MP_Vehicle)
+        return got
+
+    def same(text, cabs):
+        a, b = g.physical(g.A, cabs), g.physical(g.B, cabs)
+        check(a == b, text)
+        if a != b:
+            for x, y in zip(a.split("\n"), b.split("\n")):
+                if x != y:
+                    print(f"   driver: {x}\n   puppet: {y}")
+
+    print("== interest: nothing seen, nothing sent")
+    for v in g.B.vehicles.values():
+        v.vehicleBody = None
+    interest()
+    check(len(g.interestSent) == 1 and len(list(g.interestSent[1].trains)) == 0, "no body: interest in nothing")
+    step()
+    check(len(w.state) > 0, "the server keeps the driver's values")
+    check(g.train.vehicleMirror is None, "player 9 got nothing")
+
+    print("== near: the outside")
+    for v in g.B.vehicles.values():
+        v.vehicleBody = lua.table()
+    got = interest()
+    check(g.interestSent[len(g.interestSent)].trains[1].level == 1, "a car has a body: level 1")
+    check(got and all(m["level"] == 1 for m in got), "the server sends what is seen outside, no cabs")
+    lua.execute('''
+      local lm = car(A, 1).components[LightManager]
+      lm:setHeadLightState(1, 3, 0.5, 1)                         -- driver: high beam, dimmed, east end
+      lm:_setLight(lm.tailLights[2], true, 0.8)                  -- tail light at the west end of car 1
+      lm:_setLight(lm.interiorCabLights[1], true, 1)
+      car(A, 3).components[LightManager]:_setLight(car(A, 3).components[LightManager].tailLights[2], true, 1)
+      for _, v in ipairs(A.vehicles) do v.components[LightManager].interiorLightState = 2 end
+      for _, v in ipairs(A.vehicles) do v.components[PIS]:setDestination(5, "S9", "Sonderzug") end
+      car(A, 2).components[LightManager]:_setLight(car(A, 2).components[LightManager].exteriorLights[1], true, 0.3)
+    ''')
+    step()
+    same("lights, passenger lights and destination as the driver's (mirrored middle car too)", False)
+    check(len(list(g.train.vehicleMirror[2])) == 0, "the cabs are not sent: not seen")
+
+    print("== the AI's light handling does not undo them")
+    lua.execute("for _, v in ipairs(B.vehicles) do v.components[LightManager]:_updateHeadTailLights(true) end")
+    g.MP_Vehicle.applyAll(g.MP_Vehicle)
+    same("set again on the next apply", False)
+
+    print("== close: the cabs")
+    g.cameraAt = 440
+    got = interest()
+    check(got and all(m["level"] == 2 for m in got), "the server sends the cabs once seen")
+    g.MP_Vehicle.applyAll(g.MP_Vehicle)
+    same("cabs as the driver's", True)
+    lua.execute('''
+      local cab = driverCab()
+      cab.interactables.reverser.positionCurrent = 3
+      cab.interactables.hornButton.isButtonDown = true
+      cab.interactables.hornButton.lamp = 0.7
+      cab.interactables.throttle.valueCurrent = 0.65
+      cab.agSpeed._valueLast = 0.42
+      cab.modules[1].gauges[1]._valueLast = 0.8
+      car(A, 1).components[AudioManager]:setHornState(true)
+      car(A, 1).components[DoorManager].cabDoors[1]:evaluateInteraction()
+    ''')
+    s0 = g.sounds
+    step(0.6)
+    same("switch, button, lamp, lever, gauges, horn, cab door", True)
+    check(g.sounds == s0, "the cab door steps on the puppet without its 2D sound")
+    sw = lua.eval("(function() local v = car(B, 1) for _, cab in ipairs(v.cabs) do if cab.cabOrientation * v.facing > 0 then return cab end end end)()")
+    check(sw.interactables.reverser.quiet and sw.interactables.reverser.pose == 3, "switch set without sound and callback, posed")
+    sw.agSpeed.updateGauge(sw.agSpeed, 10, 0.1)
+    check(abs(sw.agSpeed._valueLast - 0.42) < 1e-6, "the puppet's own gauge update keeps the driver's value")
+
+    print("== sending: only changes, gauges seldom")
+    got = step()
+    check(not got, "nothing changed: nothing sent")
+    lua.execute("driverCab().agSpeed._valueLast = 0.425")
+    got = step(0.6)
+    check(not got, "a gauge moving less than GAUGE_STEP: not sent")
+    lua.execute("driverCab().agSpeed._valueLast = 0.5")
+    got = step(0.25)
+    got = got + step(0.3)
+    check(len(got) == 1 and got[0]["entries"][0]["key"].endswith(":g:agSpeed"), "a gauge that moved: sent, alone")
+    lua.execute("car(A, 1).components[AudioManager]:setHornState(false)")
+    step()
+    same("horn off", True)
+
+    print("== announcements")
+    lua.execute('car(A, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Bell", "/Game/A/Next" }, skipBell = true })')
+    check(len(g.car(g.A, 1).components[g.PIS].played) == 1, "the driver hears it")
+    lua.execute('car(B, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')
+    check(len(g.car(g.B, 1).components[g.PIS].played) == 0, "the puppet's own announcement stays silent")
+    step()
+    played = g.car(g.B, 1).components[g.PIS].played
+    check(len(played) == 1 and played[1].paths == "/Game/A/Bell|/Game/A/Next" and played[1].skipBell,
+          "the driver's announcement plays on the same car of the puppet")
+    lua.execute('car(A, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "Shared/Sounds/MicRecording" } })')
+    check(len(g.driving.vehicleEvents or []) == 0, "microphone recordings are not sent")
+
+    print("== further away: no cabs")
+    g.cameraAt = None
+    interest()
+    check(not g.train.vehicleMirror[2] or len(list(g.train.vehicleMirror[2])) == 0, "the cab values are forgotten")
+    lua.execute("driverCab().interactables.reverser.positionCurrent = 1")
+    got = step()
+    check(not got, "a cab change is not sent to player 9")
+    g.cameraAt = 440
+    got = interest()
+    check(any(e["key"].endswith(":i:reverser") and e["num"] == 1 for m in got for e in m["entries"]),
+          "closer again: the cab values as they are now")
+    g.MP_Vehicle.applyAll(g.MP_Vehicle)
+    same("cabs again as the driver's", True)
+
+    print("== hand-back")
+    g.train.driverId = None
+    w.handed_back()
+    g.MP_Vehicle.applyAll(g.MP_Vehicle)
+    lm = g.car(g.B, 1).components[g.LightManager]
+    check(lm.headLights[1].state == 1 and lm.aiUpdates >= 2, "the AI's lights are back")
+    check(sw.agSpeed.mpMirror is None, "gauges show the puppet's own values again")
+    sw.agSpeed.updateGauge(sw.agSpeed, 10, 0.1)
+    check(abs(sw.agSpeed._valueLast - 0.1) < 1e-6, "the puppet's gauge update works as before")
+    lua.execute('car(B, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')
+    check(len(g.car(g.B, 1).components[g.PIS].played) == 2, "its own announcements play again")
+
+    print()
+    print("RESULT: " + ("ALL PASS" if not fails else f"{len(fails)} FAILED: " + "; ".join(fails)))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

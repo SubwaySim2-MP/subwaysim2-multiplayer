@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag such as v0.9.0 (same version as Cargo.toml and the mods). The mod paks are
-# built by hand and attached to the mod repositories' releases.
+# built by hand in the modding kit and attached to the release.
 on:
   push:
     tags: ["v*"]

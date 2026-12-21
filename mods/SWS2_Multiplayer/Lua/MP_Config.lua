@@ -1,0 +1,39 @@
+--
+--
+-- U-Bahn Sim Berlin
+-- Module MP_Config.lua
+--
+-- Settings of the multiplayer mod.
+--
+--
+-- Author:	divadsn
+-- Date:	15/12/2026
+--
+--
+
+MP_Config = MP_Config or {};
+
+MP_Config.PROTOCOL_VERSION		= 13;
+MP_Config.PACKET_HEADER			= 180;		-- first byte of every packet of this mod (the engine's own ids are 199-255)
+MP_Config.PORT					= 47820;	-- UDP; server and clients bind the same port (broadcast goes to it)
+
+MP_Config.PLAYER_NAME			= nil;		-- nil: "Player" + random number
+MP_Config.MAX_NAME_LENGTH		= 32;
+MP_Config.MAX_CHAT_LENGTH		= 200;
+
+MP_Config.SPAWN_STATION			= nil;		-- short station name to start at in the multiplayer mode; nil: first station
+MP_Config.SPAWN_PLATFORM		= nil;		-- platform number as text; nil: the station's spawn platform
+
+MP_Config.DISCOVERY_INTERVAL	= 1.0;		-- s between discovery broadcasts
+MP_Config.DISCOVERY_DURATION	= 3.0;		-- s to collect server answers before joining
+MP_Config.JOIN_RETRY_INTERVAL	= 1.0;		-- s between join requests
+MP_Config.JOIN_GIVE_UP			= 10.0;		-- s until a join attempt fails
+MP_Config.PING_INTERVAL			= 1.0;		-- s between heartbeats
+MP_Config.TIMEOUT				= 10.0;		-- s of silence until a peer is dropped
+MP_Config.LOADING_TIMEOUT		= 300.0;	-- s of silence allowed while the map loads
+MP_Config.HITCH					= 2.0;		-- s: a longer frame is our own stall, not the server's silence
+MP_Config.RESEND_INTERVAL		= 0.25;		-- s until an unacknowledged reliable message is resent
+MP_Config.RELIABLE_WINDOW		= 1024;		-- reliable messages further ahead than this are dropped
+
+MP_Config.DEBUG_KEYS			= false;	-- Ctrl+Shift+J/L/N/T/G, see MP_Debug.lua; on with My Games/SubwaySim 2/MP_Dev.lua (MP_Gate.lua)
+MP_Config.VERBOSE				= false;	-- log every packet

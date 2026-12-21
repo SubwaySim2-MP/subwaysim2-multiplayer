@@ -1,0 +1,613 @@
+"""Test of the client puppets (Lua/MP_Puppets.lua) on a simulated track.
+
+The game's RailwaySystem, ControlCenter and TrainComposition are replaced by a straight
+two-way track (segment 1 one way, segment 2 the other way, 2000 m) and a composition
+that moves by its speed like the game's updateVirtual (with limitDeltaWay). The server's
+train is scripted: it drives, stops, reverses and jumps; the puppet must follow.
+
+  pip install lupa
+  python tests/test_puppets.py
+"""
+import os
+import sys
+
+from lupa import luajit21 as lj
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
+
+STUBS = r'''
+clock = 0
+logs = {}
+MP_Net = { now = function() return clock end, log = function(fmt, ...) table.insert(logs, string.format(fmt, ...)) end }
+MP_World = { trains = {} }
+EventManager = { addModListener = function() end }
+MP_Gate = { addListener = function() end }
+MP_GameMode = { isMultiplayerScenario = function() return true end }
+g_scenario = { isLoading = false, hasGameStarted = true }
+
+TRACK = 2000
+switchCalls = 0
+RailwaySystem = {
+  isRailwaySystemPresent = function() return true end,
+  getSegmentLength = function(s) if s == 1 or s == 2 then return TRACK end end,
+  flipSegment = function(s, d) return (s == 1) and 2 or 1, TRACK - d end,
+  getDistanceBetweenSegments = function(a, da, b, db, hops)
+    if a == b and db >= da - 1e-9 then return true, db - da, { a, a } end
+    return false
+  end,
+  setSwitchesForPathSegments = function(segments) switchCalls = switchCalls + 1; return true end,
+}
+CCUtils = { flipSegments = function(t) local r = {} for i = #t, 1, -1 do r[#r + 1] = RailwaySystem.flipSegment(t[i], 0) end return r end }
+
+-- composition: x = position of its true front along segment 1, o = 1 if it faces along segment 1
+Composition = {}
+Composition.__index = Composition
+compositions = {}
+function Composition:getTrainFront() if self.o == 1 then return 1, self.x end return 2, TRACK - self.x end
+function Composition:getTrainRear()
+  if self.o == 1 then return 1, self.x - self.length end
+  return 2, TRACK - (self.x + self.length)
+end
+function Composition:setActiveDirection(d) self.activeDirection = d end
+function Composition:getActiveDirection() return self.activeDirection end
+function Composition:setCurrentSpeed(v) self.currentSpeed = v end
+function Composition:limitDeltaWay(m) self.limit = m end
+-- as the game: a TrainAIController is created when none is set
+function Composition:setIsAIControlled(v, customInit)
+  if self.isAIControlled == v then return end
+  self.isAIControlled = v
+  if v and self.aiController == nil then self.aiController = TrainAIController.new(self)
+  elseif not v then self.aiController = nil end
+end
+function Composition:getIsAIControlled() return self.isAIControlled == true end
+
+-- the game's AI: drives at `drive` m/s; the density check and the end of the timetable as the game's
+TrainAIController = {}
+TrainAIController.__index = TrainAIController
+function TrainAIController.new(c) return setmetatable({ trainComposition = c, currentStopIndex = -1 }, TrainAIController) end
+function TrainAIController:onTimetableChanged(tt, idx, takeover)
+  self.timetable, self.currentStopIndex, self.takeover = tt, idx or 1, takeover
+end
+function TrainAIController:update(dt)
+  if self.timetable == nil then return end
+  if self.timetable.runAIService and not self.timetable:shouldRunForCurrentDensity() then
+    self.trainComposition:destroy(true); return
+  end
+  if self.wantDestroy then self.trainComposition:destroy(true) end
+  if self.finished then self:onTimetableCompleted(); return end
+  if self.drive then self.trainComposition:setCurrentSpeed(self.drive) end
+end
+function TrainAIController:onTimetableCompleted() self.trainComposition:destroy() end
+function Composition:getCurrentSpeed(abs) return abs and math.abs(self.currentSpeed) or self.currentSpeed end
+function Composition:destroy() self.killPending = true end
+function Composition:foreachVehicle(f) for _, v in ipairs(self.vehicles) do f(v) end end
+function Composition:callEvent(name) self.events[name] = (self.events[name] or 0) + 1 end
+function Composition:allDoorsClosed()
+  for _, v in ipairs(self.vehicles) do if v.dm.closed ~= true then return false end end
+  return true
+end
+
+-- cars: a platform (side 1) is detected for them once they stand; they face the other way on it
+DoorManager = {}
+platformA = { platformSide = 1, vehicles = {} }
+Vehicle = {}
+Vehicle.__index = Vehicle
+function Vehicle:getComponent(class) if class == DoorManager then return self.dm end end
+function Vehicle:getCurrentStation()
+  if self.composition.currentSpeed == 0 then platformA.vehicles[self] = 2; return "Alex", platformA end
+end
+function Vehicle:boardPassengersVirtual(d) self.passengerCount = math.max(0, math.min(self.maxPassengerCount, self.passengerCount + d)) end
+local DM = {}
+DM.__index = DM
+function DM:unlockDoors(side) self.unlockedSide = side; self.closed = false end
+function DM:closeDoors() self.closeCalls = (self.closeCalls or 0) + 1; self.closeCount = self.closeCalls; if self.closeCalls >= 2 then self.closed = true end end
+function DM:allPassengersLeave() self.allLeave = true end
+
+-- timetables of the day as the game generated them (id with date prefix)
+TT = {}
+TT.__index = TT
+function TT:getLatestUniqueId() return self.id end
+function TT:getTimetablePIS() return { pisOf = self.id } end
+function TT:getStopIndexPIS(i) return i end
+function TT:getNumStops() return 10 end
+function TT:getStop(i) return { index = i, station = { nameShort = "S" .. i } } end
+function TT:shouldRunForCurrentDensity() return false end     -- low density: the game's AI would remove it
+timetableList = {
+  setmetatable({ id = "26-12-15_Zo:0450_MB:0470" }, TT),
+  setmetatable({ id = "26-12-16_Zo:0450_MB:0470" }, TT),
+  setmetatable({ id = "26-12-16_MB:0480_Zo:0500" }, TT),
+}
+function Composition:assignTimetable(tt, isClone, idx, dontInform)
+  self.assignCalls = (self.assignCalls or 0) + 1
+  self.unassignWarned = self.unassignWarned or (self.timetable ~= nil)
+  self.timetable = tt
+  self.aiController:onTimetableChanged(tt, idx)
+  return tt
+end
+function Composition:getActiveCab() return self.activeCab end
+function Composition:getCabForDirection(d) return "cab" .. d end
+function Composition:activateCab(c)
+  self.activeCab = c; self.cabLog = (self.cabLog or "") .. "+" .. c
+  self.activeDirection = (c == "cab-1") and -1 or 1     -- the cab's own direction (onCabActivated)
+end
+function Composition:deactivateCab(c) if self.activeCab == c then self.activeCab = nil; self.cabLog = (self.cabLog or "") .. "-" .. c end end
+function Composition:getLength() return self.length end
+function Composition:onPISInfoUpdated(pis, idx, suppress)
+  self.pis = idx; self.pisOf = pis.pisOf
+  if not suppress then self.announced = (self.announced or 0) + 1; self.lastAnnounced = idx end
+end
+function Composition:step(dt)
+  if self.killPending then return end
+  if self.isAIControlled and self.aiController then self.aiController:update(dt) end
+  local delta = self.currentSpeed * dt
+  local m = self.limit; self.limit = nil
+  if m ~= nil then
+    if m == 0 then delta = 0
+    elseif (delta > 0 and m > 0 and delta > m) or (delta < 0 and m < 0 and delta < m) then delta = m end
+  end
+  self.x = self.x + self.o * delta
+end
+trips = {}
+g_controlCenter = {
+  getTimetables = function(cc) return timetableList end,
+  findTripByComposition = function(cc, c) return trips[c] end,
+  spawnTrainComposition = function(cc, name, seg, dist, prefix, dontRegister, ignoreLocks)
+    local c = setmetatable({ name = name, length = 60, currentSpeed = 0, activeDirection = 1, isVirtual = true, events = {},
+      o = (seg == 1) and 1 or -1, x = (seg == 1) and dist or TRACK - dist, vehicles = {} }, Composition)
+    for i = 1, 2 do
+      table.insert(c.vehicles, setmetatable({ composition = c, isVirtual = true, maxPassengerCount = 80, passengerCount = 0,
+        dm = setmetatable({ closed = true }, DM) }, Vehicle))
+    end
+    table.insert(compositions, c)
+    return c
+  end,
+}
+
+-- the server's train: front s at distance d on its segment
+function serverState(seg, dist, speed)
+  local t = MP_World.trains[5] or { id = 5, line = "U2", composition = "Berlin_A3L92_4x", hidden = false, load = 50, doors = "closed",
+    tripKey = "Zo:0450_MB:0470", tripDay = 20803, stopIndex = 2 }
+  t.segment, t.distance, t.speed, t.updatedAt = seg, dist, speed, clock
+  MP_World.trains[5] = t
+end
+function puppet() local p = MP_Puppets.puppets[5]; return p and p.composition end
+
+-- take-over: session, messages, the sandbox's FreePlay controller and a cab
+MP_Msg = { TAKEOVER_REQUEST = 50, TAKEOVER_REPLY = 51, HANDBACK = 52, TRAIN_CONTROL = 53, PLAYER_TRAIN = 54 }
+MP_Session = { state = "connected", server = { playerId = 3, connection = 1 } }
+sent = {}
+function MP_Net:sendReliable(conn, msgType, data) table.insert(sent, { type = msgType, data = data, reliable = true }) end
+function MP_Net:send(conn, msgType, data) table.insert(sent, { type = msgType, data = data }) end
+function sentOf(msgType) local out = {} for _, m in ipairs(sent) do if m.type == msgType then table.insert(out, m) end end return out end
+freePlay = { messages = {}, services = {} }
+-- the game's text system with the sandbox's English texts the mod uses
+SSB_TEXTS = {
+  SSB_FreePlay_ConfirmServiceTakeover = "Do you want to take over %s?",
+  SSB_FreePlay_ServiceTakenOver = "You have taken over %s.",
+  SSB_FreePlay_ConfirmServiceHandover = "Do you want to hand over %s to the AI?",
+  SSB_FreePlay_ServiceHandedToAI = "%s has been handed over to the AI.",
+  SSB_FreePlay_NoActiveService = "You are not driving any service.",
+  SSB_FreePlay_ServiceFinished = "Service completed. You can take over another service at any time.",
+  SSB_FreePlay_Menu_HandOverService = "Hand Over Service",
+  SSB_FreePlay_Menu_EnterCabFirst = "Please enter the cab of your train first.",
+  SSB_FreePlay_TimetableAssignmentFailed = "The service couldn't be assigned to this train.",
+  SSB_FreePlay_AITrainNoService = "This AI train doesn't have a service that can be taken over.",
+  SSB_FreePlay_TargetTrainUnavailable = "The train is no longer available.",
+}
+g_l10n = { strings = {} }
+function g_l10n:addText(lang, key, text) if lang == "en" then self.strings[key] = text end end
+function g_l10n:get(text)
+  if text:sub(1, 1) == "$" then return self.strings[text:sub(2)] or SSB_TEXTS[text:sub(2)] or text end
+  return text
+end
+function g_l10n:format(text, ...) return string.format(self:get(text), ...) end
+SSB_FreePlayController = { getServiceName = function(tt) return "U2 (" .. tt.id .. ")" end }
+function freePlay:showMessage(text, ...) table.insert(self.messages, g_l10n:format(text, ...)) end
+-- the sandbox's hand-over: its question, then handOverService (wrapped by the game mode)
+function freePlay:handOverService(composition, timetable, stopIndex) return MP_Takeover:onGameHandOver(self, composition) end
+function freePlay:promptActiveServiceHandover()
+  local composition, timetable, stopIndex = self:getActiveService()
+  if composition == nil then self:showMessage("$SSB_FreePlay_NoActiveService"); return end
+  self:showConfirmation(g_l10n:format("$SSB_FreePlay_ConfirmServiceHandover", SSB_FreePlayController.getServiceName(timetable)),
+    function() self:handOverService(composition, timetable, stopIndex) end)
+end
+function text(key) return g_l10n:get(key) end
+function freePlay:showConfirmation(text, yes, no) self.question, self.yes, self.no = text, yes, no end
+function freePlay:startService(composition, timetable, stopIndex)
+  local wasAI = composition:getIsAIControlled()
+  composition:setIsAIControlled(false)
+  table.insert(self.services, { composition = composition, timetable = timetable, stopIndex = stopIndex, wasAI = wasAI })
+  self.service = self.services[#self.services]
+  trips[composition] = { destroy = function(t) t.destroyed = true; trips[composition] = nil end }   -- the game's local trip
+  return true
+end
+function freePlay:getActiveService()
+  local s = self.service
+  if s == nil or s.composition:getIsAIControlled() then return nil end
+  return s.composition, s.timetable, s.stopIndex
+end
+function freePlay:_clearPlayerTasks() self.cleared = (self.cleared or 0) + 1 end
+function freePlay:_clearService() self.service = nil end
+function freePlay:_getDriverCab() if cab.currentUser ~= nil then return cab end end
+function menuAction(title)
+  for _, a in ipairs(MP_Takeover:getMenuActions(freePlay)) do if text(a.title) == title then return a end end
+end
+function menuTitles()
+  local t = {} for _, a in ipairs(MP_Takeover:getMenuActions(freePlay)) do t[#t + 1] = text(a.title) end return table.concat(t, ",")
+end
+cab = { currentUser = "player" }
+function cab:getVehicle() return { getTrainComposition = function() return puppet() end } end
+function cab:setCurrentUser(u) self.currentUser = u end
+function lastMessage() return freePlay.messages[#freePlay.messages] end
+'''
+
+fails = []
+
+
+def check(cond, text):
+    print(("PASS " if cond else "FAIL ") + text, flush=True)
+    if not cond:
+        fails.append(text)
+
+
+def main():
+    global L
+    L = lj.LuaRuntime(unpack_returned_tuples=True)
+    L.execute(STUBS)
+    for script in ("MP_Texts.lua", "MP_Doors.lua", "MP_Puppets.lua", "MP_Vehicle.lua"):
+        with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
+            L.execute(f.read())
+    L.execute("MP_Texts.install()")
+    g = L.globals()
+    dt, state_every = 1 / 60, 12        # 60 fps, server states at 5 Hz
+
+    # the server's train in segment-1 coordinates: x_front, facing +1 or -1
+    server = {"x": 100.0, "o": 1, "v": 0.0}
+
+    def send():
+        if server.get("gone"):
+            return
+        if server["o"] == 1:
+            g.serverState(1, server["x"], server["v"])
+        else:
+            g.serverState(2, 2000 - server["x"], server["v"])
+
+    frame = [0]
+    accel = {"max": 0.0, "min": 0.0, "v": None}
+
+    def run(seconds, accel_to=None):
+        for _ in range(int(seconds / dt)):
+            frame[0] += 1
+            g.clock = g.clock + dt
+            if accel_to is not None:
+                server["v"] = min(accel_to, server["v"] + 0.7 * dt) if accel_to > server["v"] else \
+                    max(accel_to, server["v"] - 0.8 * dt)
+            server["x"] += server["o"] * server["v"] * dt
+            if frame[0] % state_every == 0:
+                send()
+            L.execute("MP_Puppets:updateNoPause(%f)" % dt)
+            c = g.puppet()
+            if c is not None:
+                c.step(c, dt)
+                v = abs(c.currentSpeed)
+                if accel["v"] is not None and not (v == 0 and accel["v"] < 0.3):    # final standstill snap
+                    a = (v - accel["v"]) / dt
+                    accel["max"], accel["min"] = max(accel["max"], a), min(accel["min"], a)
+                    if a < -5 and os.environ.get("DBG"): print("   jump", accel["v"], "->", v, "gap", server["x"] - c.x, "srv v", server["v"])
+                accel["v"] = v
+
+    print("== spawn at the server's position")
+    send()
+    run(0.5)
+    c = g.puppet()
+    check(c is not None and abs(c.x - 100) < 0.01 and c.o == 1, "puppet spawned at the server's front, same heading")
+
+    check(L.eval("puppet().timetable") is not None and L.eval("puppet().timetable.id") == "26-12-16_Zo:0450_MB:0470",
+          "trip assigned: the game's timetable of the server's day")
+    check(L.eval("puppet().pis") == 2 and L.eval("puppet().activeCab") == "cab1", "displays at stop 2, cab active")
+    check(L.eval("puppet().announced") is None, "no announcement when a train appears")
+
+    print("== follow while the server drives")
+    worst_ahead, worst_behind = 0.0, 0.0
+    for _ in range(40):
+        run(0.5, accel_to=16.0)
+        c = g.puppet()
+        diff = c.x - server["x"]
+        worst_ahead, worst_behind = max(worst_ahead, diff), min(worst_behind, diff)
+    print(f"   server at {server['x']:.1f} m, puppet {c.x:.1f} m, speed {c.currentSpeed:.1f} m/s")
+    check(abs(c.x - server["x"]) < 3.0, "follows within 3 m at speed")
+    check(worst_ahead < 0.5, f"never ahead of the server's position by more than 0.5 m ({worst_ahead:.2f})")
+    check(g.switchCalls > 0, "switches set along the path")
+    check(accel["max"] <= 1.01 and accel["min"] >= -1.31,
+          f"smooth: acceleration {accel['max']:.2f}, braking {-accel['min']:.2f} m/s2 at most")
+    la = L.eval("puppet().aiController.lastAcceleration")
+    check(0.4 < la < 1.0, f"engine sound: smoothed acceleration {la:.2f} while speeding up")
+
+    print("== stop")
+    run(30, accel_to=0.0)
+    run(5)
+    c = g.puppet()
+    check(server["v"] == 0 and abs(c.x - server["x"]) < 0.5 and c.currentSpeed == 0, "stops at the server's stop point")
+    check(accel["min"] >= -1.31, f"braked smoothly ({-accel['min']:.2f} m/s2 at most)")
+
+    print("== doors at the stop")
+    check(L.eval("puppet().vehicles[1].passengerCount") == 40, "load at spawn: 50 % of 80 seats")
+    L.execute('MP_World.trains[5].doors = "open"; MP_World.trains[5].load = 25; MP_World.trains[5].stopIndex = 2; MP_World.trains[5].atStop = 2')
+    run(1)
+    c = g.puppet()
+    check(L.eval("puppet().vehicles[1].dm.unlockedSide") == -1 and L.eval("puppet().vehicles[2].dm.unlockedSide") == -1,
+          "doors unlocked on the platform side (car faces the other way: -1)")
+    check(g.MP_Puppets.stats.doorsOpened == 1, "doors opened once")
+    check(L.eval("puppet().pis") == 2 and L.eval("puppet().announced") is None, "arriving at stop 2: displays unchanged, nothing announced")
+    L.execute('MP_World.trains[5].doors = "closing"; MP_World.trains[5].load = 70')
+    run(1.0)
+    check(L.eval("puppet().events.onAIDoorsClosingSoon") == 1 and L.eval("puppet().vehicles[1].dm.closeCalls") is None,
+          "closing warning first, doors still open")
+    x_before = g.puppet().x
+    server["v"] = 3.0          # the server already moves; the puppet holds until the doors are shut
+    run(1.5)
+    check(abs(g.puppet().x - x_before) < 0.01 and (L.eval("puppet().vehicles[1].dm.closeCalls") or 0) >= 1,
+          "holds while the doors close")
+    run(3)
+    check(L.eval("puppet().vehicles[1].dm.closed") is True and g.puppet().x > x_before + 1, "doors shut, then drives on")
+    check(L.eval("puppet().vehicles[1].passengerCount") == 56, "load after departure: 70 % of 80 seats")
+    check(L.eval("puppet().pis") == 2 and L.eval("puppet().announced") is None, "displays still at stop 2 right after departure")
+    run(8)
+    check(L.eval("puppet().pis") == 3 and L.eval("puppet().announced") == 1 and L.eval("puppet().lastAnnounced") == 3,
+          "30 m after departure: displays and announcement of stop 3, once")
+    run(5)
+    check(L.eval("puppet().announced") == 1, "no repeated announcement")
+    L.execute('MP_World.trains[5].tripKey = "MB:0480_Zo:0500"; MP_World.trains[5].stopIndex = 1; MP_World.trains[5].atStop = 1')
+    run(0.5)
+    check(L.eval("puppet().timetable.id") == "26-12-16_MB:0480_Zo:0500" and L.eval("puppet().pis") == 1
+          and L.eval("puppet().assignCalls") == 2 and not L.eval("puppet().unassignWarned"),
+          "next trip assigned (without telling the ControlCenter), displays at its first stop")
+    check(L.eval("puppet().announced") == 1, "new trip: not announced")
+    L.execute('MP_World.trains[5].tripKey = "Xx:0001_Yy:0002"')
+    run(0.5)
+    check(g.MP_Puppets.stats.tripsMissing == 1 and L.eval("puppet().timetable.id") == "26-12-16_MB:0480_Zo:0500",
+          "unknown trip: counted, the last timetable stays")
+    L.execute('MP_World.trains[5].tripKey = "MB:0480_Zo:0500"')
+    L.execute('MP_World.trains[5].doors = "closed"')
+    run(20, accel_to=0.0)
+    run(5)
+
+    print("== reversal: the server's front is now the other end")
+    rear = server["x"] - 60
+    server.update({"x": rear, "o": -1, "v": 0.0})
+    send()
+    run(2)
+    c = g.puppet()
+    check(c.activeDirection == -1 and g.MP_Puppets.stats.reversed == 1, "puppet drives the other way")
+    check(c.activeCab is None and c.cabLog.endswith("-cab1"), "the cab in front is switched off (driver leaves it)")
+    check(L.eval("puppet().aiController.currentStopIndex") is not None and L.eval("puppet().aiController.timetable") is not None,
+          "controller has timetable and current stop like the game's AI (announcements)")
+    run(30)
+    c = g.puppet()
+    check(c.activeCab is None, "the driver is still walking through the train (60 m at 5 km/h)")
+    run(15)
+    c = g.puppet()
+    check(c.activeCab == "cab-1" and c.activeDirection == -1, f"then the cab at the other end is switched on ({c.cabLog})")
+    run(20, accel_to=8.0)
+    c = g.puppet()
+    check(abs((c.x - 60) - server["x"]) < 3.0, f"rear end follows the server ({c.x - 60:.1f} vs {server['x']:.1f})")
+    check(g.MP_Puppets.stats.respawned == 0, "no respawn needed")
+
+    print("== jump: the server's train is far away")
+    server.update({"x": 1900.0, "o": 1, "v": 0.0})
+    send()
+    run(2)
+    c = g.puppet()
+    check(g.MP_Puppets.stats.respawned == 1 and c is not None and abs(c.x - 1900) < 0.01, "respawned at the new position")
+
+    print("== the game's speed limits cap the puppet")
+    L.execute("puppet().speedLimits = { [1] = 999, [5] = 1.8, [6] = 0 }")    # 1.8 km/h; 999 and 0 don't count
+    top = 0.0
+    for _ in range(80):
+        run(0.1, accel_to=5.0)
+        top = max(top, abs(g.puppet().currentSpeed))
+    check(top <= 0.5 + 1e-6, f"never faster than the game allows ({top * 3.6:.2f} km/h)")
+    check(any("allows 2 km/h here, the server drives" in v for v in g.logs.values()), "the mismatch is logged")
+    check(any("last signal nil" in v for v in g.logs.values()), "with the limits it is about")
+    L.execute("SpeedLimitType = { Signal = 1, TrackElement = 5 }; puppet().speedLimits = { [1] = 40, [5] = 20 }; ctl = MP_Puppets.puppets[5].controller")
+    check(abs(L.eval("ctl:getLocalSpeedLimit()") * 3.6 - 40) < 0.01, "without bodies: the track's limit is out of date, only the others count")
+    L.execute("puppet().isVirtual = false")
+    check(abs(L.eval("ctl:getLocalSpeedLimit()") * 3.6 - 20) < 0.01, "with bodies: the track's limit counts")
+    L.execute("puppet().isVirtual = true; SpeedLimitType = nil")
+    L.execute("puppet().speedLimits = nil")
+    server["x"], server["v"] = g.puppet().x, 0.0
+    respawns = g.MP_Puppets.stats.respawned
+    run(3)
+    check(g.MP_Puppets.stats.respawned == respawns, "caught up without a respawn")
+
+    print("== take-over")
+    with open(os.path.join(LUA_DIR, "MP_Takeover.lua"), encoding="utf-8") as f:
+        L.execute(f.read())
+    send()
+    run(0.5)
+    L.execute('MP_World.trains[5].doors = "closed"; MP_World.trains[5].service = "U2 07:21 MB->Zo"')
+    check(L.eval("puppet().aiController:allowUserInteractions()") is False, "moving or doors closed: no way into the cab")
+    L.execute('MP_Takeover:prompt(freePlay, cab)')
+    check("open doors" in L.eval("lastMessage()") and L.eval("cab.currentUser") is None, "asked anyway: refused, out of the seat")
+    L.execute('MP_World.trains[5].doors = "open"')
+    check(L.eval("puppet().aiController:allowUserInteractions()") is True, "at the platform with open doors: cab may be entered")
+    L.execute('cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab)')
+    check(L.eval("freePlay.question") == "Do you want to take over U2 (26-12-16_MB:0480_Zo:0500)?",
+          "the sandbox's question, with its name of the service")
+    L.execute("freePlay.yes()")
+    req = L.eval("sentOf(MP_Msg.TAKEOVER_REQUEST)")
+    check(len(req) == 1 and req[1].data.trainId == 5 and req[1].reliable, "request sent to the server")
+    L.execute('MP_Takeover:onReply({ trainId = 5, ok = 0, reason = "already driven by another player" })')
+    check("already driven" in L.eval("lastMessage()") and L.eval("cab.currentUser") is None and L.eval("#freePlay.services") == 0,
+          "denied: message, out of the seat, nothing taken over")
+    L.execute('cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()')
+    L.execute('MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })')
+    check(L.eval("getmetatable(puppet().aiController) == TrainAIController") and L.eval("puppet().isAIControlled") is True
+          and L.eval("puppet().aiController.timetable.id") == "26-12-16_MB:0480_Zo:0500"
+          and L.eval("puppet().aiController.currentStopIndex") == max(L.eval("MP_World.trains[5].stopIndex") or 1, 1)
+          and L.eval("puppet().aiController.takeover") is True and L.eval("#freePlay.services") == 0,
+          "granted: the game's AI drives it here, departing from the stop (no player service)")
+    check(L.eval("lastMessage()") == "You have taken over U2 (26-12-16_MB:0480_Zo:0500). The AI drives it until you take control."
+          and L.eval("MP_Takeover.getMode()") == "ai", "the player is told the AI drives until they take control")
+    check(L.eval("rawget(puppet(), 'onPassedStopSignal')") is None and L.eval("MP_Puppets.puppets[5].driven") is True,
+          "the puppet lets go; the game's handlers for a player train apply")
+    check(L.eval("MP_Takeover.isDriving(5)") is True and L.eval("MP_Takeover.canTakeOver(5)") is False, "the train is ours")
+    L.execute('MP_World.trains[5].driverId = 3')
+
+    print("== the local AI may not remove the train")
+    L.execute("puppet().aiController.timetable.runAIService = true")
+    c = g.puppet()
+    c.step(c, dt)
+    check(not c.killPending, "traffic density: the server runs it, the game's AI keeps it")
+    L.execute("puppet().aiController.wantDestroy = true")
+    c.step(c, dt)
+    L.execute("puppet().aiController.wantDestroy = nil")
+    check(not c.killPending and any("kept, the server owns it" in v for v in g.logs.values()), "removing it from the AI's update is refused and logged")
+    L.execute("puppet():destroy()")
+    check(c.killPending is True, "others may still remove it")
+    c.killPending = None
+
+    L.execute("sent = {}")
+    x0 = g.puppet().x
+    respawned0 = g.MP_Puppets.stats.respawned
+    server["gone"] = True              # the server now follows the player: no states needed here
+    L.execute("puppet().aiController.drive = 5.0")
+    for _ in range(int(2 / dt)):
+        g.clock = g.clock + dt
+        c = g.puppet()
+        L.execute("MP_Puppets:updateNoPause(%f); MP_Takeover:updateNoPause(%f)" % (dt, dt))
+        c.step(c, dt)
+    reports = L.eval("sentOf(MP_Msg.PLAYER_TRAIN)")
+    n = len(reports)
+    first, last_ = reports[1].data, reports[n].data
+    check(18 <= n <= 22, f"position reported 10 times a second ({n} in 2 s)")
+    check(last_.segment == 1 and abs(last_.distance - g.puppet().x) < 0.6 and abs(last_.speed - 5.0) < 0.01
+          and last_.distance > first.distance + 8, "reports: front, speed, moving on")
+    check(g.puppet() is not None and abs(g.puppet().x - (x0 + 10)) < 0.2 and g.MP_Puppets.stats.respawned == respawned0,
+          "the local AI drives it, no puppet logic in the way")
+
+    print("== take control")
+    check(L.eval("menuTitles()") == "Take Control,Release Train", "menu: Take Control, Release Train")
+    check(L.eval("menuAction('Take Control').isAvailable") is False and "stands" in L.eval("text(menuAction('Take Control').unavailableText)"),
+          "not while moving")
+    L.execute("puppet().aiController.drive = nil; puppet().currentSpeed = 0")
+    L.execute('cab.currentUser = nil')
+    check(L.eval("menuAction('Take Control').isAvailable") is False
+          and L.eval("text(menuAction('Take Control').unavailableText)") == "Please enter the cab of your train first.",
+          "not from outside the cab (the sandbox's text)")
+    L.execute('cab.currentUser = "player"; freePlay.question = nil; MP_Takeover:prompt(freePlay, cab)')
+    check(L.eval("freePlay.question") == "Do you want to take over U2 (26-12-16_MB:0480_Zo:0500)?",
+          "sitting down in the cab asks as the sandbox does for an AI train")
+    L.execute("puppet().aiController.currentStopIndex = 4; freePlay.yes()")
+    check(L.eval("#freePlay.services") == 1 and L.eval("freePlay.services[1].stopIndex") == 4
+          and L.eval("freePlay.services[1].timetable.id") == "26-12-16_MB:0480_Zo:0500" and L.eval("freePlay.services[1].wasAI") is False,
+          "the game's take-over from the AI's stop, AI already off (the cab stays on)")
+    check(L.eval("MP_Takeover.getMode()") == "player" and L.eval("puppet().aiController") is None
+          and L.eval("lastMessage()") == "You have taken over U2 (26-12-16_MB:0480_Zo:0500).", "the player drives")
+    check(L.eval("menuTitles()") == "Hand Over Service,Release Train", "menu: the sandbox's Hand Over Service, Release Train")
+
+    print("== let the AI drive")
+    L.execute("sent = {}; handled = MP_Takeover:onGameHandOver(freePlay, puppet())")
+    check(L.eval("handled") is True and L.eval("MP_Takeover.getMode()") == "ai" and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0
+          and L.eval("getmetatable(puppet().aiController) == TrainAIController") and L.eval("puppet().aiController.currentStopIndex") == 4,
+          "the game's hand-over to the AI: the local AI drives on, the train stays ours")
+    check(L.eval("trips[puppet()]") is None and L.eval("freePlay.service") is None, "player tasks and the local trip are gone")
+    L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes()")
+    check(L.eval("MP_Takeover.getMode()") == "player", "control taken again")
+    L.execute("menuAction('Hand Over Service').run(freePlay)")
+    check(L.eval("freePlay.question") == "Do you want to hand over U2 (26-12-16_MB:0480_Zo:0500) to the AI?", "the sandbox's question")
+    L.execute("freePlay.yes()")
+    check(L.eval("MP_Takeover.getMode()") == "ai" and L.eval("lastMessage()") == "U2 (26-12-16_MB:0480_Zo:0500) has been handed over to the AI.",
+          "the AI drives again, the sandbox's message")
+
+    print("== the player drove on some stops, then lets the AI drive")
+    L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes()")
+    # the game's getActiveService stays at the stop of the take-over; the tasks move on
+    L.execute("g_scenario.currentTask = { timetable = puppet().timetable, stopIndex = 6 }; MP_Takeover:updateNoPause(0.02)")
+    L.execute("g_scenario.currentTask = {}; MP_Takeover:updateNoPause(0.02)")            # a task without a stop (cab, login)
+    check(L.eval("select(3, freePlay:getActiveService())") == 4 and L.eval("MP_Takeover.driving.playerStop") == 6, "the player's stop comes from the tasks")
+    L.execute("menuAction('Hand Over Service').run(freePlay); freePlay.yes()")
+    check(L.eval("MP_Takeover.getMode()") == "ai" and L.eval("puppet().aiController.currentStopIndex") == 6, "the AI goes on from there")
+
+    print("== the player finishes the service")
+    L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes(); sent = {}")
+    run(0.5)
+    L.execute("MP_Takeover:updateNoPause(0.02)")
+    check(L.eval("MP_Takeover.getMode()") == "player" and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0, "not before the end")
+    L.execute("freePlay:_clearService(); MP_Takeover:updateNoPause(0.02)")
+    check(L.eval("MP_Takeover.driving") is None and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 1
+          and L.eval("getmetatable(puppet().aiController) == MP_PuppetController"), "the server takes the train back")
+    L.execute("g_scenario.currentTask = nil; MP_World.trains[5].doors = 'open'; MP_World.trains[5].driverId = nil; "
+              "MP_Takeover:prompt(freePlay, cab); freePlay.yes(); MP_Takeover:onReply({ trainId = 5, ok = 1 })")
+    check(L.eval("MP_Takeover.getMode()") == "ai", "and can be taken over again")
+
+    print("== release")
+    server["gone"] = False
+    server["x"], server["v"] = g.puppet().x, 0.0
+    g.puppet().currentSpeed = 0.0
+    L.execute("sent = {}; menuAction('Release Train').run(freePlay)")
+    check("back to the server" in (L.eval("freePlay.question") or ""), "asks first")
+    L.execute("freePlay.yes()")
+    check(len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 1 and L.eval("MP_Takeover.driving") is None, "HANDBACK to the server")
+    check(L.eval("puppet().isAIControlled") is True and L.eval("getmetatable(puppet().aiController) == MP_PuppetController")
+          and L.eval("rawget(puppet(), 'onPassedStopSignal')") is not None and L.eval("MP_Puppets.puppets[5].driven") is False
+          and L.eval("rawget(puppet(), 'destroy')") is None,
+          "the puppet follows the server again")
+    check(L.eval("menuTitles()") == "Hand Over Service" and L.eval("menuAction('Hand Over Service').isAvailable") is False
+          and L.eval("text(menuAction('Hand Over Service').unavailableText)") == "You are not driving any service.",
+          "as in the sandbox without a service: Hand Over Service locked")
+    L.execute('MP_World.trains[5].driverId = nil')
+    run(6, accel_to=5.0)
+    check(abs(g.puppet().x - server["x"]) < 3 and g.MP_Puppets.stats.respawned == respawned0, "and drives with it, no respawn")
+    server["v"] = 0.0
+    run(5)
+
+    print("== end of the timetable")
+    L.execute('MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()')
+    L.execute('MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })')
+    check(L.eval("MP_Takeover.getMode()") == "ai", "taken over again")
+    L.execute("sent = {}; puppet().aiController.finished = true")
+    c = g.puppet()
+    c.step(c, dt)
+    L.execute("MP_Takeover:updateNoPause(%f)" % dt)
+    check(not c.killPending and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 1 and L.eval("lastMessage()").startswith("Service completed.")
+          and L.eval("getmetatable(puppet().aiController) == MP_PuppetController"),
+          "the server takes it back (the game would have removed it)")
+    L.execute('MP_World.trains[5].doors = "closed"')
+    run(3)
+
+    print("== no states from the server")
+    server["v"] = 10.0
+    g.MP_World.trains[5].speed = 10.0
+    for _ in range(int(5 / dt)):
+        g.clock = g.clock + dt
+        L.execute("MP_Puppets:updateNoPause(%f)" % dt)
+        c = g.puppet()
+        if c is not None:
+            c.step(c, dt)
+    c = g.puppet()
+    check(c is not None and c.currentSpeed == 0, "stands still without states")
+
+    print("== train removed on the server")
+    server["gone"] = True
+    L.execute("MP_World.trains[5] = nil")
+    run(0.5)
+    check(g.puppet() is None and L.eval("compositions[#compositions].killPending == true"), "puppet destroyed")
+
+    print("== a train without a composition is not spawned")
+    L.execute('MP_World.trains[6] = { id = 6, composition = "", hidden = false, segment = 1, distance = 10, speed = 0, updatedAt = clock }')
+    run(0.5)
+    check(g.MP_Puppets.puppets[6] is None, "skipped")
+
+    print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILED: {fails}")
+    if "-v" in sys.argv:
+        print("\n".join(g.logs.values()))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    finally:
+        for line in L.eval("logs").values(): print("LOG", line)

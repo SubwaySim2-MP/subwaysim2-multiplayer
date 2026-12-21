@@ -1,0 +1,94 @@
+--
+--
+-- SubwaySim 2 Multiplayer
+-- Module MP_Texts.lua
+--
+-- The mod's own texts for the game's text system (g_l10n), as the game's
+-- texts_freeplay_<lang>.lua add theirs. Wherever the sandbox has a text for the same
+-- thing (taking over and handing over a service, ...), the mod uses the sandbox's
+-- ("$SSB_FreePlay_..."), so those come in every language of the game. Languages here:
+-- English and German; any other falls back to English (Localisation.setLanguage).
+-- Added only once the multiplayer mode starts (MP_GameMode), so an inactive mod changes
+-- nothing.
+--
+--
+-- Author:	divadsn
+-- Date:	19/12/2026
+--
+--
+
+MP_Texts = MP_Texts or {};
+
+MP_Texts.en = {
+	-- take-over (MP_Takeover)
+	MP_Takeover_AIDrives		= "You have taken over %s. The AI drives it until you take control.",
+	MP_Takeover_DrivenByOther	= "Another player drives this train.",
+	MP_Takeover_OnlyAtPlatform	= "Trains can only be taken over at a platform with open doors.",
+	MP_Takeover_ReleaseFirst	= "You have already taken over another train. Release it first.",
+	MP_Takeover_Denied			= "The server refused: %s",
+	MP_Takeover_NoAnswer		= "The server didn't answer.",
+	MP_Takeover_StandFirst		= "You can take control while the train stands.",
+	MP_Takeover_ConfirmRelease	= "Do you want to give %s back to the server?",
+	MP_Takeover_Released		= "%s is driven by the server again.",
+	MP_Menu_TakeControl			= "Take Control",
+	MP_Menu_ReleaseTrain		= "Release Train",
+	MP_Menu_Players				= "Players",
+	MP_Menu_Server				= "Server",
+	-- pause menu (MP_GameMode)
+	MP_Pause_LeaveServer		= "Leave Server",
+	MP_Pause_Reconnect			= "Reconnect",
+	MP_Pause_ConfirmLeave		= "Do you want to leave the server? The game closes.",
+	MP_Pause_ConfirmReconnect	= "Do you want to reconnect to the server? The session starts again.",
+	-- sandbox menu
+	MP_NotInMultiplayer			= "Not available in multiplayer: the server runs the trains and the world.",
+};
+
+MP_Texts.de = {
+	MP_Takeover_AIDrives		= "Fahrt %s übernommen. Die KI fährt, bis du die Steuerung übernimmst.",
+	MP_Takeover_DrivenByOther	= "Diesen Zug fährt ein anderer Spieler.",
+	MP_Takeover_OnlyAtPlatform	= "Züge können nur am Bahnsteig mit offenen Türen übernommen werden.",
+	MP_Takeover_ReleaseFirst	= "Du hast schon einen anderen Zug übernommen. Gib ihn zuerst frei.",
+	MP_Takeover_Denied			= "Der Server lehnt ab: %s",
+	MP_Takeover_NoAnswer		= "Der Server hat nicht geantwortet.",
+	MP_Takeover_StandFirst		= "Die Steuerung kannst du übernehmen, während der Zug steht.",
+	MP_Takeover_ConfirmRelease	= "Möchtest du %s an den Server zurückgeben?",
+	MP_Takeover_Released		= "%s wird wieder vom Server gefahren.",
+	MP_Menu_TakeControl			= "Steuerung übernehmen",
+	MP_Menu_ReleaseTrain		= "Zug freigeben",
+	MP_Menu_Players				= "Spieler",
+	MP_Menu_Server				= "Server",
+	MP_Pause_LeaveServer		= "Server verlassen",
+	MP_Pause_Reconnect			= "Neu verbinden",
+	MP_Pause_ConfirmLeave		= "Möchtest du den Server verlassen? Das Spiel wird beendet.",
+	MP_Pause_ConfirmReconnect	= "Möchtest du dich neu mit dem Server verbinden? Die Sitzung startet neu.",
+	MP_NotInMultiplayer			= "Im Mehrspielermodus nicht verfügbar: Der Server fährt die Züge und bestimmt die Welt.",
+};
+
+--- Adds the texts to the game's text system (once per Lua VM).
+function MP_Texts.install()
+	if MP_Texts.installed or g_l10n == nil then
+		return;
+	end;
+	MP_Texts.installed = true;
+	for _, language in ipairs({ "en", "de" }) do
+		for key, text in pairs(MP_Texts[language]) do
+			g_l10n:addText(language, key, text);
+		end;
+	end;
+end;
+
+--- The text for "$key" in the game's language (English without the game's text system).
+function MP_Texts.get(text, ...)
+	local result;
+	if g_l10n ~= nil and MP_Texts.installed then
+		result = g_l10n:get(text);
+	elseif type(text) == "string" and text:sub(1, 1) == "$" then
+		result = MP_Texts.en[text:sub(2)] or text;
+	else
+		result = text;
+	end;
+	if select("#", ...) > 0 then
+		return string.format(result, ...);
+	end;
+	return result;
+end;

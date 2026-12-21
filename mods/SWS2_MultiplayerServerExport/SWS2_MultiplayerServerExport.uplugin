@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.9.1",
+	"FriendlyName": "SWS2_MultiplayerServerExport",
+	"Description": "Exports a map's data for the SWS2_Multiplayer dedicated server (Ctrl+Shift+E in Sandbox mode)",
+	"Category": "Other",
+	"CreatedBy": "USB",
+	"CreatedByURL": "https://www.u7-trainz.de",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": true,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"EnabledByDefault": true
+}

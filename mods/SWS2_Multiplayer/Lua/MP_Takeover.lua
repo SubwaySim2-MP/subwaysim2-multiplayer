@@ -1,0 +1,582 @@
+--
+--
+-- U-Bahn Sim Berlin
+-- Module MP_Takeover.lua
+--
+-- Taking over a server train, as in SimRail.
+--
+-- The player walks into the cab of a server train standing at a platform with open doors
+-- and sits down; the game asks whether to take over the service
+-- (SSB_FreePlayController:promptAITakeover, replaced for server trains). On "yes" the
+-- server is asked (TAKEOVER_REQUEST); when it grants it, the train is this client's:
+--   * mode "ai": the game's own AI drives it here (TrainAIController with the train's
+--     timetable, as after the sandbox's hand-over to the AI): it waits for the
+--     departure time, closes the doors and drives by the signals, which the server
+--     still sets (MP_Signals). This is where every take-over starts
+--   * mode "player": the player drives (SSB_FreePlayController:startService: player tasks
+--     for the timetable, displays), with the game's physics. Menu action "Take control",
+--     while the train stands (the game's take-over leaves the cab active)
+-- "Hand Over Service" (the sandbox's own menu tile and question, also its prompt after
+-- leaving the cab for long) goes back to mode "ai". "Release Train" (menu), the end of
+-- the timetable, leaving the session or the train going away give it back to the
+-- server; the puppet follows the server again where the train is.
+-- Questions and messages are the sandbox's own texts where it has one ("$SSB_FreePlay_"),
+-- with the sandbox's service name ("U2 (Pankow - Ruhleben)"); the rest are MP_Texts.
+-- In both modes the server sees a player's train: every 0.1 s the client reports the
+-- train's front (leading end in the active direction), its speed and whether doors are
+-- open (PLAYER_TRAIN), which doors are unlocked or open when that changed (PLAYER_DOORS,
+-- MP_Doors), and what changed of its lights, cabs and announcements (PLAYER_VEHICLE,
+-- MP_Vehicle). Everybody else sees it as a puppet following the server.
+-- While the local AI drives, the game may not destroy the train (traffic density, end of
+-- the timetable): the server owns it.
+--
+--
+-- Author:	divadsn
+-- Date:	19/12/2026
+--
+--
+MP_Takeover = MP_Takeover or {};
+
+local REPORT_INTERVAL	= 0.1;		-- s between position reports
+local REQUEST_TIMEOUT	= 5.0;		-- s waiting for the server's answer
+
+MP_Takeover.stats = MP_Takeover.stats or { requested = 0, granted = 0, denied = 0, handedBack = 0 };
+
+local function now()
+	return MP_Net.now();
+end;
+
+local function log(text, ...)
+	MP_Net.log("[Takeover] " .. text, ...);
+end;
+
+local function connection()
+	return MP_Session.server ~= nil and MP_Session.server.connection or nil;
+end;
+
+function MP_Takeover.myPlayerId()
+	return MP_Session.server ~= nil and MP_Session.server.playerId or nil;
+end;
+
+---------------------------------------------------------------------------------------
+-- may it be taken over?
+
+--- A server train can be taken over while it stands at a stop with open doors and
+--- nobody drives it. (The server checks again.)
+function MP_Takeover.canTakeOver(trainId)
+	local train = MP_World.trains[trainId];
+	return train ~= nil and not train.hidden and train.driverId == nil and train.doors == "open"
+		and MP_Takeover.driving == nil and MP_Takeover.pending == nil;
+end;
+
+--- The train this client drives, or nil.
+function MP_Takeover.isDriving(trainId)
+	return MP_Takeover.driving ~= nil and (trainId == nil or MP_Takeover.driving.trainId == trainId);
+end;
+
+---------------------------------------------------------------------------------------
+-- take-over
+
+local STAND_SPEED = 0.5;		-- m/s: slower counts as standing
+
+--- Whether the composition stands (taking control is only offered then).
+function MP_Takeover.isStanding(composition)
+	return math.abs(composition:getCurrentSpeed(true) or 0) < STAND_SPEED;
+end;
+
+--- Whether this client has taken over that composition (either mode).
+function MP_Takeover.isDrivingComposition(composition)
+	return MP_Takeover.driving ~= nil and composition ~= nil and MP_Takeover.driving.composition == composition;
+end;
+
+--- "ai", "player" or nil.
+function MP_Takeover.getMode()
+	return MP_Takeover.driving ~= nil and MP_Takeover.driving.mode or nil;
+end;
+
+--- The sandbox's name of a service: "U2 (Pankow - Ruhleben)".
+local function nameOf(timetable, fallback)
+	if timetable ~= nil and SSB_FreePlayController ~= nil and SSB_FreePlayController.getServiceName ~= nil then
+		local ok, name = pcall(SSB_FreePlayController.getServiceName, timetable);
+		if ok and name ~= nil then
+			return name;
+		end;
+	end;
+	return fallback ~= nil and fallback ~= "" and fallback or "?";
+end;
+
+local function serviceName(driving)
+	return nameOf(driving.composition.timetable, driving.service);
+end;
+
+local T = function(...)
+	return MP_Texts.get(...);
+end;
+
+local function doorsOpen(composition)
+	return composition.allDoorsClosed ~= nil and not composition:allDoorsClosed();
+end;
+
+--- Replaces SSB_FreePlayController:promptAITakeover for server trains: sitting down in
+--- a cab of a free server train asks to take it over; in one's own train driven by the
+--- local AI it asks to take control.
+function MP_Takeover:prompt(freePlay, cab)
+	local composition = cab:getVehicle():getTrainComposition();
+	local trainId = composition.mpTrainId;
+	local train = MP_World.trains[trainId];
+
+	if MP_Takeover.isDrivingComposition(composition) then
+		local driving = self.driving;
+		if driving.mode == "ai" then
+			-- as the sandbox asks in the cab of an AI train
+			freePlay:showConfirmation(T("$SSB_FreePlay_ConfirmServiceTakeover", serviceName(driving)), function()
+				self:takeControl(freePlay);
+			end, nil);
+		end;
+		return;
+	end;
+
+	local function leaveSeat()
+		if cab.currentUser ~= nil then
+			cab:setCurrentUser(nil);
+		end;
+	end;
+
+	if train == nil or composition.timetable == nil then
+		freePlay:showMessage(train == nil and "$SSB_FreePlay_TargetTrainUnavailable" or "$SSB_FreePlay_AITrainNoService");
+		leaveSeat();
+		return;
+	end;
+	if not MP_Takeover.canTakeOver(trainId) then
+		freePlay:showMessage(T(train.driverId ~= nil and "$MP_Takeover_DrivenByOther"
+			or self.driving ~= nil and "$MP_Takeover_ReleaseFirst"
+			or "$MP_Takeover_OnlyAtPlatform"));
+		leaveSeat();
+		return;
+	end;
+
+	freePlay:showConfirmation(T("$SSB_FreePlay_ConfirmServiceTakeover", nameOf(composition.timetable, train.service)), function()
+		self:request(trainId, freePlay, cab);
+	end, leaveSeat);
+end;
+
+function MP_Takeover:request(trainId, freePlay, cab)
+	if self.pending ~= nil or connection() == nil then
+		return;
+	end;
+	self.pending = { trainId = trainId, freePlay = freePlay, cab = cab, since = now() };
+	self.stats.requested = self.stats.requested + 1;
+	MP_Net:sendReliable(connection(), MP_Msg.TAKEOVER_REQUEST, { trainId = trainId });
+end;
+
+--- TAKEOVER_REPLY from the server.
+function MP_Takeover:onReply(data)
+	local pending = self.pending;
+	if pending == nil or pending.trainId ~= data.trainId then
+		return;
+	end;
+	self.pending = nil;
+	if data.ok ~= 1 then
+		self.stats.denied = self.stats.denied + 1;
+		pending.freePlay:showMessage(T("$MP_Takeover_Denied", tostring(data.reason)));
+		if pending.cab.currentUser ~= nil then
+			pending.cab:setCurrentUser(nil);
+		end;
+		return;
+	end;
+	self.stats.granted = self.stats.granted + 1;
+	local ok, err = pcall(self.startDriving, self, pending);
+	if not ok then
+		log("Error taking over train %d: %s", pending.trainId, tostring(err));
+		pcall(pending.freePlay.showMessage, pending.freePlay, "$SSB_FreePlay_TimetableAssignmentFailed");
+		self:handBack("error");
+	end;
+end;
+
+--- The server granted the take-over: the train is ours, the local AI drives it.
+function MP_Takeover:startDriving(pending)
+	local trainId = pending.trainId;
+	local puppet = MP_Puppets.puppets[trainId];
+	local train = MP_World.trains[trainId];
+	if puppet == nil or train == nil then
+		error("the train is gone");
+	end;
+	local composition = puppet.composition;
+	local timetable = composition.timetable;
+	if timetable == nil then
+		error("the train has no timetable here");
+	end;
+	local stopIndex = math.max(train.stopIndex or 1, 1);
+
+	MP_Puppets:release(trainId);		-- the puppet controller lets go
+	self.driving = { trainId = trainId, composition = composition, freePlay = pending.freePlay,
+		service = train.service, reportTimer = 0 };
+	self:startLocalAI(timetable, stopIndex, true);
+
+	pending.freePlay:showMessage(T("$MP_Takeover_AIDrives", serviceName(self.driving)));
+	log("Took over train %d (%s): the local AI drives", trainId, tostring(train.service));
+end;
+
+---------------------------------------------------------------------------------------
+-- local AI
+
+--- The game's AI may not remove a train the server owns: traffic density doesn't apply
+--- (the server runs it), and the end of its timetable hands it back to the server.
+function MP_Takeover:guard(ai, timetable)
+	local composition = ai.trainComposition;
+	timetable.shouldRunForCurrentDensity = function()
+		return true;
+	end;
+
+	local update = ai.update;
+	ai.update = function(controller, dt)
+		composition.mpNoDestroy = true;
+		local ok, err = pcall(update, controller, dt);
+		composition.mpNoDestroy = nil;
+		if not ok then
+			error(err, 0);
+		end;
+	end;
+	ai.onTimetableCompleted = function()
+		MP_Takeover:onLocalServiceEnded(composition);
+	end;
+
+	if not composition.mpDestroyGuard then
+		composition.mpDestroyGuard = true;
+		local destroy = composition.destroy;
+		composition.destroy = function(c, ...)
+			if c.mpNoDestroy then
+				if not c.mpDestroyWarned then
+					c.mpDestroyWarned = true;
+					log("The game's AI wanted to remove train %s: kept, the server owns it", tostring(c.mpTrainId));
+				end;
+				return;
+			end;
+			return destroy(c, ...);
+		end;
+	end;
+end;
+
+function MP_Takeover.unguard(composition)
+	if composition ~= nil and composition.mpDestroyGuard then
+		rawset(composition, "destroy", nil);		-- the class's again
+		composition.mpDestroyGuard, composition.mpNoDestroy, composition.mpDestroyWarned = nil, nil, nil;
+	end;
+end;
+
+--- The game's AI drives our train: a TrainAIController with the train's timetable.
+---@param atStop boolean standing at the stop stopIndex (departs from there), else on its way to it
+function MP_Takeover:startLocalAI(timetable, stopIndex, atStop)
+	local driving = self.driving;
+	local composition = driving.composition;
+	if composition:getIsAIControlled() then
+		composition:setIsAIControlled(false);		-- the puppet's controller goes
+	end;
+	composition:setIsAIControlled(true, true);		-- a new TrainAIController, set up here
+	local ai = composition.aiController;
+	if ai == nil then
+		error("the game created no AI controller");
+	end;
+	self:guard(ai, timetable);
+	ai:onTimetableChanged(timetable, stopIndex, atStop);
+	driving.mode, driving.ai = "ai", ai;
+end;
+
+local function destroyLocalTrip(composition)
+	local trip = g_controlCenter ~= nil and g_controlCenter:findTripByComposition(composition) or nil;
+	if trip ~= nil then
+		trip:destroy(true);
+	end;
+end;
+
+--- The local AI finished the train's timetable: the server takes it back (and plans what
+--- the train does next). Handled in the next update, outside the AI's own.
+function MP_Takeover:onLocalServiceEnded(composition)
+	if MP_Takeover.isDrivingComposition(composition) and self.driving.mode == "ai" then
+		self.driving.serviceEnded = true;
+	end;
+end;
+
+---------------------------------------------------------------------------------------
+-- switching: take control, let the AI drive, release
+
+--- Menu "Take Control" (or sitting down in the cab): the player drives from now on.
+--- Only while the train stands: the game's take-over starts the player's tasks there.
+function MP_Takeover:takeControl(freePlay)
+	local driving = self.driving;
+	if driving == nil or driving.mode ~= "ai" then
+		return false;
+	end;
+	local composition = driving.composition;
+	if not MP_Takeover.isStanding(composition) then
+		freePlay:showMessage(T("$MP_Takeover_StandFirst"));
+		return false;
+	end;
+	local ai = composition.aiController;
+	local timetable = composition.timetable or (ai ~= nil and ai.timetable) or nil;
+	local stopIndex = ai ~= nil and ai.currentStopIndex or 1;
+	if stopIndex == nil or stopIndex < 1 then
+		stopIndex = 1;
+	end;
+	if timetable == nil then
+		freePlay:showMessage("$SSB_FreePlay_AITrainNoService");
+		return false;
+	end;
+
+	-- AI off first: the game's take-over then keeps the cab as it is (it shuts down the
+	-- active cab of a train it takes from the AI)
+	composition:setIsAIControlled(false);
+	driving.ai = nil;
+	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
+	if not ok or not started then
+		reason = ok and reason or started;
+		log("Train %d: taking control failed: %s", driving.trainId, tostring(reason));
+		freePlay:showMessage("$SSB_FreePlay_TimetableAssignmentFailed");
+		self:startLocalAI(timetable, stopIndex, doorsOpen(composition));
+		return false;
+	end;
+	driving.mode = "player";
+	driving.playerTimetable, driving.playerStop = timetable, stopIndex;
+	freePlay:showMessage("$SSB_FreePlay_ServiceTakenOver", serviceName(driving));
+	log("Train %d: the player has control", driving.trainId);
+	return true;
+end;
+
+--- The stop the player's service is at or heads for, from the player's tasks. The game's
+--- own answer (getActiveService) stays at the stop where the player took control: its
+--- ControlCenter doesn't know the timetable of a server train. Tasks without a stop (cab,
+--- login) keep the last one.
+function MP_Takeover:updatePlayerStop()
+	local driving = self.driving;
+	local task = g_scenario ~= nil and g_scenario.currentTask or nil;
+	if task ~= nil and task.stopIndex ~= nil and task.timetable ~= nil then
+		driving.playerTimetable, driving.playerStop = task.timetable, task.stopIndex;
+	end;
+	return driving.playerTimetable, driving.playerStop;
+end;
+
+--- The sandbox's "Hand Over Service" (menu tile, or its prompt after leaving the cab for
+--- long): the local AI drives on from where the player's service is.
+function MP_Takeover:letAIDrive(freePlay)
+	local driving = self.driving;
+	if driving == nil or driving.mode ~= "player" then
+		return false;
+	end;
+	local composition = driving.composition;
+	local _, timetable, stopIndex = freePlay:getActiveService();
+	local playerTimetable, playerStop = self:updatePlayerStop();
+	if playerStop ~= nil then
+		timetable, stopIndex = playerTimetable, playerStop;
+	end;
+	timetable = timetable or composition.timetable;
+	if timetable == nil then
+		self:handBack("no timetable for the AI");
+		freePlay:showMessage(T("$MP_Takeover_Released", serviceName(driving)));
+		return true;
+	end;
+	pcall(freePlay._clearPlayerTasks, freePlay);
+	pcall(freePlay._clearService, freePlay);
+	pcall(destroyLocalTrip, composition);		-- its stops end in despawning; the server plans
+
+	local atStop = MP_Takeover.isStanding(composition) and doorsOpen(composition);
+	self:startLocalAI(timetable, math.max(stopIndex or 1, 1), atStop);
+	freePlay:showMessage("$SSB_FreePlay_ServiceHandedToAI", serviceName(driving));
+	log("Train %d: the local AI drives", driving.trainId);
+	return true;
+end;
+
+--- Menu "Release Train": asks, then gives the train back to the server.
+function MP_Takeover:promptRelease(freePlay)
+	local driving = self.driving;
+	if driving == nil then
+		return;
+	end;
+	local name = serviceName(driving);
+	freePlay:showConfirmation(T("$MP_Takeover_ConfirmRelease", name), function()
+		if self.driving == driving and self:handBack("released") then
+			freePlay:showMessage(T("$MP_Takeover_Released", name));
+		end;
+	end, nil);
+end;
+
+--- Gives the train back to the server's AI; the puppet follows the server again.
+---@param reason string for the log
+function MP_Takeover:handBack(reason)
+	local driving = self.driving;
+	self.driving = nil;
+	if driving == nil then
+		return false;
+	end;
+	if connection() ~= nil then
+		MP_Net:sendReliable(connection(), MP_Msg.HANDBACK, { trainId = driving.trainId });
+	end;
+	self.stats.handedBack = self.stats.handedBack + 1;
+	if driving.mode == "player" and driving.freePlay ~= nil then
+		pcall(driving.freePlay._clearPlayerTasks, driving.freePlay);
+		pcall(driving.freePlay._clearService, driving.freePlay);
+	end;
+	MP_Takeover.unguard(driving.composition);
+	pcall(destroyLocalTrip, driving.composition);
+	MP_Puppets:adopt(driving.trainId);
+	log("Train %d handed back (%s)", driving.trainId, tostring(reason));
+	return true;
+end;
+
+--- Replaces SSB_FreePlayController:handOverService for our train: the game hands the
+--- player's service to the AI (prompt after leaving the cab for long): the local AI.
+function MP_Takeover:onGameHandOver(freePlay, composition)
+	if not MP_Takeover.isDrivingComposition(composition) then
+		return false;
+	end;
+	if self.driving.mode == "player" then
+		self:letAIDrive(freePlay);
+	end;
+	return true;
+end;
+
+--- Tiles for the sandbox menu (MP_GameMode). As the sandbox, "Hand Over Service" is
+--- always there (locked without a service of the player's); while the local AI drives
+--- our train, "Take Control" takes its place. "Release Train" while a train is ours.
+function MP_Takeover:getMenuActions(freePlay)
+	local driving = self.driving;
+	local actions = {};
+	if driving ~= nil and driving.mode == "ai" then
+		local cab = freePlay:_getDriverCab();
+		local inOwnCab = cab ~= nil and cab:getVehicle():getTrainComposition() == driving.composition;
+		local standing = MP_Takeover.isStanding(driving.composition);
+		table.insert(actions, {
+			iconPath		= MP_Takeover.ICON_CONTROL,
+			title			= "$MP_Menu_TakeControl",
+			isAvailable		= inOwnCab and standing,
+			unavailableText	= not inOwnCab and "$SSB_FreePlay_Menu_EnterCabFirst" or "$MP_Takeover_StandFirst",
+			run				= function(fp) self:takeControl(fp); end,
+		});
+	else
+		-- the sandbox's own tile: its question, then handOverService (MP_GameMode: our letAIDrive)
+		table.insert(actions, {
+			iconPath		= MP_Takeover.ICON_CONTROL,
+			title			= "$SSB_FreePlay_Menu_HandOverService",
+			isAvailable		= driving ~= nil and driving.mode == "player",
+			unavailableText	= "$SSB_FreePlay_NoActiveService",
+			run				= function(fp)
+				fp.outsideHandoverPrompted = true;
+				fp:promptActiveServiceHandover();
+			end,
+		});
+	end;
+	if driving ~= nil then
+		table.insert(actions, {
+			iconPath	= MP_Takeover.ICON_RELEASE,
+			title		= "$MP_Menu_ReleaseTrain",
+			isAvailable	= true,
+			run			= function(fp) self:promptRelease(fp); end,
+		});
+	end;
+	return actions;
+end;
+
+MP_Takeover.ICON_CONTROL = "/SubwaySim2_Core/UI/Icons/Joystick.Joystick";
+MP_Takeover.ICON_RELEASE = "/SubwaySim2_Core/UI/Icons/IconTrain.IconTrain";
+
+---------------------------------------------------------------------------------------
+-- driving
+
+function MP_Takeover:report()
+	local driving = self.driving;
+	local composition = driving.composition;
+	local direction = composition:getActiveDirection();
+	if direction == 0 or direction == nil then
+		direction = 1;
+	end;
+	local segment, distance = MP_PuppetController.getLeadingEnd({ trainComposition = composition }, direction);
+	if segment == nil then
+		return;
+	end;
+	local doors = composition.allDoorsClosed ~= nil and not composition:allDoorsClosed();
+	MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, {
+		trainId		= driving.trainId,
+		segment		= segment,
+		distance	= distance,
+		speed		= composition:getCurrentSpeed(true),
+		doors		= doors and 1 or 0,
+	});
+	-- which doors: sides unlocked, single doors open (others see them on their puppets)
+	local ok, err = pcall(MP_Doors.report, driving, function(data)
+		MP_Net:send(connection(), MP_Msg.PLAYER_DOORS, data);
+	end);
+	if not ok and not driving.doorsWarned then
+		driving.doorsWarned = true;
+		log("Error reporting the train's doors: %s", tostring(err));
+	end;
+	-- lights, cabs, announcements (MP_Vehicle): the server passes them on to who sees them
+	ok, err = pcall(MP_Vehicle.report, driving, function(data)
+		MP_Net:sendReliable(connection(), MP_Msg.PLAYER_VEHICLE, data);
+	end);
+	if not ok and not driving.vehicleWarned then
+		driving.vehicleWarned = true;
+		log("Error reporting the train's lights and cabs: %s", tostring(err));
+	end;
+end;
+
+function MP_Takeover:updateNoPause(dt)
+	if self.pending ~= nil and now() - self.pending.since > REQUEST_TIMEOUT then
+		local pending = self.pending;
+		self.pending = nil;
+		pcall(pending.freePlay.showMessage, pending.freePlay, T("$MP_Takeover_NoAnswer"));
+	end;
+
+	local driving = self.driving;
+	if driving == nil then
+		return;
+	end;
+	if MP_Session.state ~= "connected" or not MP_Puppets.isActive() then
+		MP_Takeover.unguard(driving.composition);
+		self.driving = nil;			-- the session is over; the server hands it back itself
+		return;
+	end;
+	if driving.composition.killPending or MP_World.trains[driving.trainId] == nil then
+		log("Train %d is gone", driving.trainId);
+		MP_Takeover.unguard(driving.composition);
+		self.driving = nil;
+		return;
+	end;
+	if driving.serviceEnded then
+		self:handBack("end of the timetable");
+		pcall(driving.freePlay.showMessage, driving.freePlay, "$SSB_FreePlay_ServiceFinished");
+		return;
+	end;
+	if driving.mode == "ai" and driving.composition.aiController ~= driving.ai then
+		-- the game's AI let go (a stop that hands the train to the player)
+		self:handBack("the game's AI let go");
+		pcall(driving.freePlay.showMessage, driving.freePlay, T("$MP_Takeover_Released", serviceName(driving)));
+		return;
+	end;
+	if driving.mode == "player" then
+		if driving.freePlay:getActiveService() == nil then
+			-- the player finished the service (SSB_FreePlayController:onServiceCompleted, which
+			-- also tells the player)
+			self:handBack("end of the player's service");
+			return;
+		end;
+		self:updatePlayerStop();
+	end;
+
+	driving.reportTimer = driving.reportTimer - dt;
+	if driving.reportTimer <= 0 then
+		driving.reportTimer = REPORT_INTERVAL;
+		local ok, err = pcall(self.report, self);
+		if not ok and not driving.warned then
+			driving.warned = true;
+			log("Error reporting the train's position: %s", tostring(err));
+		end;
+	end;
+end;
+
+function MP_Takeover:getStatusText()
+	local s = self.stats;
+	return string.format("%s; requested %d, granted %d, denied %d, handed back %d",
+		self.driving ~= nil and string.format("train %d (%s)", self.driving.trainId, tostring(self.driving.mode)) or "no train",
+		s.requested, s.granted, s.denied, s.handedBack);
+end;
+
+MP_Gate.addListener(MP_Takeover);

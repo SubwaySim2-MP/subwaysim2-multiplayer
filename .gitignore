@@ -4,5 +4,10 @@
 !/data/README.md
 __pycache__/
 *.pyc
+# Unreal builds
+*.pak
+/mods/*/Binaries/
+/mods/*/Intermediate/
+/mods/*/Saved/
 # a host's own config (may hold a password); the example is mp-server.example.toml
 /mp-server.toml

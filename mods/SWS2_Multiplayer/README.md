@@ -1,0 +1,62 @@
+# SubwaySim 2 Multiplayer: the game mod
+
+`SWS2_Multiplayer` turns SubwaySim 2 into a client of a dedicated multiplayer server. The
+server runs the world (clock, weather, AI traffic, signals); players join, take over
+server trains and see each other: as characters walking around, riding along in trains
+and sitting in cabs, and their trains' doors, lights and cabs.
+
+The server, the relay and the launcher are in the same repository, see its
+[README](../../README.md).
+
+## Players
+
+Install the launcher and the mod's pak from the releases, pick a server and press Play.
+The launcher prepares the mod and starts the game, which joins by itself. The mod does
+nothing unless the launcher started the game: no network, no keys, no changes to the game
+(`Lua/MP_Gate.lua`). Single-player is untouched, also with the mod installed.
+
+In the game you start on foot at a station. To take over a train, sit down in its cab
+while it stands at a platform with open doors and confirm, as in the sandbox. The game's
+AI then keeps driving it for you until you take control: **Take Control** in the sandbox
+menu, or sit down in its cab again (while the train stands). The sandbox's **Hand Over
+Service** gives it back to the AI, and **Release Train** gives it back to the server. In
+the pause menu, **Leave Server** closes the game and **Reconnect** joins the same server
+again.
+
+Other players appear as their career driver character (the one picked in the game's
+career profile) with their name above them, within 500 m of you. In a train they ride
+along in their car; in a cab they are the driver you see through the window.
+
+Texts are the game's own where it has them, in every language of the game; the
+mod's few own texts are in English and German.
+
+## This folder
+
+| Path | What |
+|---|---|
+| `Lua/` | the mod's scripts; `MP_Protocol.lua` and `MP_Config.lua` define the network protocol |
+| `Content/UI/WBP_MP_NameTag` | the name tag above other players (widget for `MP_NameTag` in `Lua/MP_Avatars.lua`) |
+| `SWS2_Multiplayer.uplugin` | the Unreal plugin the release pak is built from |
+| `tests/` | Lua tests in Python with [lupa](https://pypi.org/project/lupa/) (LuaJIT): `pip install lupa`, then `python tests/test_<name>.py`. `test_signals.py` has an extra part that needs the game's Lua scripts (`MP_GAME_LUA`), skipped without |
+
+The release pak is built in the SubwaySim 2 modding kit and attached to the GitHub release.
+
+**Protocol changes:** bump `PROTOCOL_VERSION` in `Lua/MP_Config.lua`, and
+change `mp-proto` in the same commit. `cargo test` compares the two.
+
+**Testing in the game without a pak:** copy the `Lua` folder's files to
+`Documents\My Games\SubwaySim 2\Mods\SWS2_Multiplayer\`. Loose files shadow the pak file by
+file until they are deleted. Loose Lua has no widgets: without a pak that contains
+`Content/UI/WBP_MP_NameTag` there are no name tags (the avatars themselves work).
+
+**Developer mode:** without the launcher the mod stays inactive. To test without it,
+create `Documents\My Games\SubwaySim 2\MP_Dev.lua` containing
+`return { debugKeys = true };`. The mod is then always active, with the debug keys
+(main menu): Ctrl+Shift+J join, L leave, N status, T test chat, G go to a server train.
+Delete the file to get the player's behaviour back.
+
+## License
+
+Copyright (C) 2026 the SubwaySim2-MP contributors.
+
+Licensed under the [GNU General Public License v3.0](LICENSE) or later. You may use, change and share it; if you distribute a changed version, you must publish its source under the same license. SubwaySim 2 and its content belong to their owners and are not covered by this license.

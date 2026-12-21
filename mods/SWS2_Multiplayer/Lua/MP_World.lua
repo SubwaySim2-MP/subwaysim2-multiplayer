@@ -1,0 +1,284 @@
+--
+--
+-- U-Bahn Sim Berlin
+-- Module MP_World.lua
+--
+-- Client copy of the server's world: world clock and the AI trains the
+-- server simulates. Filled by MP_Session from WORLD_CLOCK, TRAIN_SPAWN, TRAIN_REMOVE and
+-- TRAIN_STATES. Positions are server map coordinates (segment id + distance in metres
+-- from the segment start, as in the map export). Showing the trains in the game
+-- (puppets) builds on this store.
+--
+--
+-- Author:	divadsn
+-- Date:	16/12/2026
+--
+--
+
+MP_World = MP_World or {};
+
+function MP_World:reset()
+	self.clock		= nil;		-- { day, minute, timescale, weather, receivedAt }
+	self.trains		= {};		-- trainId -> { id, line, service, composition, length, hidden, load, doors, segment, distance, speed, updatedAt }
+								-- doors: "closed", "open" (stopped, doors released) or "closing"; load: percent of the seats
+	self.trainCount	= 0;
+	self.routes		= {};		-- "trainId:signal" -> { trainId, signal, route, target, receivedAt }: signal routes set by the server
+	self.routeCount	= 0;
+end;
+
+local function routeKey(trainId, signal)
+	return tostring(trainId) .. ":" .. tostring(signal);
+end;
+
+function MP_World:removeRoute(key)
+	if self.routes[key] ~= nil then
+		self.routes[key] = nil;
+		self.routeCount = self.routeCount - 1;
+	end;
+end;
+
+--- Current world time, extrapolated from the last WORLD_CLOCK.
+---@return number|nil day days since 1970-01-01
+---@return number|nil minute minute of the day (fractional)
+function MP_World:getTime()
+	local clock = self.clock;
+	if clock == nil then
+		return nil, nil;
+	end;
+	local minute	= clock.minute + (MP_Net.now() - clock.receivedAt) * clock.timescale / 60;
+	local days		= math.floor(minute / 1440);
+	return clock.day + days, minute - days * 1440;
+end;
+
+--- World time as the game's environment time (os.time of the local wall clock, as
+--- Environment:setTime expects it), with fractions of a second.
+---@return number|nil
+function MP_World:getOSTime()
+	local day, minute = self:getTime();
+	if day == nil then
+		return nil;
+	end;
+	local date		= os.date("!*t", day * 86400);
+	local seconds	= minute * 60;
+	local whole		= math.floor(seconds);
+	return os.time({
+		year	= date.year,
+		month	= date.month,
+		day		= date.day,
+		hour	= math.floor(whole / 3600),
+		min		= math.floor(whole / 60) % 60,
+		sec		= whole % 60,
+	}) + (seconds - whole);
+end;
+
+--- Weather preset (EWeatherPreset) of the server, nil before the first WORLD_CLOCK.
+function MP_World:getWeather()
+	if self.clock == nil or self.clock.weather == 0 then
+		return nil;
+	end;
+	return self.clock.weather;
+end;
+
+--- World time as text, e.g. "2026-12-16 07:30:12".
+function MP_World:getTimeText()
+	local day, minute = self:getTime();
+	if day == nil then
+		return "-";
+	end;
+	local seconds = math.floor(minute * 60);
+	return string.format("%s %02d:%02d:%02d", os.date("!%Y-%m-%d", day * 86400),
+		math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60);
+end;
+
+function MP_World:onMessage(msgType, data)
+	if msgType == MP_Msg.WORLD_CLOCK then
+		self.clock = { day = data.day, minute = data.minute, timescale = data.timescale, weather = data.weather, receivedAt = MP_Net.now() };
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_STATES then
+		local now = MP_Net.now();
+		for _, state in ipairs(data.trains) do
+			local train = self.trains[state.id];
+			if train ~= nil then
+				train.segment	= state.segment;
+				train.distance	= state.distance;
+				train.speed		= state.speed;
+				train.updatedAt	= now;
+			end;
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_DOORS then
+		MP_Doors.receive(self.trains[data.trainId], data, MP_Session.server ~= nil and MP_Session.server.playerId or nil);
+		return true;
+
+	elseif msgType == MP_Msg.AVATARS then
+		MP_Avatars:receive(data);
+		return true;
+	end;
+	return false;
+end;
+
+function MP_World:onReliableMessage(msgType, data)
+	if msgType == MP_Msg.TRAIN_SPAWN then
+		if self.trains[data.trainId] == nil then
+			self.trainCount = self.trainCount + 1;
+		end;
+		self.trains[data.trainId] = {
+			id			= data.trainId,
+			line		= data.line,
+			service		= data.service,
+			composition	= data.composition,
+			baseComposition = data.baseComposition,	-- when composition (a repaint) is missing
+			length		= data.length,
+			hidden		= data.hidden ~= 0,
+			load		= data.load,
+			doors		= "closed",
+			tripKey		= data.tripKey,		-- the game's timetable id without the date prefix
+			tripDay		= data.tripDay,		-- day of the day plan (days since 1970-01-01)
+			stopIndex	= data.stopIndex,	-- 1-based in the game's stop list, 0 unknown
+			speed		= 0,
+		};
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_STOP then
+		local train = self.trains[data.trainId];
+		if train ~= nil then
+			train.load		= data.load;
+			train.doors		= data.doors ~= 0 and "open" or "closed";
+			train.tripKey	= data.tripKey;
+			train.tripDay	= data.tripDay;
+			train.stopIndex	= data.stopIndex;
+			train.atStop	= data.stopIndex;	-- standing at this stop (TRAIN_SPAWN: heading for it)
+			train.departed	= false;
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_DEPART then
+		local train = self.trains[data.trainId];
+		if train ~= nil then
+			train.load		= data.load;
+			train.doors		= "closing";
+			train.departed	= true;			-- left stopIndex (until TRAIN_STOP at the next one)
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_REMOVE then
+		if self.trains[data.trainId] ~= nil then
+			self.trains[data.trainId] = nil;
+			self.trainCount = self.trainCount - 1;
+		end;
+		for key, route in pairs(self.routes) do
+			if route.trainId == data.trainId then
+				self:removeRoute(key);
+			end;
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.ROUTE_SET then
+		local key = routeKey(data.trainId, data.signal);
+		if self.routes[key] == nil then
+			self.routeCount = self.routeCount + 1;
+		end;
+		self.routeSeq = (self.routeSeq or 0) + 1;
+		self.routes[key] = { key = key, trainId = data.trainId, signal = data.signal, route = data.route, target = data.target,
+							 speed = (data.speed or 0) > 0 and data.speed or nil, receivedAt = MP_Net.now(), seq = self.routeSeq };
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_CONTROL then
+		local train = self.trains[data.trainId];
+		if train ~= nil then
+			local driverId = data.playerId ~= 0 and data.playerId or nil;
+			if driverId ~= train.driverId then
+				train.doorMirror = nil;		-- the new driver's doors come with its own numbers
+				train.vehicleMirror = nil;	-- as do its lights and cabs (MP_Vehicle)
+				train.vehicleEvents = nil;
+			end;
+			train.driverId = driverId;
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.PLAYER_LOOK then
+		MP_Avatars:receiveLook(data);
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_VEHICLE then
+		MP_Vehicle.receive(self.trains[data.trainId], data, MP_Session.server ~= nil and MP_Session.server.playerId or nil);
+		return true;
+
+	elseif msgType == MP_Msg.TAKEOVER_REPLY then
+		if MP_Takeover ~= nil then
+			MP_Takeover:onReply(data);
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.ROUTE_CANCEL then
+		self:removeRoute(routeKey(data.trainId, data.signal));
+		return true;
+	end;
+	return false;
+end;
+
+--- The server train running a game timetable, or nil (index rebuilt at most once a second).
+function MP_World:trainForTimetable(timetable)
+	local time = MP_Net.now();
+	if self.timetableTrains == nil or time > (self.timetableTrainsAt or 0) + 1.0 then
+		self.timetableTrains, self.timetableTrainsAt = {}, time;
+		for _, train in pairs(self.trains) do
+			local tt = train.tripKey ~= nil and train.tripKey ~= "" and MP_Puppets:findTimetable(train.tripKey, train.tripDay) or nil;
+			if tt ~= nil then
+				self.timetableTrains[tt] = train;
+			end;
+		end;
+	end;
+	return self.timetableTrains[timetable];
+end;
+
+--- ControlCenter:hasTrainDeparted for a timetable a server train runs: has it left the
+--- stop with this index? nil when no server train runs it (or its stop is unknown).
+function MP_World:hasDeparted(timetable, stopIndex)
+	local train = self:trainForTimetable(timetable);
+	if train == nil or train.stopIndex == nil or train.stopIndex < 1 or stopIndex == nil then
+		return nil;
+	end;
+	if stopIndex ~= train.stopIndex then
+		return stopIndex < train.stopIndex;
+	end;
+	return train.departed == true;
+end;
+
+function MP_World:getStatusText()
+	local moving, visible = 0, 0;
+	for _, train in pairs(self.trains) do
+		if not train.hidden then
+			visible = visible + 1;
+		end;
+		if (train.speed or 0) > 0.1 then
+			moving = moving + 1;
+		end;
+	end;
+	local timescale = self.clock ~= nil and self.clock.timescale or 1;
+	return string.format("world %s (x%g, weather %s), %d trains (%d visible, %d moving)",
+		self:getTimeText(), timescale, tostring(self:getWeather() or "-"), self.trainCount, visible, moving);
+end;
+
+--- One line per train, for the debug log.
+function MP_World:getTrainListText()
+	local ids = {};
+	for id in pairs(self.trains) do
+		table.insert(ids, id);
+	end;
+	table.sort(ids);
+	local lines = {};
+	for _, id in ipairs(ids) do
+		local train = self.trains[id];
+		table.insert(lines, string.format("%5d %-4s %-28s seg %5s %7.1f m %5.1f km/h doors %-7s load %3d%% %s%s", id, train.line, train.service,
+			tostring(train.segment or "-"), train.distance or 0, (train.speed or 0) * 3.6, train.doors, train.load or 0, train.composition,
+			train.hidden and " (hidden)" or ""));
+	end;
+	return table.concat(lines, "\n");
+end;
+
+if MP_World.trains == nil then
+	MP_World:reset();
+end;
