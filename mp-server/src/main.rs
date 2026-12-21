@@ -18,8 +18,9 @@
 //! mp-server.example.toml) sets the name, the map, the password, max players and
 //! repaints. Command line options override name, map and max players.
 //!
-//! Players on the LAN connect over UDP (Ctrl+Shift+J in the game searches for the server);
-//! players elsewhere run mp-relay, which connects to the WebSocket port.
+//! Players join with mp-launcher, which connects to the WebSocket port. In the mod's
+//! developer mode (MP_Dev.lua) the game also finds servers on the LAN over UDP with
+//! Ctrl+Shift+J; mp-relay does the same for a server elsewhere.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

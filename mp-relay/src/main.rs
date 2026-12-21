@@ -53,7 +53,8 @@ async fn main_async(args: Args) -> Result<(), String> {
         while let Some(ev) = ev_rx.recv().await {
             log(ev.to_string());
             if matches!(ev, mp_relay::RelayEvent::Listening(_)) {
-                log("In the game: Ctrl+Shift+J searches for servers and finds the relay.");
+                log("In the game: Ctrl+Shift+J in the main menu finds the relay. This needs the mod's developer mode:");
+                log(r"  Documents\My Games\SubwaySim 2\MP_Dev.lua containing: return { debugKeys = true };");
             }
         }
     });
