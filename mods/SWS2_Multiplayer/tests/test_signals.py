@@ -337,8 +337,22 @@ def main():
           A.getShowsStopAspect = function() return A.currentAspect == "Hp0" end
           A.getSpeedLimit = function() return 25 end
           step(); intoB._hasTrainEntered = true; A.currentAspect = "Hp0"; step()""")
-    check(ev("MP_Signals.passed[9]") == "Go#D1 Hp3 25", "the signal passed last, as it was before the train passed")
+    check(ev("MP_Signals.passed[9]") == "Go#D1 Hp3 25, route by speed", "the signal passed last, as it was before the train passed")
     ex('send("TRAIN_REMOVE", { trainId = 9, reason = 0 }); step()')
+
+    print("== why a signal of an interlocking shows its aspect, for the log")
+    ex("""shownFor = nil
+          local il = { onRouteShown = function(m, rs, route) shownFor = route end }
+          MP_Signals.installOwnLocks({ isPathLocked = function() return false end, getInterlocking = function() return il end })
+          local a, b, c = { signal = { name = "Go#D1" } }, { signal = { name = "Go#A1" } }, nil
+          local onward = { mpTrainId = 7, sourceTrigger = b, targetTrigger = c }
+          choice = { mpTrainId = 6, sourceTrigger = a, targetTrigger = b, nextSection = onward }
+          d16 = { name = "d1-6" }
+          il:onRouteShown(choice, d16)
+          own = { sourceTrigger = a, targetTrigger = b }
+          il:onRouteShown(own, d16)""")
+    check(ev("choice.mpChoice") == "d1-6 (train 6 Go#D1>Go#A1, train 7 Go#A1>-)", "the route and the sections ahead")
+    check(ev("shownFor == d16") and ev("own.mpChoice") is None, "the game's own function still runs; its own trains are left alone")
 
     print("== background traffic (timetable hidden from the menus)")
     n, wanted = ev("count()"), ev("MP_World.routeCount")

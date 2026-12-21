@@ -180,6 +180,34 @@ function MP_Signals.installOwnLocks(controlCenter)
 			end);
 		end;
 	end;
+
+	-- for the log: which of the interlocking's routes gave a signal its aspect, and the
+	-- routes ahead the game knew at that moment (its choice depends on them)
+	if interlocking ~= nil and interlocking.onRouteShown ~= nil then
+		local onRouteShown = interlocking.onRouteShown;
+		interlocking.onRouteShown = function(manager, routeSection, route, ...)
+			if routeSection.mpTrainId ~= nil then
+				local ok, why = pcall(MP_Signals.describeChoice, routeSection, route);
+				routeSection.mpChoice = ok and why or ("? " .. tostring(why));
+			end;
+			return onRouteShown(manager, routeSection, route, ...);
+		end;
+	end;
+end;
+
+--- "d1-6 (train 6 Go#D1>Go#A1, train 6 Go#A1>-)": the interlocking route and the train's
+--- route sections from the signal on.
+function MP_Signals.describeChoice(routeSection, route)
+	local function nameOf(trigger)
+		return trigger ~= nil and trigger.signal ~= nil and tostring(trigger.signal.name) or "-";
+	end;
+	local parts, section = {}, routeSection;
+	while section ~= nil and #parts < 4 do
+		table.insert(parts, string.format("train %s %s>%s%s", tostring(section.mpTrainId), nameOf(section.sourceTrigger),
+			nameOf(section.targetTrigger), section.isKilled and " (gone)" or ""));
+		section = section.nextSection;
+	end;
+	return string.format("%s (%s)", tostring(route ~= nil and route.name or nil), table.concat(parts, ", "));
 end;
 
 --- Self-block signals: how many blocks are free for the train whose route starts here?
@@ -273,7 +301,8 @@ function MP_Signals:noteAspect(applied)
 			self.passed[applied.route.trainId] = applied.shown;
 		end;
 	elseif signal.getShowsStopAspect ~= nil and not signal:getShowsStopAspect() then
-		applied.shown = string.format("%s %s %s", tostring(signal.name), tostring(signal.currentAspect), tostring(signal:getSpeedLimit()));
+		applied.shown = string.format("%s %s %s, route %s", tostring(signal.name), tostring(signal.currentAspect), tostring(signal:getSpeedLimit()),
+			applied.routeSection.mpChoice or "by speed");
 	end;
 end;
 
