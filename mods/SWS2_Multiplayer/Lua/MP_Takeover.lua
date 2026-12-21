@@ -61,11 +61,24 @@ end;
 ---------------------------------------------------------------------------------------
 -- may it be taken over?
 
+--- Background traffic (its timetable is `hidden`: U2, S-Bahn, depot runs): only the AI
+--- drives it. By the trip the train is on now, as a depot run may go on as a normal service;
+--- before the puppet has a timetable, by the one it was spawned with.
+function MP_Takeover.isBackground(trainId)
+	local puppet = MP_Puppets.puppets[trainId];
+	local timetable = puppet ~= nil and puppet.composition.timetable or nil;
+	if timetable ~= nil and timetable.isHidden ~= nil then
+		return timetable:isHidden() == true;
+	end;
+	local train = MP_World.trains[trainId];
+	return train ~= nil and train.hidden == true;
+end;
+
 --- A server train can be taken over while it stands at a stop with open doors and
 --- nobody drives it. (The server checks again.)
 function MP_Takeover.canTakeOver(trainId)
 	local train = MP_World.trains[trainId];
-	return train ~= nil and not train.hidden and train.driverId == nil and train.doors == "open"
+	return train ~= nil and not MP_Takeover.isBackground(trainId) and train.driverId == nil and train.doors == "open"
 		and MP_Takeover.driving == nil and MP_Takeover.pending == nil;
 end;
 
@@ -150,6 +163,7 @@ function MP_Takeover:prompt(freePlay, cab)
 	if not MP_Takeover.canTakeOver(trainId) then
 		freePlay:showMessage(T(train.driverId ~= nil and "$MP_Takeover_DrivenByOther"
 			or self.driving ~= nil and "$MP_Takeover_ReleaseFirst"
+			or MP_Takeover.isBackground(trainId) and "$SSB_FreePlay_AITrainNoService"
 			or "$MP_Takeover_OnlyAtPlatform"));
 		leaveSeat();
 		return;

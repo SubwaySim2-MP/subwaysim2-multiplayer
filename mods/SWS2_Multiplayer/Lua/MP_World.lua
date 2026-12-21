@@ -131,7 +131,7 @@ function MP_World:onReliableMessage(msgType, data)
 			composition	= data.composition,
 			baseComposition = data.baseComposition,	-- when composition (a repaint) is missing
 			length		= data.length,
-			hidden		= data.hidden ~= 0,
+			hidden		= data.hidden ~= 0,	-- background traffic when it was spawned: not for players (MP_Takeover.isBackground)
 			load		= data.load,
 			doors		= "closed",
 			tripKey		= data.tripKey,		-- the game's timetable id without the date prefix
@@ -248,18 +248,18 @@ function MP_World:hasDeparted(timetable, stopIndex)
 end;
 
 function MP_World:getStatusText()
-	local moving, visible = 0, 0;
+	local moving, background = 0, 0;
 	for _, train in pairs(self.trains) do
-		if not train.hidden then
-			visible = visible + 1;
+		if train.hidden then
+			background = background + 1;
 		end;
 		if (train.speed or 0) > 0.1 then
 			moving = moving + 1;
 		end;
 	end;
 	local timescale = self.clock ~= nil and self.clock.timescale or 1;
-	return string.format("world %s (x%g, weather %s), %d trains (%d visible, %d moving)",
-		self:getTimeText(), timescale, tostring(self:getWeather() or "-"), self.trainCount, visible, moving);
+	return string.format("world %s (x%g, weather %s), %d trains (%d background, %d moving)",
+		self:getTimeText(), timescale, tostring(self:getWeather() or "-"), self.trainCount, background, moving);
 end;
 
 --- One line per train, for the debug log.
@@ -274,7 +274,7 @@ function MP_World:getTrainListText()
 		local train = self.trains[id];
 		table.insert(lines, string.format("%5d %-4s %-28s seg %5s %7.1f m %5.1f km/h doors %-7s load %3d%% %s%s", id, train.line, train.service,
 			tostring(train.segment or "-"), train.distance or 0, (train.speed or 0) * 3.6, train.doors, train.load or 0, train.composition,
-			train.hidden and " (hidden)" or ""));
+			train.hidden and " (background)" or ""));
 	end;
 	return table.concat(lines, "\n");
 end;

@@ -5,7 +5,9 @@
 --
 -- Shows the server's AI trains in the multiplayer game mode.
 --
--- Every visible server train becomes a game train ("puppet"): a TrainComposition spawned
+-- Every server train becomes a game train ("puppet"), also those whose timetable is
+-- `hidden` (U2, S-Bahn, tram, depot runs in Berlin): the game only keeps these out of its
+-- menus, the trains themselves run as any other. A puppet is a TrainComposition spawned
 -- without a trip, flagged as AI-controlled, with MP_PuppetController as its AI. The
 -- game moves it along the track by its speed and shows or hides the vehicle bodies by
 -- camera distance, as for its own AI trains. The controller only sets the speed:
@@ -799,7 +801,7 @@ function MP_Puppets:manage()
 			if train == nil and not MP_Takeover.isDriving(id) then
 				self:remove(id);
 			end;
-		elseif train == nil or train.hidden then
+		elseif train == nil then
 			self:remove(id);
 		elseif puppet.composition.killPending or puppet.controller.needsRespawn then
 			self:remove(id);
@@ -808,7 +810,7 @@ function MP_Puppets:manage()
 	end;
 
 	for id, train in pairs(MP_World.trains) do
-		if self.puppets[id] == nil and not train.hidden and train.segment ~= nil
+		if self.puppets[id] == nil and train.segment ~= nil
 			and time - (train.updatedAt or 0) < STATE_TIMEOUT and (self.retryAt[id] or 0) <= time then
 			if not self:spawn(train) then
 				self.retryAt[id] = time + RETRY_SPAWN;

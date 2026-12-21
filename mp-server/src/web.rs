@@ -260,7 +260,7 @@ fn train_json(world: &World, train: &Train, station: &dyn Fn(&str) -> String) ->
     };
     json!({
         "id": train.id,
-        // background traffic (S-Bahn, trams): on the tracks, but not for players
+        // background traffic (in Berlin U2, S-Bahn, tram, depot runs): only the AI drives it
         "background": train.is_hidden(),
         "line": trip.map(|t| t.line.as_str()).unwrap_or(""),
         "service": trip.is_some_and(|t| t.is_service_run),

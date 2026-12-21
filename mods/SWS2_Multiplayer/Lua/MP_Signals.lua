@@ -25,8 +25,6 @@
 --   * a signal picks its aspect by whether the track ahead is free. The game leaves out
 --     what the same trip has locked; these routes have no trip, so their own locks would
 --     hold the signal at its lowest aspect (Hp4, Hp2). See installOwnLocks
--- Trains the game does not show (background traffic such as the S-Bahn: hidden, no puppet)
--- get no routes: nothing would drive through them, and their signals would stay at proceed.
 -- ROUTE_CANCEL (the server's train took another path) and TRAIN_REMOVE take routes away
 -- again. A route that cannot be set locally within a minute, or whose train already
 -- passed the signal, is given up.
@@ -106,19 +104,13 @@ function MP_Signals.findRoute(signal, index, target)
 	return nil;
 end;
 
---- The puppet of a server train, or nil (hidden, not spawned yet, being respawned).
+--- The puppet of a server train, or nil (not spawned yet, being respawned).
 function MP_Signals.compositionOf(trainId)
 	local puppet = MP_Puppets.puppets[trainId];
 	if puppet == nil or puppet.composition.killPending then
 		return nil, nil;
 	end;
 	return puppet.composition, puppet.controller;
-end;
-
---- Is this a train the game does not show? (Not known yet: no.)
-function MP_Signals.isHidden(trainId)
-	local train = MP_World.trains ~= nil and MP_World.trains[trainId] or nil;
-	return train ~= nil and train.hidden == true;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -371,9 +363,7 @@ function MP_Signals:manage()
 			self:destroy(key);			-- the server changed the route for this signal
 			applied = nil;
 		end;
-		if MP_Signals.isHidden(wanted.trainId) then
-			MP_World:removeRoute(key);
-		elseif applied == nil then
+		if applied == nil then
 			local ok, routeSection, signalOrReason = pcall(self.apply, self, wanted);
 			if ok and routeSection ~= nil then
 				self.applied[key] = { routeSection = routeSection, route = wanted, appliedAt = time, signal = signalOrReason };

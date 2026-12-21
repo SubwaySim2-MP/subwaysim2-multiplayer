@@ -595,6 +595,20 @@ def main():
     run(0.5)
     check(g.puppet() is None and L.eval("compositions[#compositions].killPending == true"), "puppet destroyed")
 
+    print("== background traffic (timetable hidden from the menus) is shown, but not taken over")
+    L.execute('''MP_World.trains[7] = { id = 7, line = "U2", composition = "Berlin_G1E_2x_NP", hidden = true, load = 20, doors = "open",
+      tripKey = "none", tripDay = 20803, stopIndex = 2, segment = 1, distance = 200, speed = 0, updatedAt = clock }''')
+    run(0.5)
+    check(L.eval("MP_Puppets.puppets[7] ~= nil and not MP_Puppets.puppets[7].composition.killPending"), "spawned")
+    check(L.eval("MP_Takeover.canTakeOver(7)") is False, "not for players")
+    L.execute('''MP_Puppets.puppets[7].composition.timetable = { isHidden = function() return hiddenNow end }; hiddenNow = false''')
+    check(L.eval("MP_Takeover.canTakeOver(7)") is True, "a depot run that goes on as a normal service: can be taken over")
+    L.execute("hiddenNow = true; MP_World.trains[7].hidden = false")
+    check(L.eval("MP_Takeover.canTakeOver(7)") is False, "a normal service that goes on as a depot run: not any more")
+    L.execute("MP_World.trains[7] = nil")
+    run(0.5)
+    check(L.eval("MP_Puppets.puppets[7]") is None, "gone with the server's train")
+
     print("== a train without a composition is not spawned")
     L.execute('MP_World.trains[6] = { id = 6, composition = "", hidden = false, segment = 1, distance = 10, speed = 0, updatedAt = clock }')
     run(0.5)

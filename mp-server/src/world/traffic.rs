@@ -288,6 +288,8 @@ impl Train {
         )
     }
 
+    /// Background traffic: the game keeps the trip out of its menus, but the train runs and
+    /// is seen as any other. Players can't take it over.
     pub fn is_hidden(&self) -> bool {
         self.trip().is_none_or(|t| t.hidden)
     }
@@ -1879,7 +1881,7 @@ impl Traffic {
         }
         let mut train = self.trains.remove(&train_id).unwrap();
         let result = if train.is_hidden() {
-            (false, "not on the map".to_string())
+            (false, "only the AI drives this train".to_string())
         } else if train.state != State::Dwell {
             (false, "the train must stand at a stop".to_string())
         } else {

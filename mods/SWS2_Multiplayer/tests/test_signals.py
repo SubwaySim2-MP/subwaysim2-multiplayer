@@ -340,12 +340,13 @@ def main():
     check(ev("MP_Signals.passed[9]") == "Go#D1 Hp3 25", "the signal passed last, as it was before the train passed")
     ex('send("TRAIN_REMOVE", { trainId = 9, reason = 0 }); step()')
 
-    print("== trains the game does not show")
+    print("== background traffic (timetable hidden from the menus)")
     n, wanted = ev("count()"), ev("MP_World.routeCount")
     ex('MP_World.trains[11] = { id = 11, hidden = true }')
     ex('send("ROUTE_SET", { trainId = 11, signal = "SIG_A", route = 1, target = "SIG_B" }); step()')
-    check(ev("count()") == n and ev("MP_World.routeCount") == wanted, "no route for them: their signals would never go back to stop")
-    ex('MP_World.trains[11] = nil')
+    check(ev("count()") == n + 1 and ev("MP_World.routeCount") == wanted + 1, "gets its routes as any other train")
+    ex('send("TRAIN_REMOVE", { trainId = 11, reason = 0 }); step()')
+    check(ev("last().destroyed") and ev("MP_World.routeCount") == wanted, "and loses them when it is gone")
 
     print("== puppet respawned or gone")
     ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" })')
