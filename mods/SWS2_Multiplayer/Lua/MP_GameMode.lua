@@ -185,9 +185,10 @@ function MP_GameMode.disableAISpawning(controlCenter)
 		-- Likewise the trains at the platforms, which the game lists by their local trips.
 		local getNextDepartures = controlCenter.getNextDepartures;
 		controlCenter.getNextDepartures = function(cc, station, ...)
-			local departures = getNextDepartures(cc, station, ...);
-			local ok, result = pcall(MP_World.addTrainsAtPlatforms, MP_World, station, departures);
-			return ok and result or departures;
+			local args = { ... };
+			return MP_World:nextDepartures(station, function()
+				return getNextDepartures(cc, station, unpack(args));
+			end);
 		end;
 
 		-- Likewise the train running a timetable: the puppet of the server train. The

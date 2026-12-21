@@ -58,6 +58,7 @@ local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove pa
 local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap
 local MAX_CORRECTION	= 3.0;		-- m/s, slower than the server (catching a train that is behind us)
 local MAX_CATCH_UP		= 1.0;		-- m/s, faster than the server: stays within the signals' limits
+local NEW_TRIP_WAIT		= 2.0;		-- s after a new trip until a change of ends must have begun
 local WALK_SPEED		= 1.3888888888888888;	-- m/s: the driver walks to the other cab (TrainAIController)
 local ACCEL_MAX			= 1.0;		-- m/s2: the server drives with 0.7, a little more to catch up
 local BRAKE				= 0.8;		-- m/s2: braking curve to the server's position (TrainAIController.deceleration)
@@ -418,6 +419,7 @@ function MP_PuppetController:updateTimetable(state, dt)
 			end;
 			return;
 		end;
+		self.newTripAt = self.tripKey ~= nil and self.doorPhase == "open" and now() or nil;
 		self.tripKey, self.tripDay = state.tripKey, state.tripDay;
 		self.atStop, self.departedFrom, self.pisStop, self.shownPIS = nil, nil, nil, nil;
 		composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
@@ -496,8 +498,9 @@ local function foreachDoorManager(composition, func)
 end;
 
 --- Unlocks the doors on the platform side of every car standing at a platform.
+---@param nextTrip boolean the doors are open already and the next trip starts: everybody may stay
 ---@return boolean any car found at a platform
-function MP_PuppetController:unlockDoors(state)
+function MP_PuppetController:unlockDoors(state, nextTrip)
 	local any = false;
 	foreachDoorManager(self.trainComposition, function(vehicle, doorManager)
 		local _, platform = vehicle:getCurrentStation();
@@ -509,7 +512,7 @@ function MP_PuppetController:unlockDoors(state)
 			return;
 		end;
 		doorManager:unlockDoors(platform.platformSide * (direction == 1 and 1 or -1));
-		if (state.load or 0) == 0 then
+		if (state.load or 0) == 0 and not nextTrip then
 			doorManager:allPassengersLeave();		-- the trip ends here
 		end;
 		any = true;
@@ -592,8 +595,17 @@ function MP_PuppetController:updateDoors(state, dt)
 				MP_Puppets.stats.doorsOpened = MP_Puppets.stats.doorsOpened + 1;
 			end;
 		end;
+		-- The next trip starts with the doors open: the game's AI releases them again then
+		-- (updateOpenDoors), which announces line and direction. After changing ends, as the
+		-- cab in use announces.
+		if self.newTripAt ~= nil and self.doorPhase == "open" and now() - self.newTripAt > NEW_TRIP_WAIT
+				and self.cabChangeAt == nil and self.trainComposition:getActiveCab() ~= nil then
+			self.newTripAt = nil;
+			self:unlockDoors(state, true);
+		end;
 		return false;
 	end;
+	self.newTripAt = nil;
 
 	if self.doorPhase == "open" then
 		self.doorPhase		= "closing";

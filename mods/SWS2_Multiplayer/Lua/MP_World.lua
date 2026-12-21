@@ -284,40 +284,94 @@ function MP_World:hasDeparted(timetable, stopIndex)
 	return true;
 end;
 
---- Puts the server trains standing at the station's platforms first in its departures
---- (ControlCenter:getNextDepartures), as the game does with its own trains by their route
---- sections: at the platform they really use, and also long before or after their time.
-function MP_World:addTrainsAtPlatforms(station, departures)
-	local atPlatform, listed = {}, {};
-	for key, platform in pairs(station.platforms or {}) do
-		for composition in pairs(platform.platformSide ~= nil and platform.compositions or {}) do
-			local train = composition.mpTrainId ~= nil and self.trains[composition.mpTrainId] or nil;
-			local timetable = composition.timetable;
-			if train ~= nil and timetable ~= nil and not listed[timetable] and self:trainForTimetable(timetable) == train then
-				-- the stop it stands at, or has just left
-				for index = train.stopIndex or 0, math.max((train.stopIndex or 0) - 1, 1), -1 do
-					local stop = timetable:getStop(index);
-					if stop ~= nil and isSameStation(stop.station, station) then
-						local timeUntil, departure = timetable:getTimeUntilDeparture(index);
-						listed[timetable] = true;
-						table.insert(atPlatform, { isAtPlatform = true, timetable = timetable, stopIndex = index,
-							departure = departure, timeUntilDeparture = timeUntil, platform = tostring(key) });
-						break;
-					end;
+--- The server trains at the station's platforms or with their route set to one, as the game
+--- finds its own trains there (route sections in ControlCenter:getNextDepartures). A train
+--- the server sends to another platform than planned gets it written into its timetable (and
+--- the next trip's, if that starts there), as the game does (ControlCenterTrip): otherwise
+--- all departures of a terminus show at the planned platform.
+---@return table departure infos, table timetables listed
+function MP_World:trainsAtPlatforms(station)
+	local infos, listed = {}, {};
+	local function add(trainId, key)
+		local train = trainId ~= nil and self.trains[trainId] or nil;
+		local puppet = train ~= nil and MP_Puppets.puppets[trainId] or nil;
+		local timetable = puppet ~= nil and puppet.composition.timetable or nil;
+		if timetable == nil or listed[timetable] or self:trainForTimetable(timetable) ~= train then
+			return;
+		end;
+		-- the stop it stands at, heads for, or has just left (a player's train)
+		local current = train.stopIndex or 0;
+		for _, index in ipairs({ current, current + 1, current - 1 }) do
+			local stop = index >= 1 and timetable:getStop(index) or nil;
+			if stop ~= nil and isSameStation(stop.station, station) then
+				if tostring(stop.platform) ~= key then
+					timetable:modifyPlatform(index, key, true);
 				end;
+				local timeUntil, departure = timetable:getTimeUntilDeparture(index);
+				listed[timetable] = true;
+				table.insert(infos, { isAtPlatform = true, timetable = timetable, stopIndex = index,
+					departure = departure, timeUntilDeparture = timeUntil, platform = key });
+				return;
 			end;
 		end;
 	end;
-	if #atPlatform == 0 then
-		return departures;
-	end;
-	table.sort(atPlatform, function(a, b) return a.timeUntilDeparture < b.timeUntilDeparture; end);
-	for _, info in ipairs(departures) do
-		if not listed[info.timetable] then
-			table.insert(atPlatform, info);
+	local platforms = {};
+	for key, platform in pairs(station.platforms or {}) do
+		if platform.platformSide ~= nil then
+			platforms[tostring(key)] = platform;
 		end;
 	end;
-	return atPlatform;
+	for key, platform in pairs(platforms) do
+		for composition in pairs(platform.compositions or {}) do
+			add(composition.mpTrainId, key);
+		end;
+	end;
+	for key, platform in pairs(platforms) do
+		local section = platform.centerSegment ~= nil and g_controlCenter:getActiveRouteSection(platform.centerSegment, platform.centerDistance) or nil;
+		if section ~= nil and not section.isKilled then
+			add(section.mpTrainId, key);
+		end;
+	end;
+	return infos, listed;
+end;
+
+--- When the train of a departure leaves, as the displays show it: a trip that ends here
+--- stands for the next one from the same platform.
+local function shownTime(info)
+	local timetable = info.timetable;
+	if info.stopIndex >= timetable:getLastPassengerStopIndex(true) and timetable:continueToFollowupWithPassengers(true) then
+		return (timetable.followupTimetable:getTimeUntilDeparture(1));
+	end;
+	return info.timeUntilDeparture;
+end;
+
+--- ControlCenter:getNextDepartures with the server trains at the platforms first.
+---@param getPlanned function the game's list
+function MP_World:nextDepartures(station, getPlanned)
+	local ok, result, listed = pcall(self.trainsAtPlatforms, self, station);
+	local planned = getPlanned();		-- after the platforms are written into the timetables
+	if not ok then
+		return planned;
+	end;
+	local order = {};
+	for _, info in ipairs(planned) do
+		if not listed[info.timetable] then
+			table.insert(result, info);
+		end;
+	end;
+	for index, info in ipairs(result) do
+		order[info] = { info.isAtPlatform and 0 or 1, shownTime(info), index };
+	end;
+	table.sort(result, function(a, b)
+		local x, y = order[a], order[b];
+		for i = 1, 3 do
+			if x[i] ~= y[i] then
+				return x[i] < y[i];
+			end;
+		end;
+		return false;
+	end);
+	return result;
 end;
 
 function MP_World:getStatusText()

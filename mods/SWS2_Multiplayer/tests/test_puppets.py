@@ -379,6 +379,13 @@ def main():
     run(20, accel_to=0.0)
     run(5)
 
+    print("== the next trip starts while the doors are open, then the train changes ends")
+    L.execute('MP_World.trains[5].doors = "open"; MP_World.trains[5].load = 0; puppet().aiController.tripKey = "old"')
+    L.execute('puppet().aiController.doorPhase = "open"; for _, v in ipairs(puppet().vehicles) do v.dm.unlockedSide = nil; v.dm.allLeave = nil end')
+    run(1)
+    check(L.eval("puppet().aiController.newTripAt") is not None and L.eval("puppet().vehicles[1].dm.unlockedSide") is None,
+          "new trip noted, not announced at once")
+
     print("== reversal: the server's front is now the other end")
     rear = server["x"] - 60
     server.update({"x": rear, "o": -1, "v": 0.0})
@@ -392,8 +399,12 @@ def main():
     run(30)
     c = g.puppet()
     check(c.activeCab is None, "the driver is still walking through the train (60 m at 5 km/h)")
+    check(L.eval("puppet().vehicles[1].dm.unlockedSide") is None, "no announcement of the new trip before a cab is in use")
     run(15)
     c = g.puppet()
+    check(L.eval("puppet().vehicles[1].dm.unlockedSide") == -1 and L.eval("puppet().vehicles[1].dm.allLeave") is None,
+          "doors released again from the new cab (announces the new direction), nobody has to leave")
+    L.execute('MP_World.trains[5].doors = "closed"; puppet().aiController.doorPhase = "closed"')
     check(c.activeCab == "cab-1" and c.activeDirection == -1, f"then the cab at the other end is switched on ({c.cabLog})")
     run(20, accel_to=8.0)
     c = g.puppet()

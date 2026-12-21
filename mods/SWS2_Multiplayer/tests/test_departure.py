@@ -33,12 +33,17 @@ for i = 1, 4 do
 end
 local TT = {}
 TT.__index = TT
-function TT:getStop(i) local s = stations[self.rev and 5 - i or i]; return s and { station = s, platform = "1" } end
+function TT:getStop(i) local s = stations[self.rev and 5 - i or i]; return s and { station = s, platform = self.moved and self.moved[i] or "1" } end
 function TT:getTimeUntilDeparture(i) return self.due or 0, 100 end
 TT_C = setmetatable({ name = "C" }, TT)
 TT_B = setmetatable({ name = "B", rev = true }, TT)
 TT_A = setmetatable({ name = "A", followupTimetable = TT_B }, TT)
 COMP = { mpTrainId = 1, timetable = TT_A }
+function TT:modifyPlatform(i, p) self.moved = self.moved or {}; self.moved[i] = p end
+function TT:getLastPassengerStopIndex() return 4 end
+function TT:continueToFollowupWithPassengers() return self.followupTimetable ~= nil end
+g_controlCenter = { getActiveRouteSection = function(cc, segment) return sections and sections[segment] end }
+function listAt(i, planned) return MP_World:nextDepartures(stations[i], function() return planned end) end
 function names(list) local t = {} for _, d in ipairs(list) do t[#t + 1] = d.timetable.name .. d.stopIndex .. "/" .. d.platform end return table.concat(t, " ") end
 MP_Puppets = { puppets = { [1] = { composition = COMP } }, findTimetable = function(self, key, day)
   if key == "a" then return TT_A end
@@ -74,14 +79,21 @@ def lua_part():
     ex('stations[3].platforms["2"].compositions[COMP] = true')
     ex('send("TRAIN_DEPART", { trainId = 1, load = 10 })')
     check(ev("MP_World:hasDeparted(TT_A, 3)") is False, "doors shut at stop 3, still at the platform: not departed")
-    ex('planned = { { timetable = TT_C, stopIndex = 3, platform = "1" }, { timetable = TT_A, stopIndex = 3, platform = "1" } }')
-    check(ev("names(MP_World:addTrainsAtPlatforms(stations[3], planned))") == "A3/2 C3/1",
+    ex('planned = { { timetable = TT_C, stopIndex = 3, platform = "1", timeUntilDeparture = 1 }, { timetable = TT_A, stopIndex = 3, platform = "1", timeUntilDeparture = 0 } }')
+    check(ev("names(listAt(3, planned))") == "A3/2 C3/1",
           "departures: the train at the platform first, at the platform it uses, once")
-    check(ev("names(MP_World:addTrainsAtPlatforms(stations[3], {}))") == "A3/2", "listed even when the game's list lacks it")
-    check(ev("MP_World:addTrainsAtPlatforms(stations[2], planned) == planned"), "no train at the platforms: the game's list")
+    check(ev("TT_A.moved[3]") == "2", "the platform it uses is written into its timetable")
+    check(ev("names(listAt(3, {}))") == "A3/2", "listed even when the game's list lacks it")
+    check(ev("names(listAt(2, planned))") == "A3/1 C3/1", "no train at the platforms: the planned ones by time")
+    ex('sections = { [42] = { mpTrainId = 1 } }; stations[4].platforms["2"].centerSegment = 42')
+    check(ev("names(listAt(4, {}))") == "A4/2" and ev("TT_A.moved[4]") == "2",
+          "route set to platform 2 of the next station: listed there before it arrives")
+    ex('sections = nil; TT_B.due = 9; ends = { { timetable = TT_A, stopIndex = 4, platform = "1", timeUntilDeparture = 2 }, '
+       '{ timetable = TT_C, stopIndex = 1, platform = "1", timeUntilDeparture = 5 } }')
+    check(ev("names(listAt(4, ends))") == "C1/1 A4/1", "a trip ending here is sorted by the departure of the next one")
     ex('send("TRAIN_STOP", { trainId = 1, doors = 0, load = 10, tripKey = "a", tripDay = 1, stopIndex = 4 })')
     check(ev("MP_World:hasDeparted(TT_A, 3)") is False
-          and ev("names(MP_World:addTrainsAtPlatforms(stations[3], {}))") == "A3/2",
+          and ev("names(listAt(3, {}))") == "A3/2",
           "a player's train sent to stop 4 but still at stop 3: not departed from it")
     ex('send("TRAIN_STOP", { trainId = 1, doors = 0, load = 10, tripKey = "a", tripDay = 1, stopIndex = 3 }); '
        'send("TRAIN_DEPART", { trainId = 1, load = 10 }); stations[3].platforms["2"].compositions[COMP] = nil')
