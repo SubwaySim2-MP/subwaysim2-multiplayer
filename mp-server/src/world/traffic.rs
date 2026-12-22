@@ -78,6 +78,8 @@ const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point 
 const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
 const FROM_LOOKBACK: usize = 4; // InterlockingManager.FROM_LOOKBACK_SECTIONS
 const REPLAN_AFTER: f64 = 10.0; // s waiting at a signal before trying an alternative platform (ControlCenterTrip)
+const REPLAN_RETRY: f64 = 1.0; // s between further tries (the game tries every frame)
+const REPLAN_ETA: f64 = 0.1; // min: only this close to the end of the routes set (updateAlternativePlatform)
 const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
 const WAIT_SPEED: f64 = 3.333333333333333; // m/s: and this slow
 const DOOR_CLOSE_TIME: f64 = 4.0; // s from "doors closing" until the train moves
@@ -431,6 +433,8 @@ pub struct Stats {
     pub spawn_skipped: u64,
     pub unroutable: u64,
     pub platform_fallback: u64,
+    /// switches to an alternative platform while waiting (updateAlternativePlatform)
+    pub platform_switches: u64,
     pub trips_done: u64,
     pub routes_set: u64,
     pub routes_cancelled: u64,
@@ -454,7 +458,7 @@ impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "spawned {}, finished {}, removed stuck {}, spawn skipped {}, unroutable {}, platform fallback {}, trips done {}, \
+            "spawned {}, finished {}, removed stuck {}, spawn skipped {}, unroutable {}, platform fallback {}, platform switches {}, trips done {}, \
              routes set {} (cancelled {}, unmatched {}, partial {}), signals passed {} (without route {}), \
              taken over {}, handed back {}, player off route {}, jumps {}, SPADs {}, signal limits {}, one-block aspects {}, turnarounds {}, route waits {:?}",
             self.spawned,
@@ -463,6 +467,7 @@ impl std::fmt::Display for Stats {
             self.spawn_skipped,
             self.unroutable,
             self.platform_fallback,
+            self.platform_switches,
             self.trips_done,
             self.routes_set,
             self.routes_cancelled,
@@ -1795,7 +1800,8 @@ impl Traffic {
 
     /// ControlCenter.hasPrecedenceOverConflicts for sections still waiting: another train
     /// whose waiting route runs over this block and that comes there sooner goes first.
-    /// One whose next block is in the way of this train cannot, so it does not count.
+    /// One whose next block is in the way of this train cannot, so it does not count; where
+    /// the next blocks are in each other's way, the ones after them decide (passing spots).
     fn precedence_denied(&self, train: &Train, s_sig: f64, s_to: f64, pieces: &[Piece]) -> bool {
         let own_track = pieces;
         let overlaps = |a: &[Piece], b: &[Piece]| a.iter().any(|p| b.iter().any(|q| p.0 == q.0 && p.1 < q.2 - 0.01 && q.1 < p.2 - 0.01));
@@ -1840,8 +1846,23 @@ impl Traffic {
             }
             let Some(s_c) = s_conflict else { continue };
             let (next_end, _) = self.next_boundary(o, s0);
-            if overlaps(&self.pieces_between(o, s0, next_end), &held_now) {
+            let their_next = self.pieces_between(o, s0, next_end);
+            if overlaps(&their_next, &held_now) {
                 continue;
+            }
+            // both next blocks in each other's way: the blocks after them decide who can pass
+            // whom (a train that would then run into the other has no precedence)
+            if overlaps(&their_next, own_track) {
+                let (own_end2, _) = self.next_boundary(train, s_to);
+                let (their_end2, _) = self.next_boundary(o, next_end);
+                if own_end2 > s_to + 0.5 && their_end2 > next_end + 0.5 {
+                    if overlaps(&self.pieces_between(train, s_to, own_end2), &self.train_pieces(o)) {
+                        return true;
+                    }
+                    if overlaps(&self.pieces_between(o, next_end, their_end2), &held_now) {
+                        continue;
+                    }
+                }
             }
             let src = self.block_route_signals(o, s0, s_c + 0.5).last().map_or(s0, |x| x.0.max(s0));
             let theirs = self.eta(o, src);
@@ -2420,7 +2441,8 @@ impl Traffic {
                 let Some((length, segments)) = self.router.path(start, pos) else { continue };
                 let mut cost = length
                     + if reverse_first { REVERSE_PENALTY } else { 0.0 }
-                    + if Some(&platform) != stop.platform.as_ref() { 50.0 } else { 0.0 };
+                    // the game keeps the timetable's platform unless it switches (see maybe_replan)
+                    + if Some(&platform) != stop.platform.as_ref() { 1e5 } else { 0.0 };
                 if let Some(occ) = occupancy {
                     if self.stop_span_taken(train, pos, occ) {
                         cost += 1e6;
@@ -2714,20 +2736,32 @@ impl Traffic {
     }
 
     /// Blocked for a while: switch to another platform of the stop if one is free.
+    /// ControlCenterTrip.updateAlternativePlatform: a train waiting at the end of its routes
+    /// for 10 s, whose next route gets no clearance, runs to the first alternative platform
+    /// of its stop (in the timetable's order) whose route would get it.
     fn maybe_replan(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
         let Some(since) = train.blocked_since else {
             train.blocked_since = Some(now);
             return;
         };
-        if (now - since) * 60.0 < REPLAN_AFTER || train.leg.is_none() {
+        let Some(old) = train.leg.clone() else { return };
+        if (now - since) * 60.0 < REPLAN_AFTER || (train.eoa - train.odo).max(0.0) / clearance::ETA_SPEED / 60.0 > REPLAN_ETA {
             return;
         }
-        train.blocked_since = Some(now);
-        let Some(leg) = self.plan_leg(train, false, Some(occupancy)) else { return };
-        let old = train.leg.as_ref().unwrap();
-        if leg.platform == old.platform && leg.direction == old.direction {
-            return;
+        train.blocked_since = Some(now - (REPLAN_AFTER - REPLAN_RETRY) / 60.0);
+        let spec = self.spec_of(train, old.stop);
+        let s_eoa = (train.eoa - train.odo).max(0.0);
+        let mut found = None;
+        for alt in spec.alts.iter().filter(|&p| *p != old.platform) {
+            let only = StopSpec { station: spec.station.clone(), platform: Some(alt.clone()), alts: vec![], any_platform: true, key: old.stop };
+            let Some(leg) = self.plan_leg_to(train, &only, false, None) else { continue };
+            if self.would_get_clearance(train, &leg, s_eoa, occupancy) {
+                found = Some(leg);
+                break;
+            }
         }
+        let Some(leg) = found else { return };
+        self.stats.platform_switches += 1;
         // keep the authority already granted only if the new path starts the same way
         let s_eoa = train.eoa - train.odo;
         let mut prefix = 0.0;
@@ -2749,6 +2783,36 @@ impl Traffic {
         train.target = Some(leg.length);
         train.leg = Some(leg);
         self.recheck_routes(train, prefix.max(0.0));
+    }
+
+    /// Would the next block on this path from the end of authority get clearance now
+    /// (ControlCenter.predictClearance)? Not if the path leaves the current one before.
+    fn would_get_clearance(&mut self, train: &mut Train, leg: &Leg, s_eoa: f64, occupancy: &Occupancy) -> bool {
+        let mut common = -train.front.1;
+        for (a, b) in train.route.iter().zip(leg.segments.iter()) {
+            if a != b {
+                break;
+            }
+            common += self.router.length(*a);
+        }
+        if common < s_eoa - 0.01 {
+            return false;
+        }
+        let saved = (std::mem::replace(&mut train.route, leg.segments.to_vec()), train.target.replace(leg.length), train.waiting_for);
+        let ok = (|| {
+            let (s_end, _) = self.next_boundary(train, s_eoa);
+            if s_end <= s_eoa + 0.5 {
+                return false;
+            }
+            let plain: Vec<Piece> = self.pieces_along(train, s_eoa, s_end).iter().map(|&(s, lo, hi, _)| (s, lo, hi)).collect();
+            if conflicts(&plain, occupancy, Some(train.id)).is_some() {
+                return false;
+            }
+            let extra: Vec<Lock> = self.block_locks(train, s_eoa, s_end).into_iter().map(|l| l.0).collect();
+            self.lock_conflict(train.id, &plain, &extra).is_none() && self.clearance_denied(train, s_eoa, s_end, &plain, occupancy).is_none()
+        })();
+        (train.route, train.target, train.waiting_for) = saved;
+        ok
     }
 
     /// The path changed after `prefix` metres: routes beyond go, routes before that no
