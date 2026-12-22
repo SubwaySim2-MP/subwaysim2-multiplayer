@@ -12,6 +12,9 @@
 //!     `clearUntil`, `requireFree`, `platformReservation`, and the approach rule: the train
 //!     is no further than `approachDistance` (+ what it covers while the route is set) and
 //!     fewer than `approachBlocks` main signals away,
+//!   * on a map without an interlocking but with a simpleInterlockingConfig (Hamburg): fewer
+//!     than `maxBlocksAhead` main signals lie between the train and the section
+//!     (SimpleInterlocking.allowsClearance),
 //!   * its track is neither occupied nor locked by another train's route
 //!     (RouteSection.canSetRoute), locks being released only a moment after the train left.
 //!
@@ -80,6 +83,8 @@ pub struct Clearance {
     pub departure_delay: Option<(i64, i64)>,
     /// direction blocks: their markers
     pub blocks: Vec<Vec<String>>,
+    /// SimpleInterlocking.maxBlocksAhead, on maps that use it
+    pub max_blocks_ahead: Option<usize>,
 }
 
 fn texts(v: &Value, key: &str) -> Vec<String> {
@@ -148,7 +153,7 @@ impl Clearance {
             })
             .collect();
         let blocks = data.direction_blocks.clone();
-        Self { rules, routing_time, sequential, departure_delay: delay(obj_get(system, "departureSignalDelay")), blocks }
+        Self { rules, routing_time, sequential, departure_delay: delay(obj_get(system, "departureSignalDelay")), blocks, max_blocks_ahead: data.max_blocks_ahead }
     }
 
     /// The longest departure signal delay of any route, s.

@@ -29,6 +29,8 @@ pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
 pub const FORMAT_LEGACY: &str = "UBahnSimBerlin_Multiplayer.gamedata";
 pub const FORMAT_VERSION: i64 = 1;
 pub const VIRTUAL_PLATFORM: &str = "99";
+/// SimpleInterlocking.DEFAULT_MAX_BLOCKS_AHEAD
+const DEFAULT_MAX_BLOCKS_AHEAD: i64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct Stop {
@@ -101,6 +103,8 @@ pub struct Timetable {
     /// composition name -> weight, in the game's order
     pub compositions: Vec<(String, f64)>,
     pub is_service_run: bool,
+    /// stands in a depot track until the next trip
+    pub is_parking: bool,
     pub hidden: bool,
     pub run_ai_service: bool,
     pub density_priority: Option<i64>,
@@ -139,6 +143,7 @@ impl Timetable {
             stops,
             compositions,
             is_service_run: truthy(obj_get(v, "isServiceRun")),
+            is_parking: truthy(obj_get(v, "_isParking")),
             hidden: truthy(obj_get(v, "hidden")),
             run_ai_service: obj_get(v, "runAIService").map(|b| truthy(Some(b))).unwrap_or(true),
             density_priority: as_i64(obj_get(v, "_densityPriority")),
@@ -175,6 +180,13 @@ impl Timetable {
     /// Time of a stop on the map (index into `real`).
     pub fn real_time(&self, i: usize) -> f64 {
         self.time_of(self.real[i])
+    }
+
+    /// Timetable.getArrivalTime of a stop on the map (index into `real`): its departure if
+    /// the timetable gives no arrival.
+    pub fn real_arrival(&self, i: usize) -> f64 {
+        let stop = self.real_stop(i);
+        self.offset() + stop.arrival.unwrap_or(stop.departure)
     }
 
     /// Timetable.getFirstArrivalTime, in minutes after midnight.
@@ -280,6 +292,9 @@ pub struct GameData {
     /// the markers of each direction block (Interlocking directionBlocks)
     pub direction_blocks: Vec<Vec<String>>,
     pub interlocking_count: usize,
+    /// BaseMap.simpleInterlockingConfig: how many blocks ahead of a train routes are set at
+    /// most, on maps without an interlocking (Hamburg); None: not limited
+    pub max_blocks_ahead: Option<usize>,
     pub map_plugin: Option<(String, String)>,
     pub warnings: usize,
 }
@@ -378,6 +393,11 @@ impl GameData {
                 }
             }
         }
+        // the game reads it only where the map has no interlocking (ControlCenter.setupInterlocking)
+        let max_blocks_ahead = obj_get(v, "map")
+            .and_then(|m| obj_get(m, "simpleInterlockingConfig"))
+            .filter(|c| c.is_object() && interlocking_count == 0)
+            .map(|c| as_i64(obj_get(c, "maxBlocksAhead")).unwrap_or(DEFAULT_MAX_BLOCKS_AHEAD).max(0) as usize);
         let map_plugin = obj_get(v, "mapPlugin").and_then(|p| {
             Some((as_str(obj_get(p, "kind"))?.to_string(), as_str(obj_get(p, "name"))?.to_string()))
         });
@@ -403,6 +423,7 @@ impl GameData {
             interlocking_types,
             direction_blocks,
             interlocking_count,
+            max_blocks_ahead,
             map_plugin,
             warnings: arr(obj_get(v, "warnings")).len(),
         })

@@ -72,7 +72,7 @@ const SPAWN_GIVE_UP: f64 = 15.0 * 60.0; // s after the planned departure
 pub const PLAYER_STOP_TOLERANCE: f64 = 30.0; // m short of the stop point a player's train counts as arrived
 const PLAYER_STOP_STILL: f64 = 2.0; // s standing still before it counts
 const PLAYER_JUMP: f64 = 80.0; // m: a report further ahead than this per report is a jump
-const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed
+const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed (see waits_for_timetable)
 const REVERSE_PENALTY: f64 = 2000.0; // m: prefer paths without reversing mid-trip
 const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point belongs to the stop
 const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
@@ -202,7 +202,7 @@ pub struct RouteEntry {
 }
 
 /// A part of a train's route that the game keeps locked until the whole train has left it
-/// (RouteSection subsections), and a moment longer. Only signal aspects look at it.
+/// (RouteSection subsections), and a moment longer.
 #[derive(Debug, Clone)]
 struct Held {
     pieces: Vec<Piece>,
@@ -392,6 +392,11 @@ impl Train {
     /// Absolute minutes (day_index based) of the departure from a stop of the chain.
     pub fn stop_departure(&self, key: StopKey) -> f64 {
         self.day_index as f64 * 1440.0 + self.chain[key.trip].real_time(key.real)
+    }
+
+    /// Absolute minutes of the arrival at a stop of the chain (Timetable.getArrivalTime).
+    pub fn stop_arrival(&self, key: StopKey) -> f64 {
+        self.day_index as f64 * 1440.0 + self.chain[key.trip].real_arrival(key.real)
     }
 
     pub fn describe(&self) -> String {
@@ -1249,7 +1254,38 @@ impl Traffic {
         for h in train.held.iter_mut().filter(|h| h.left_at.is_none() && h.end_odo <= tail_odo) {
             h.left_at = Some(now);
         }
+        // the track of the parts just left is free although the tail may still be in the same
+        // segment (a train parked just clear of a switch); `held` keeps it a moment longer
+        let cut = train.held.iter().filter(|h| h.left_at == Some(now)).map(|h| h.end_odo).fold(f64::MIN, f64::max);
+        for (seg, lo, hi, end) in train.reserved.iter_mut() {
+            let rest = *end - cut;
+            if rest <= 0.0 || rest >= *hi - *lo {
+                continue;
+            }
+            let Some(&directed) = train.trail.iter().rev().find(|&&s| self.router.canonical(s, 0.0).0 == *seg) else { continue };
+            if directed == *seg {
+                *lo = *hi - rest;
+            } else {
+                *hi = *lo + rest;
+            }
+        }
         train.held.retain(|h| self.still_held(h));
+    }
+
+    /// Is a train only held up by one that waits for its departure time, or by trains that
+    /// wait behind such a one? The game lets it wait as long as that takes. Not behind a
+    /// parked train: that one may stand there until the morning.
+    fn waits_for_timetable(&self, train: &Train, now: f64) -> bool {
+        let mut seen = vec![train.id];
+        let mut next = train.blocked_by;
+        while let Some(o) = next.filter(|id| !seen.contains(id)).and_then(|id| self.trains.get(&id)) {
+            if o.state == State::Dwell && o.driver.is_none() && o.depart_at > now {
+                return !o.trip().is_some_and(|t| t.is_parking);
+            }
+            seen.push(o.id);
+            next = o.blocked_by;
+        }
+        false
     }
 
     /// The extra locks of a route over these segments (crossings.rs), with the index of the
@@ -1570,7 +1606,7 @@ impl Traffic {
     /// (ControlCenter.updateRouteSectionClearance, RouteSection.canSetRoute), or None.
     fn clearance_denied(&mut self, train: &mut Train, s_from: f64, s_to: f64, pieces: &[Piece], occupancy: &Occupancy) -> Option<&'static str> {
         let signals = self.block_route_signals(train, s_from, s_to);
-        let &(s_first, _) = signals.first()?;
+        let &(s_first, first) = signals.first()?;
         let now = self.clock.minutes;
         if self.clearance.sequential && train.signal_routes.iter().any(|e| e.clear_at - ROUTE_SET_MARGIN / 60.0 > now) {
             return Some("previous route not shown yet");
@@ -1586,7 +1622,16 @@ impl Traffic {
         if self.precedence_denied(train, s_first, s_to, pieces) {
             return Some("precedence");
         }
+        // SimpleInterlocking.allowsClearance: standing at a stop makes no difference
+        if self.clearance.max_blocks_ahead.is_some_and(|max| self.blocks_in_front(train, s_first, first) >= max) {
+            return Some("maxBlocksAhead");
+        }
         None
+    }
+
+    /// Main signals that end a section between the train and its route's signal at s_sig.
+    fn blocks_in_front(&self, train: &Train, s_sig: f64, sig: usize) -> usize {
+        self.signals_along(train, 0.0, s_sig - 0.5).iter().filter(|x| x.2 && x.1 != sig && self.ends_section(x.1)).count()
     }
 
     /// The rules of one signal's route for the train (allowsClearanceForSection,
@@ -1649,8 +1694,7 @@ impl Traffic {
                 return Some("approachDistance");
             }
             if let Some(blocks) = rule.approach_blocks {
-                let between = self.signals_along(train, 0.0, s_sig - 0.5).iter().filter(|x| x.2 && x.1 != sig && self.ends_section(x.1)).count();
-                if between >= blocks {
+                if self.blocks_in_front(train, s_sig, sig) >= blocks {
                     return Some("approachBlocks");
                 }
             }
@@ -1713,7 +1757,7 @@ impl Traffic {
         }
     }
 
-    /// The upcoming stops of a train: (stop key, departure minute), at most n.
+    /// The upcoming stops of a train: (stop key, arrival minute), at most n.
     fn upcoming_stops(train: &Train, n: usize) -> Vec<(StopKey, f64)> {
         let mut out = Vec::new();
         let mut key = train.stop_key();
@@ -1722,7 +1766,7 @@ impl Traffic {
                 key = StopKey { trip: key.trip + 1, real: 0 };
                 continue;
             }
-            out.push((key, train.stop_departure(key)));
+            out.push((key, train.stop_arrival(key)));
             key.real += 1;
         }
         out
@@ -1737,8 +1781,26 @@ impl Traffic {
         stop.station == r.station && platform.as_deref() == Some(r.platform.as_str())
     }
 
+    /// Does another train stand or run over a platform's stop point, whatever its trip?
+    fn aim_occupied(&self, own_id: u16, r: &clearance::Reservation) -> bool {
+        let platform = self.map.stations.get(&r.station).and_then(|s| s.platform(&r.platform));
+        let aims: Vec<Piece> = (1..=2)
+            .filter_map(|direction| platform?.stop_point(direction, None))
+            .map(|(seg, d)| self.router.canonical_piece(seg, (d - 1.0).max(0.0), d))
+            .collect();
+        self.trains.values().filter(|o| o.id != own_id && o.state != State::Done).any(|o| {
+            self.router.tail_of(o.front, &o.trail, o.length).into_iter().any(|(s, lo, hi)| {
+                let (seg, lo, hi) = self.router.canonical_piece(s, lo, hi);
+                aims.iter().any(|a| a.0 == seg && lo < a.2 - 0.01 && a.1 < hi - 0.01)
+            })
+        })
+    }
+
     /// InterlockingManager._isPlatformReserved.
     fn platform_reserved(&self, train: &Train, r: &clearance::Reservation) -> bool {
+        if self.aim_occupied(train.id, r) {
+            return true;
+        }
         let now = self.clock.minutes;
         let own = Self::upcoming_stops(train, 10).into_iter().find(|&(k, _)| Self::is_reserved_stop(train, k, r)).map(|x| x.1);
         let tail_seg = self.router.tail_of(train.front, &train.trail, train.length).last().map(|p| p.0);
@@ -3126,6 +3188,7 @@ impl Traffic {
         if train.speed < 0.05 {
             match train.stopped_since {
                 None => train.stopped_since = Some(now),
+                Some(_) if self.waits_for_timetable(train, now) => train.stopped_since = Some(now),
                 Some(since) if (now - since) * 60.0 > STUCK_LIMIT => self.remove(train, RemoveReason::Stuck),
                 _ => {}
             }
@@ -3243,12 +3306,144 @@ mod tests {
     }
 
     fn berlin(minute: f64) -> Option<Traffic> {
+        city("Berlin", minute)
+    }
+
+    fn city(name: &str, minute: f64) -> Option<Traffic> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
-        let (map, data) = (crate::maps::find_export("Berlin", &dir)?, crate::maps::find_data("Berlin", &dir)?);
+        let (map, data) = (crate::maps::find_export(name, &dir)?, crate::maps::find_data(name, &dir)?);
         let (map, mut data) = (MapData::load(&map).ok()?, GameData::load(&data).ok()?);
         let off_map = data.mark_off_map(&map);
         let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), minute, 1.0);
         Some(Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map))
+    }
+
+    /// Hamburg has no interlocking, but routes are set at most 3 blocks ahead of a train.
+    #[test]
+    fn hamburg_sets_routes_three_blocks_ahead() {
+        let Some(mut tr) = city("Hamburg", 7.25 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        assert_eq!(tr.clearance.max_blocks_ahead, Some(3));
+        let mut seen: HashSet<(u16, String, i64)> = HashSet::new();
+        let mut ahead = [0; 3];
+        for _ in 0..(15 * 60 * 2) {
+            let before: HashMap<u16, f64> = tr.trains.values().map(|t| (t.id, t.odo)).collect();
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            for t in tr.trains.values() {
+                let new: Vec<&RouteEntry> = t.signal_routes.iter().filter(|e| seen.insert((t.id, e.signal.clone(), e.odo.round() as i64))).collect();
+                let Some(&odo) = before.get(&t.id) else { continue };
+                for e in new {
+                    // counted from where the train is now: it may just have passed a signal
+                    let n = tr.blocks_in_front(t, e.odo - t.odo, tr.map.signal_index[&e.signal]);
+                    assert!(n < 3, "train {} {}: route set {n} blocks ahead ({:.0} m)", t.id, e.signal, e.odo - odo);
+                    ahead[n] += 1;
+                }
+            }
+        }
+        assert!(ahead[2] > 20, "{ahead:?}");
+        assert!(tr.stats.route_waits.get("maxBlocksAhead").is_some_and(|&n| n > 0), "{:?}", tr.stats.route_waits);
+        assert!(berlin(7.0 * 60.0).is_none_or(|b| b.clearance.max_blocks_ahead.is_none()), "Berlin has an interlocking");
+    }
+
+    /// The reservation of Nm/4 (signal Nm#N4) counts arrivals, and any train still at the
+    /// platform's stop point, also one that is leaving.
+    #[test]
+    fn platform_reservation_as_the_game_decides_it() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let mut arrivals = 0;
+        for tt in tr.data.timetables.values() {
+            for i in 0..tt.real.len() {
+                if let Some(a) = tt.real_stop(i).arrival {
+                    assert_eq!(tt.real_arrival(i), tt.offset() + a);
+                    arrivals += (tt.real_arrival(i) < tt.real_time(i)) as usize;
+                } else {
+                    assert_eq!(tt.real_arrival(i), tt.real_time(i));
+                }
+            }
+        }
+        assert!(arrivals > 0, "no stop with its own arrival");
+
+        let r = clearance::Reservation { station: "Nm".into(), platform: "4".into(), lookahead: 2.0 };
+        let mut leaving = 0;
+        for _ in 0..(30 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            for t in tr.trains.values().filter(|t| t.state == State::Running && !Traffic::is_reserved_stop(t, t.stop_key(), &r)) {
+                if !tr.aim_occupied(0, &r) || tr.aim_occupied(t.id, &r) {
+                    continue; // not this train at the stop point
+                }
+                let other = tr.trains.values().find(|o| o.id != t.id).unwrap();
+                assert!(tr.platform_reserved(other, &r), "train {} is still in the platform", t.id);
+                leaving += 1;
+            }
+        }
+        assert!(leaving > 0, "no train seen leaving Nm/4");
+    }
+
+    /// The track of a route's part is free once the train has left that part, although the
+    /// tail still stands in the same segment (a train parked just clear of a switch).
+    #[test]
+    fn track_is_freed_in_the_parts_of_the_route() {
+        let Some(mut tr) = city("Hamburg", 22.0 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        let mut freed = 0;
+        for _ in 0..(15 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            for t in tr.trains.values() {
+                for h in t.held.iter().filter(|h| h.left_at.is_some()) {
+                    for &(seg, lo, hi, end) in &t.reserved {
+                        assert!(hi - lo <= end - h.end_odo + 0.01, "train {}: segment {seg} still reserved behind it", t.id);
+                        freed += (hi - lo < tr.router.length(seg) - 0.01 && (hi - lo - (end - h.end_odo)).abs() < 0.01) as usize;
+                    }
+                }
+            }
+        }
+        assert!(freed > 0, "no train left a part inside a segment");
+    }
+
+    /// Trains behind one that waits for its departure time are not stuck.
+    #[test]
+    fn waiting_for_a_train_ahead_of_its_time_is_not_stuck() {
+        let Some(mut tr) = city("Hamburg", 12.0 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        for _ in 0..240 {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        }
+        let now = tr.clock.minutes;
+        let mut ids: Vec<u16> = tr.trains.keys().copied().collect();
+        ids.sort();
+        let (first, second, third) = (ids[0], ids[1], ids[2]);
+        let set = |tr: &mut Traffic, id: u16, state: State, depart: f64, by: Option<u16>| {
+            let t = tr.trains.get_mut(&id).unwrap();
+            (t.state, t.depart_at, t.blocked_by) = (state, depart, by);
+        };
+        set(&mut tr, first, State::Dwell, now + 40.0, None);
+        set(&mut tr, second, State::Running, now, Some(first));
+        set(&mut tr, third, State::Running, now, Some(second));
+        let waits = |tr: &Traffic, id: u16| tr.waits_for_timetable(&tr.trains[&id], now);
+        assert!(waits(&tr, second) && waits(&tr, third), "behind it, and in the queue");
+        set(&mut tr, first, State::Dwell, now - 1.0, None);
+        assert!(!waits(&tr, second), "its time has come");
+        set(&mut tr, first, State::Running, now, Some(third));
+        assert!(!waits(&tr, second) && !waits(&tr, third), "they block each other");
+
+        let parked = tr.data.timetables.values().find(|t| t.is_parking).unwrap().clone();
+        set(&mut tr, first, State::Dwell, now + 300.0, None);
+        let t = tr.trains.get_mut(&first).unwrap();
+        (t.chain, t.trip_index) = (vec![parked], 0);
+        assert!(!waits(&tr, second), "parked for the night");
     }
 
     /// A route stays locked in parts, each until the whole train has left it and 1-5 s more.
