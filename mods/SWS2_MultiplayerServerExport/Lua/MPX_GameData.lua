@@ -11,7 +11,8 @@
 --   - the game's own day generation and dispatching for a reference week, with a
 --     temporary ControlCenter (ControlCenter:new(true), like the main menu), from the
 --     timetables the map registers for the date as in the sandbox
---     (map:registerTimetables(controlCenter, date))
+--     (map:registerTimetables(controlCenter, date)); with a week before each day, so
+--     that the depot tracks of consecutive days fit together (generateDays)
 --   - a calendar (2025 to 2035) of the dates on which the map registers other
 --     timetables (Hamburg: construction and service trains by date), each with a day
 --     plan of its own; trains alike in all their trips are stored once
@@ -539,8 +540,42 @@ function MPX_GameData.validate(cc)
 	return refused;
 end;
 
+--- Days planned before and after the one a plan is made for.
+---
+--- The game plans yesterday, today and tomorrow in one go when a session starts. Its
+--- depots start empty on the first of the three days, so the first nights are given other
+--- depot tracks than the later ones, and the plans of two sessions a day apart put
+--- different trains on the same track in the night between them. A server runs on and on:
+--- it needs days that fit together. With more days before it the same dispatching settles
+--- (after 4 days at most in Berlin and Hamburg): from then on every week is alike, and each
+--- day fits the next.
+MPX_GameData.PLAN_DAYS_BEFORE = 7;
+MPX_GameData.PLAN_DAYS_AFTER = 1;
+
+--- ControlCenter.regenerateTimetables with more days than the game's -1..1.
+function MPX_GameData.generateDays(cc, y, m, d)
+	local function day(i)
+		return os.time({ year = y, month = m, day = d + i, hour = 0, min = 0, sec = 0 });
+	end;
+	cc.timetables = {};
+	cc.timetablesByHour = {};
+	cc.timetablesById = {};
+	cc.ttDates = {};
+	cc._suppressDispatchInfo = true;
+	cc.depots = cc.depots or {};
+	for _, depot in pairs(cc.depots) do
+		depot:reset();
+	end;
+	for i = -MPX_GameData.PLAN_DAYS_BEFORE, MPX_GameData.PLAN_DAYS_AFTER do
+		cc:generateTimetablesForDay(os.date("*t", day(i)), day(i));
+	end;
+	cc:applyClosures();
+	cc:setupDispatch(day(-MPX_GameData.PLAN_DAYS_BEFORE), day(MPX_GameData.PLAN_DAYS_AFTER + 1));
+end;
+
 --- The trips of one day: the timetables registered for `regDate`, generated and
---- dispatched for the day of `planDate` (same weekday). Sorted by departure; trips
+--- dispatched for the day of `planDate` (same weekday). A train that runs on over
+--- midnight keeps its link to that trip, but not the days beyond. Sorted by departure; trips
 --- leaving the same minute in a fixed order (the game's unique id, then the line), so
 --- every export of the same game lists them alike. Returns the trips and the
 --- timetables the game would refuse ({ [timetable] = reason }).
@@ -549,11 +584,19 @@ function MPX_GameData.planDay(mapClass, regDate, planDate)
 	local cc = MPX_GameData.registered(map, regDate);
 	local refused = MPX_GameData.validate(cc);
 	local t = midnight(planDate);
-	cc:regenerateTimetables(t, true);
+	local date = os.date("*t", t);
+	MPX_GameData.generateDays(cc, date.year, date.month, date.day);
 	local out = {};
 	for _, tt in pairs(cc.timetables) do
 		if tt:getDate() == t then
 			table.insert(out, tt);
+		else
+			if tt.sourceTimetable ~= nil and tt.sourceTimetable:getDate() ~= t then
+				tt.sourceTimetable = nil;
+			end;
+			if tt.followupTimetable ~= nil and tt.followupTimetable:getDate() ~= t then
+				tt.followupTimetable = nil;
+			end;
 		end;
 	end;
 	local keys = {};
