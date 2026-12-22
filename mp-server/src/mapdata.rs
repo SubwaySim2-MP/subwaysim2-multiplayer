@@ -64,6 +64,12 @@ pub struct Segment {
     pub channels: HashMap<String, Channel>,
     /// the track from above, x and y in metres (only on one of the two directions)
     pub points: Vec<[f64; 2]>,
+    /// the height of each point, m
+    pub heights: Vec<f64>,
+    /// the control points (nodes) at its ends (RailwaySystem.getControlPoints)
+    pub cp: Option<(i64, i64)>,
+    /// the tracks crossing it (RailwaySystem.getIntersectingSegments; exports since 2026-12-21)
+    pub crossing: Option<Vec<SegId>>,
 }
 
 impl Segment {
@@ -297,6 +303,12 @@ impl MapData {
                             Some([as_f64(p.first())?, as_f64(p.get(1))?])
                         })
                         .collect(),
+                    heights: arr(obj_get(s, "points")).iter().filter_map(|p| as_f64(p.as_array()?.get(2))).collect(),
+                    cp: match arr(obj_get(s, "cp")) {
+                        [a, b] => as_i64(Some(a)).zip(as_i64(Some(b))).filter(|&(a, b)| a != 0 && b != 0),
+                        _ => None,
+                    },
+                    crossing: obj_get(s, "crossing").map(|c| arr(Some(c)).iter().filter_map(|n| as_i64(Some(n))).collect()),
                 },
             );
         }

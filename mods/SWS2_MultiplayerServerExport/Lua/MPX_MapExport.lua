@@ -129,6 +129,10 @@ function MPX_MapExport:exportSegment(state, id)
 		cp		= { cp1, cp2 },
 		channels = {},
 	};
+	-- tracks crossing this one (route sections lock them: RouteSection.findPartialSegments)
+	if RailwaySystem.getIntersectingSegments ~= nil then
+		seg.crossing = try(state, "getIntersectingSegments", RailwaySystem.getIntersectingSegments, id) or {};
+	end;
 
 	-- channel values: value at the start plus every change along the segment
 	for _, channel in ipairs(MPX_MapExport.CHANNELS) do

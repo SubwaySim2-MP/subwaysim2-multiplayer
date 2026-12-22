@@ -48,6 +48,7 @@ use serde_json::Value;
 
 use super::clearance::{self, Clearance, Rule};
 use super::clock::WorldClock;
+use super::crossings::{Crossings, Lock};
 use super::routing::{Piece, Pos, Router, Switches};
 use super::selfblock::{taken, Occupancy, SelfBlock};
 use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
@@ -322,6 +323,8 @@ pub struct Train {
     pub eoa_is_signal: bool,
     /// (physical seg, lo, hi, odo where the front leaves it)
     pub reserved: Vec<(SegId, f64, f64, f64)>,
+    /// what its routes lock besides their track (crossings.rs): (lock, odo where the tail frees it)
+    locks: Vec<(Lock, f64)>,
     pub sign_limit: Option<f64>,
     pending_signs: Vec<(f64, Option<f64>)>,
     pub signal_limit: Option<f64>,
@@ -518,6 +521,9 @@ pub struct Traffic {
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
     pub signal_speeds: SignalSpeeds,
     clearance: Clearance,
+    crossings: Crossings,
+    /// all locks of the trains' routes: (from, to, train, protection), by segment
+    locks: HashMap<SegId, Vec<(f64, f64, u16, bool)>>,
     /// signals and markers by name
     signal_names: HashMap<String, usize>,
     switches: Switches,
@@ -602,6 +608,7 @@ impl Traffic {
         let switches = Switches::new(map.clone());
         let signal_speeds = SignalSpeeds::new(map.clone(), Some(&data));
         let clearance = Clearance::new(&map, &data);
+        let crossings = Crossings::new(map.clone());
         let signal_names = map.signals.iter().enumerate().filter_map(|(i, s)| Some((s.name.clone()?, i))).collect();
         let self_block = SelfBlock::new(map.clone(), system);
         let mut log = Vec::new();
@@ -612,6 +619,8 @@ impl Traffic {
                 signal_speeds.unprobed, signal_speeds.route_signals
             ));
         }
+        let (crossing_count, switch_tracks) = crossings.counts();
+        log.push(format!("Route locks: {crossing_count} track crossings, {switch_tracks} tracks of crossing switches"));
         let mut passenger_platforms = HashSet::new();
         // empty runs to and from sidings do not say that their doors stay shut
         for t in data.timetables.values().filter(|t| !t.is_service_run) {
@@ -642,6 +651,8 @@ impl Traffic {
             route_signals,
             signal_speeds,
             clearance,
+            crossings,
+            locks: HashMap::new(),
             signal_names,
             switches,
             self_block,
@@ -796,6 +807,7 @@ impl Traffic {
                 eoa: 0.0,
                 eoa_is_signal: false,
                 reserved: vec![],
+                locks: vec![],
                 sign_limit: None,
                 pending_signs: vec![],
                 signal_limit: None,
@@ -907,6 +919,7 @@ impl Traffic {
         let now = self.clock.minutes;
         self.spawn_due(now);
         let mut occupancy = self.occupancy(None);
+        self.locks = self.all_locks();
         self.physical = None;
         let ids: Vec<u16> = self.trains.keys().copied().collect();
         for id in ids {
@@ -1059,6 +1072,7 @@ impl Traffic {
     fn remove(&mut self, train: &mut Train, reason: RemoveReason) {
         train.state = State::Done;
         train.reserved.clear();
+        train.locks.clear();
         match reason {
             RemoveReason::Finished => self.stats.finished += 1,
             RemoveReason::Stuck => {
@@ -1183,6 +1197,17 @@ impl Traffic {
         if blocker.is_some() {
             return false;
         }
+        let extra = self.block_locks(train, s_eoa.max(0.0), s_end);
+        let extra_locks: Vec<Lock> = extra.iter().map(|l| l.0).collect();
+        if let Some(other) = self.lock_conflict(train.id, &plain, &extra_locks) {
+            const LOCKED: &str = "flank or crossing locked";
+            if train.waiting_for != Some(LOCKED) {
+                *self.stats.route_waits.entry(LOCKED).or_default() += 1;
+            }
+            train.blocked_by = Some(other);
+            train.waiting_for = Some(LOCKED);
+            return false;
+        }
         let waiting = self.clearance_denied(train, s_eoa.max(0.0), s_end, &plain, occupancy);
         if waiting.is_some() && waiting != train.waiting_for {
             *self.stats.route_waits.entry(waiting.unwrap()).or_default() += 1;
@@ -1195,6 +1220,11 @@ impl Traffic {
             occupancy.entry(s).or_default().push((lo, hi, train.id));
         }
         train.reserved.extend(pieces);
+        for (&(seg, lo, hi), protection) in plain.iter().map(|p| (p, false)).chain(extra.iter().map(|l| (&l.0 .0, l.0 .1))) {
+            self.locks.entry(seg).or_default().push((lo, hi, train.id, protection));
+        }
+        let odo = train.odo;
+        train.locks.extend(extra.into_iter().map(|(lock, s)| (lock, odo + s)));
         let known = train.signal_routes.len();
         self.set_routes(train, s_eoa, s_end, occupancy);
         if train.signal_routes.len() > known {
@@ -1208,12 +1238,71 @@ impl Traffic {
     fn release_behind(&self, train: &mut Train) {
         let tail_odo = train.odo - train.length;
         train.reserved.retain(|p| p.3 > tail_odo);
+        train.locks.retain(|l| l.1 > tail_odo);
         train.signal_routes.retain(|e| e.odo > tail_odo);
         let now = self.clock.minutes;
         for h in train.held.iter_mut().filter(|h| h.left_at.is_none() && h.end_odo <= tail_odo) {
             h.left_at = Some(now);
         }
         train.held.retain(|h| self.still_held(h));
+    }
+
+    /// The extra locks of a route over these segments (crossings.rs), with the index of the
+    /// segment the train has to leave to release each.
+    fn path_locks(&self, path: &[SegId]) -> Vec<(Lock, usize)> {
+        self.crossings.locks(path, &|s| self.router.length(s), &|s, lo, hi| self.router.canonical_piece(s, lo, hi))
+    }
+
+    /// The extra locks of the block from s_a to s_b of the train's route, each with the
+    /// route distance its tail has to pass to release it (the end of the segment that needs
+    /// it). Only a block that starts at a route signal is a route of the game: a train set
+    /// down on the track has none.
+    fn block_locks(&self, train: &Train, s_a: f64, s_b: f64) -> Vec<(Lock, f64)> {
+        if self.route_signals_between(train, s_a - 1.0, s_a + 1.0) == 0 {
+            return vec![];
+        }
+        let mut s = -train.front.1;
+        let (mut path, mut ends) = (Vec::new(), Vec::new());
+        for &seg in &train.route {
+            let length = self.router.length(seg);
+            if s + length > s_a + 1e-6 && s < s_b - 1e-6 {
+                path.push(seg);
+                ends.push((s + length).min(s_b));
+            }
+            s += length;
+            if s >= s_b {
+                break;
+            }
+        }
+        self.path_locks(&path).into_iter().map(|(lock, i)| (lock, ends[i])).collect()
+    }
+
+    /// All trains' locks: their reserved track and the extra locks.
+    fn all_locks(&self) -> HashMap<SegId, Vec<(f64, f64, u16, bool)>> {
+        let mut all: HashMap<SegId, Vec<(f64, f64, u16, bool)>> = HashMap::new();
+        for t in self.trains.values() {
+            for &(seg, lo, hi, _) in &t.reserved {
+                all.entry(seg).or_default().push((lo, hi, t.id, false));
+            }
+            for &(((seg, lo, hi), protection), _) in &t.locks {
+                all.entry(seg).or_default().push((lo, hi, t.id, protection));
+            }
+        }
+        all
+    }
+
+    /// Another train whose locks conflict with these (ControlCenter.canLockRoute: two
+    /// protection locks do not).
+    fn lock_conflict(&self, own: u16, track: &[Piece], extra: &[Lock]) -> Option<u16> {
+        let ours = track.iter().map(|p| (p, false)).chain(extra.iter().map(|l| (&l.0, l.1)));
+        for (&(seg, lo, hi), protection) in ours {
+            for &(olo, ohi, id, oprot) in self.locks.get(&seg).into_iter().flatten() {
+                if id != own && !(protection && oprot) && lo < ohi - 0.01 && olo < hi - 0.01 {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 
     /// The parts in which the game releases a route behind the train
@@ -1265,6 +1354,19 @@ impl Traffic {
                 }
                 s += length;
             }
+            let path: Vec<SegId> = {
+                let mut s = -signal.distance;
+                let mut v = Vec::new();
+                for &seg in &route.segments {
+                    let length = self.router.length(seg);
+                    if s + length > from && s < to {
+                        v.push(seg);
+                    }
+                    s += length;
+                }
+                v
+            };
+            pieces.extend(self.path_locks(&path).into_iter().map(|l| l.0 .0));
             train.held.push(Held { pieces, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None });
             from = to;
         }
@@ -1389,9 +1491,10 @@ impl Traffic {
     }
 
     /// Minutes until the train reaches route distance s, as the game reckons it
-    /// (RouteSection.getETA: 12 m/s, not before the departure from a stop on the way).
+    /// (RouteSection.getETA: 12 m/s, not before the departure from a stop on the way). A
+    /// train standing at the signal has 0, as there what is left of its section counts.
     fn eta(&self, train: &Train, s: f64) -> f64 {
-        let travel = s.max(0.0) / clearance::ETA_SPEED / 60.0;
+        let travel = if s <= SIGNAL_MARGIN + 1.0 { 0.0 } else { s / clearance::ETA_SPEED / 60.0 };
         match self.departure_before(train, s) {
             Some(departure) => travel.max(departure - self.clock.minutes),
             None => travel,
@@ -1694,9 +1797,14 @@ impl Traffic {
     /// whose waiting route runs over this block and that comes there sooner goes first.
     /// One whose next block is in the way of this train cannot, so it does not count.
     fn precedence_denied(&self, train: &Train, s_sig: f64, s_to: f64, pieces: &[Piece]) -> bool {
+        let own_track = pieces;
         let overlaps = |a: &[Piece], b: &[Piece]| a.iter().any(|p| b.iter().any(|q| p.0 == q.0 && p.1 < q.2 - 0.01 && q.1 < p.2 - 0.01));
         let mine = self.eta(train, s_sig);
         let held_now = self.train_pieces(train);
+        // the block's track and what else it locks (crossings, flanks)
+        let mut pieces = pieces.to_vec();
+        pieces.extend(self.block_locks(train, s_sig, s_to).into_iter().map(|l| l.0 .0));
+        let pieces = &pieces[..];
         let own_stop = train.target.filter(|&t| s_sig < t && t <= s_to + 0.5);
         for o in self.trains.values().filter(|o| o.id != train.id && o.state != State::Done) {
             let s0 = (o.eoa - o.odo).max(0.0);
@@ -1707,16 +1815,27 @@ impl Traffic {
             // where its waiting route first runs over this block
             let mut s = -o.front.1;
             let mut s_conflict = None;
+            let mut path: Vec<(SegId, f64)> = Vec::new();
             for &seg in &o.route {
                 let length = self.router.length(seg);
                 let (a, b) = (s0.max(s), end.min(s + length));
-                if b > a + 1e-6 && overlaps(&[self.router.canonical_piece(seg, a - s, b - s)], pieces) {
-                    s_conflict = Some(a);
-                    break;
+                if b > a + 1e-6 {
+                    if overlaps(&[self.router.canonical_piece(seg, a - s, b - s)], pieces) {
+                        s_conflict = Some(a);
+                        break;
+                    }
+                    path.push((seg, a));
                 }
                 s += length;
                 if s >= end {
                     break;
+                }
+            }
+            // or where it locks a crossing or flank of this block's track
+            let segs: Vec<SegId> = path.iter().map(|p| p.0).collect();
+            for ((piece, _), i) in self.path_locks(&segs) {
+                if s_conflict.is_none_or(|c| path[i].1 < c) && overlaps(&[piece], own_track) {
+                    s_conflict = Some(path[i].1);
                 }
             }
             let Some(s_c) = s_conflict else { continue };
@@ -2256,6 +2375,7 @@ impl Traffic {
         train.route = vec![rev];
         train.target = Some(0.0);
         train.reserved.clear();
+        train.locks.clear();
         train.eoa = train.odo;
         // the limits stay, as in the game (TrainComposition.speedLimits): out of a terminus the
         // train keeps to the limit it came in with until a sign or signal on its way raises it
@@ -2564,6 +2684,7 @@ impl Traffic {
         self.cancel_all_routes(train);
         let odo = train.odo;
         train.reserved.retain(|p| p.3 <= odo + 0.01);
+        train.locks.retain(|l| l.1 <= odo + 0.01);
         train.eoa = train.odo;
         train.eoa_is_signal = false;
         train.target = Some(0.0);
@@ -2620,6 +2741,7 @@ impl Traffic {
         if prefix < s_eoa {
             let odo = train.odo;
             train.reserved.retain(|p| p.3 <= odo + prefix);
+            train.locks.retain(|l| l.1 <= odo + prefix);
             train.eoa = train.odo + prefix.max(0.0);
             train.eoa_is_signal = false;
         }
@@ -3104,6 +3226,34 @@ mod tests {
             }
         }
         assert!(released > 100 && split > 0, "{released} {split}");
+    }
+
+    /// No two routes lock the same crossing, flank or crossing switch at once, unless both
+    /// only as protection.
+    #[test]
+    fn routes_lock_crossings_and_flanks() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        assert!(tr.crossings.counts().0 > 0 && tr.crossings.counts().1 > 0, "{:?}", tr.crossings.counts());
+        let (mut checked, mut extra) = (0, 0);
+        for _ in 0..(10 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            for (seg, list) in tr.all_locks() {
+                for (i, a) in list.iter().enumerate() {
+                    for b in &list[i + 1..] {
+                        let overlap = a.0 < b.1 - 0.01 && b.0 < a.1 - 0.01;
+                        assert!(a.2 == b.2 || !overlap || (a.3 && b.3), "trains {} and {} both lock {seg}: {a:?} {b:?}", a.2, b.2);
+                        checked += 1;
+                    }
+                }
+            }
+            extra += tr.trains.values().map(|t| t.locks.len()).sum::<usize>();
+        }
+        assert!(checked > 0 && extra > 0, "{checked} {extra}");
+        assert!(tr.stats.route_waits.contains_key("flank or crossing locked"), "{:?}", tr.stats.route_waits);
     }
 
     #[test]

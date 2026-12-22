@@ -5,6 +5,7 @@
 
 pub mod clearance;
 pub mod clock;
+pub mod crossings;
 pub mod relay;
 pub mod routing;
 pub mod selfblock;
