@@ -207,7 +207,10 @@ pub struct RouteEntry {
 /// (RouteSection subsections), and a moment longer.
 #[derive(Debug, Clone)]
 struct Held {
+    /// its track
     pieces: Vec<Piece>,
+    /// what else it locks (crossings.rs)
+    locks: Vec<Lock>,
     /// odo of the route's signal
     signal_odo: f64,
     end_odo: f64,
@@ -1090,15 +1093,14 @@ impl Traffic {
         // its routes stay locked for their release time, as in the game
         let now = self.clock.minutes;
         let release = train.held.last().map_or(DEFAULT_RELEASE, |h| h.release);
-        let mut pieces = self.train_pieces(train);
-        pieces.extend(train.locks.iter().map(|l| l.0 .0));
+        let pieces = self.train_pieces(train);
         for mut h in std::mem::take(&mut train.held) {
             h.left_at.get_or_insert(now);
             if self.still_held(&h) {
                 self.gone.push(h);
             }
         }
-        self.gone.push(Held { pieces, signal_odo: 0.0, end_odo: 0.0, release, left_at: Some(now) });
+        self.gone.push(Held { pieces, locks: train.locks.iter().map(|l| l.0).collect(), signal_odo: 0.0, end_odo: 0.0, release, left_at: Some(now) });
         train.state = State::Done;
         train.reserved.clear();
         train.locks.clear();
@@ -1228,13 +1230,15 @@ impl Traffic {
         }
         let extra = self.block_locks(train, s_eoa.max(0.0), s_end);
         let extra_locks: Vec<Lock> = extra.iter().map(|l| l.0).collect();
-        if let Some(other) = self.lock_conflict(train.id, &plain, &extra_locks) {
-            const LOCKED: &str = "flank or crossing locked";
-            if train.waiting_for != Some(LOCKED) {
-                *self.stats.route_waits.entry(LOCKED).or_default() += 1;
+        let (route_track, route_locks) = self.whole_routes(train, s_eoa.max(0.0), s_end);
+        let conflict = self.lock_conflict(train.id, &plain, &extra_locks);
+        if let Some(other) = conflict.or_else(|| self.lock_conflict(train.id, &route_track, &route_locks)) {
+            let why = if self.held_by_others(&plain, train.id, &[]) { "track locked" } else { "flank or crossing locked" };
+            if train.waiting_for != Some(why) {
+                *self.stats.route_waits.entry(why).or_default() += 1;
             }
             train.blocked_by = Some(other);
-            train.waiting_for = Some(LOCKED);
+            train.waiting_for = Some(why);
             return false;
         }
         let waiting = self.clearance_denied(train, s_eoa.max(0.0), s_end, &plain, occupancy);
@@ -1339,7 +1343,28 @@ impl Traffic {
         self.path_locks(&path).into_iter().map(|(lock, i)| (lock, ends[i])).collect()
     }
 
-    /// All trains' locks: their reserved track and the extra locks.
+    /// All that the routes set with the block from s_from to s_to lock: the whole routes, also
+    /// where they go on behind the block (to the signal after a stop). The game sets a route
+    /// only when all of it can be locked (RouteSection.canSetRoute).
+    fn whole_routes(&self, train: &Train, s_from: f64, s_to: f64) -> (Vec<Piece>, Vec<Lock>) {
+        let (mut track, mut locks) = (Vec::new(), Vec::new());
+        for (s_sig, sig) in self.block_route_signals(train, s_from, s_to) {
+            let mut s = -train.front.1;
+            let at = train.route.iter().position(|&seg| {
+                let here = self.map.signals[sig].segment == Some(seg) && (s + self.map.signals[sig].distance - s_sig).abs() < 0.01;
+                s += self.router.length(seg);
+                here
+            });
+            let Some((index, _)) = at.and_then(|i| self.match_route(sig, &train.route[i..])) else { continue };
+            track.extend(self.route_pieces(sig, index));
+            locks.extend(self.path_locks(&self.map.signals[sig].routes[index - 1].segments).into_iter().map(|l| l.0));
+        }
+        (track, locks)
+    }
+
+    /// All trains' locks: their reserved track and the extra locks, and all that their routes'
+    /// parts keep until the whole train has left them and the release time is over
+    /// (RouteSection.onTrainHasLeftSubsection).
     fn all_locks(&self) -> HashMap<SegId, Vec<(f64, f64, u16, bool)>> {
         let mut all: HashMap<SegId, Vec<(f64, f64, u16, bool)>> = HashMap::new();
         for t in self.trains.values() {
@@ -1350,8 +1375,11 @@ impl Traffic {
                 all.entry(seg).or_default().push((lo, hi, t.id, protection));
             }
         }
-        for &(seg, lo, hi) in self.gone.iter().flat_map(|h| &h.pieces) {
-            all.entry(seg).or_default().push((lo, hi, GONE, false));
+        let held = self.trains.values().flat_map(|t| t.held.iter().map(move |h| (t.id, h)));
+        for (id, h) in held.chain(self.gone.iter().map(|h| (GONE, h))).filter(|(_, h)| self.still_held(h)) {
+            for (&(seg, lo, hi), protection) in h.pieces.iter().map(|p| (p, false)).chain(h.locks.iter().map(|l| (&l.0, l.1))) {
+                all.entry(seg).or_default().push((lo, hi, id, protection));
+            }
         }
         all
     }
@@ -1431,8 +1459,8 @@ impl Traffic {
                 }
                 v
             };
-            pieces.extend(self.path_locks(&path).into_iter().map(|l| l.0 .0));
-            train.held.push(Held { pieces, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None });
+            let locks = self.path_locks(&path).into_iter().map(|l| l.0).collect();
+            train.held.push(Held { pieces, locks, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None });
             from = to;
         }
     }
@@ -1445,7 +1473,7 @@ impl Traffic {
     /// for the train's own route (`own`): the game sets it only once that is released.
     fn held_by_others(&self, pieces: &[Piece], own_id: u16, own: &[Piece]) -> bool {
         let others = self.trains.values().filter(|t| t.id != own_id);
-        others.flat_map(|t| &t.held).chain(&self.gone).filter(|h| self.still_held(h)).flat_map(|h| &h.pieces).any(|&(seg, lo, hi)| {
+        others.flat_map(|t| &t.held).chain(&self.gone).filter(|h| self.still_held(h)).flat_map(|h| h.pieces.iter().chain(h.locks.iter().map(|l| &l.0))).any(|&(seg, lo, hi)| {
             pieces.iter().filter(|p| p.0 == seg).any(|&(_, a, b)| {
                 let (from, to) = (lo.max(a), hi.min(b));
                 to - from > 0.01 && !own.iter().any(|o| o.0 == seg && o.1 <= from + 0.01 && to <= o.2 + 0.01)
