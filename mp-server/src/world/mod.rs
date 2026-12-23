@@ -290,8 +290,8 @@ impl World {
             .traffic
             .snapshot()
             .into_iter()
-            .map(|(id, seg, dist, speed)| {
-                Data::new().with("id", id).with("segment", seg).with("distance", dist).with("speed", speed)
+            .map(|(id, seg, dist, speed, rear_leads)| {
+                Data::new().with("id", id).with("segment", seg).with("distance", dist).with("speed", speed).with("rearLeads", rear_leads as i64)
             })
             .collect();
         let server_time = (now.saturating_duration_since(self.server_start).as_millis() as u64 & 0xFFFF_FFFF) as i64;

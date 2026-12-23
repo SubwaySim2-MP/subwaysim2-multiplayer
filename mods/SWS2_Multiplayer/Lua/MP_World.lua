@@ -103,6 +103,7 @@ function MP_World:onMessage(msgType, data)
 				train.segment	= state.segment;
 				train.distance	= state.distance;
 				train.speed		= state.speed;
+				train.rearLeads	= state.rearLeads == 1;
 				train.updatedAt	= now;
 			end;
 		end;

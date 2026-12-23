@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 pub const HEADER: u8 = 180;
 
 #[allow(dead_code)]
@@ -109,7 +109,8 @@ pub type Field = (&'static str, Kind);
 use Kind::*;
 
 const PLAYER: &[Field] = &[("id", U16), ("name", Str), ("rtt", U16)];
-const STATE: &[Field] = &[("id", U16), ("segment", U16), ("distance", Fix), ("speed", Fix)];
+/// v17 rearLeads: 1 when the end with the last car (as the game lists them) is in front
+const STATE: &[Field] = &[("id", U16), ("segment", U16), ("distance", Fix), ("speed", Fix), ("rearLeads", U8)];
 /// A car of PLAYER_DOORS / TRAIN_DOORS: unlocked sides (bit 0 left, bit 1 right) and a bit
 /// per door of each side, front to back
 const DOOR_CAR: &[Field] = &[("unlocked", U8), ("left", U16), ("right", U16)];

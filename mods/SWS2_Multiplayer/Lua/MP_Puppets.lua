@@ -99,7 +99,8 @@ function MP_PuppetController.new(trainId, composition)
 	local self = setmetatable({}, MP_PuppetController);
 	self.trainId			= trainId;
 	self.trainComposition	= composition;
-	self.direction			= 1;		-- 1: the composition's front leads, -1: its rear
+	-- 1: the composition's front leads, -1: its rear (a train created in platform direction 2)
+	self.direction			= (composition:getActiveDirection() or 1) < 0 and -1 or 1;
 	self.gap				= 0;		-- m from the leading end to the server's front at the last lookup
 	self.gapAt				= 0;		-- time of the last lookup
 	self.pathTimer			= 0;
@@ -721,6 +722,26 @@ local function overrideHandlers(composition, controller)
 	end;
 end;
 
+--- Creates the game train with its leading end at the server's front, the same way round as
+--- the game would (ControlCenter:_spawn_spawnTrainCompositionInternal): its front always looks
+--- in platform direction 1, so in a train that appeared in direction 2 the rear leads.
+--- spawnTrainComposition only knows direction 1.
+function MP_Puppets.create(controlCenter, train, contentName)
+	if not train.rearLeads then
+		return controlCenter:spawnTrainComposition(contentName, train.segment, train.distance, nil, true, true);
+	end;
+	-- the game builds this train from its tail forwards: the switches under it must lead to
+	-- the server's front
+	local tailSegment, tailDistance = RailwaySystem.walkOnSegment(train.segment, train.distance, -(train.length or 0));
+	if tailSegment ~= nil then
+		local connected, _, segments = RailwaySystem.getDistanceBetweenSegments(tailSegment, tailDistance, train.segment, train.distance, HOP_LIMIT);
+		if connected then
+			setSwitches(segments);
+		end;
+	end;
+	return (controlCenter:_spawn_spawnTrainCompositionInternal(contentName, train.segment, train.distance, nil, 2));
+end;
+
 --- Spawns the game train for a server train at its position.
 ---@return boolean spawned
 function MP_Puppets:spawn(train)
@@ -731,7 +752,7 @@ function MP_Puppets:spawn(train)
 		return false;
 	end;
 
-	local ok, composition = MP_Identity.create(train, g_controlCenter.spawnTrainComposition, g_controlCenter, train.composition, train.segment, train.distance, nil, true, true);
+	local ok, composition = MP_Identity.create(train, MP_Puppets.create, g_controlCenter, train, train.composition);
 	-- a repaint the server picked but this game does not have: the composition the
 	-- timetable asked for
 	local base = train.baseComposition;
@@ -740,7 +761,7 @@ function MP_Puppets:spawn(train)
 			self.warned[train.composition] = true;
 			log("Repaint %s not available (%s): using %s", train.composition, tostring(ok and "not found" or composition), base);
 		end;
-		ok, composition = MP_Identity.create(train, g_controlCenter.spawnTrainComposition, g_controlCenter, base, train.segment, train.distance, nil, true, true);
+		ok, composition = MP_Identity.create(train, MP_Puppets.create, g_controlCenter, train, base);
 	end;
 	if not ok or composition == nil then
 		if not ok and not self.warned[train.composition] then

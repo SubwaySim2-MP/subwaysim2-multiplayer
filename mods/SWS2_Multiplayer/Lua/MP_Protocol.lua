@@ -123,7 +123,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.PLAYER_LOOK]	= { {"playerId", "u16"}, {"character", "str"} },
 	[MP_Msg.TRAIN_REMOVE]	= { {"trainId", "u16"}, {"reason", "u8"} },
 	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"} },
-	[MP_Msg.TRAIN_STATES]	= { {"serverTime", "u32"}, {"trains", "list", { {"id", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"} } } },
+	[MP_Msg.TRAIN_STATES]	= { {"serverTime", "u32"}, {"trains", "list", { {"id", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"},
+								{"rearLeads", "u8"} } } },	-- 1: the end with the last car is in front (MP_Puppets:create)
 };
 
 MP_Protocol.NAMES = {};

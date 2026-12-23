@@ -29,6 +29,7 @@ pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
 pub const FORMAT_LEGACY: &str = "UBahnSimBerlin_Multiplayer.gamedata";
 pub const FORMAT_VERSION: i64 = 1;
 pub const VIRTUAL_PLATFORM: &str = "99";
+const DEFAULT_PASS_BY_SPEED: f64 = 20.0;
 /// SimpleInterlocking.DEFAULT_MAX_BLOCKS_AHEAD
 const DEFAULT_MAX_BLOCKS_AHEAD: i64 = 3;
 
@@ -40,12 +41,22 @@ pub struct Stop {
     pub arrival: Option<f64>,
     pub speed_limit: Option<f64>,
     pub open_doors: bool,
+    /// false: the train passes (unless it turns around here)
     pub stop_at_station: bool,
+    /// km/h it passes at (TrainAIController.updateApproach)
+    pub pass_by_speed: f64,
+    /// counts as a stop for passengers although the doors stay closed
+    pub force_show_pis: bool,
     /// never leaves early here
     pub wait_for_departure: bool,
     /// minutes ahead the routes on from here may be set (ControlCenterTrip: default 4)
     pub route_setting_max_eta: Option<f64>,
     pub alt_platforms: Vec<String>,
+    /// platform direction (1 or 2) the map gives the stop; most have none, see
+    /// Traffic::stop_directions
+    pub direction: Option<usize>,
+    /// the train changes ends here
+    pub turn_around: bool,
     pub off_map: bool,
 }
 
@@ -64,9 +75,13 @@ impl Stop {
             speed_limit: as_f64(obj_get(v, "speedLimit")),
             open_doors: obj_get(v, "openDoors").map(|b| truthy(Some(b))).unwrap_or(true),
             stop_at_station: obj_get(v, "stopAtStation").map(|b| truthy(Some(b))).unwrap_or(true),
+            pass_by_speed: as_f64(obj_get(v, "passBySpeed")).unwrap_or(DEFAULT_PASS_BY_SPEED),
+            force_show_pis: truthy(obj_get(v, "forceShowPIS")),
             wait_for_departure: truthy(obj_get(v, "waitForDeparture")),
             route_setting_max_eta: as_f64(obj_get(v, "routeSettingMaxETA")),
             alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
+            direction: as_i64(obj_get(v, "direction")).filter(|d| (1..=2).contains(d)).map(|d| d as usize),
+            turn_around: truthy(obj_get(v, "turnAround")),
             off_map: false,
         }
     }
@@ -161,6 +176,32 @@ impl Timetable {
             return false;
         }
         self.density_priority.is_none_or(|p| p <= density)
+    }
+
+    /// Index of the last stop the game runs (lastStopIndex; the rest is only displayed).
+    fn last_index(&self) -> usize {
+        let n = self.last_stop_index.filter(|&i| i > 0).unwrap_or(self.stops.len() as i64) as usize;
+        n.min(self.stops.len()).saturating_sub(1)
+    }
+
+    /// Is the stop (index into `real`) the last passenger stop or behind it
+    /// (Timetable.getLastPassengerStopIndex)?
+    pub fn passengers_end_by(&self, i: usize) -> bool {
+        let last = self.last_index();
+        let passenger = (0..=last).rev().find(|&k| self.stops.get(k).is_some_and(|s| s.open_doors || s.force_show_pis));
+        self.real[i] >= passenger.unwrap_or(last)
+    }
+
+    /// Is the stop (index into `real`) the last one the game runs?
+    pub fn is_last(&self, i: usize) -> bool {
+        self.real[i] >= self.last_index()
+    }
+
+    /// Does a train pass the stop (index into `real`) without stopping? The first and the last
+    /// stop on the map don't count: a train starts or ends there.
+    pub fn passes(&self, i: usize) -> bool {
+        let stop = self.real_stop(i);
+        i > 0 && i + 1 < self.real.len() && !stop.stop_at_station && !stop.turn_around && !stop.wait_for_departure
     }
 
     /// Minutes to add to a stop's `departure` (Timetable.getDepartureOffset).

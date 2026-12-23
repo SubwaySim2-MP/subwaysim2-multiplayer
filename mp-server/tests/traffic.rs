@@ -215,9 +215,11 @@ fn departures_routes_speed_limits() {
                     // the speed the signal shows (km/h, -1: no limit)
                     *route_speeds.entry(e.speed.map_or(-1, |v| v.round() as i64)).or_default() += 1;
                 }
-                if train.state == State::Dwell && counted.insert((train.id, train.stopped_since.unwrap_or(now).to_bits())) {
-                    // the first route out: until it may leave (departure time, or the minimum
-                    // dwell of a late train); the routes after it follow one by one
+                // not for a late train: it may leave 8 s after arriving
+                let in_time = train.stopped_since.is_some_and(|t| (train.depart_at - t) * 60.0 >= 20.0);
+                if train.state == State::Dwell && in_time && counted.insert((train.id, train.stopped_since.unwrap_or(now).to_bits())) {
+                    // the first route out: until it may leave; the routes after it follow one
+                    // by one
                     early_exit.push((train.depart_at.max(train.ready_at) - now) * 60.0);
                 }
             }

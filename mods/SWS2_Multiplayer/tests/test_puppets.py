@@ -38,6 +38,7 @@ RailwaySystem = {
     if a == b and db >= da - 1e-9 then return true, db - da, { a, a } end
     return false
   end,
+  walkOnSegment = function(s, d, by) return s, d + by end,
   setSwitchesForPathSegments = function(segments) switchCalls = switchCalls + 1; return true end,
 }
 CCUtils = { flipSegments = function(t) local r = {} for i = #t, 1, -1 do r[#r + 1] = RailwaySystem.flipSegment(t[i], 0) end return r end }
@@ -165,6 +166,14 @@ g_controlCenter = {
     return c
   end,
 }
+-- as the game: in direction 2 the train is built from its tail, its rear leads
+g_controlCenter._spawn_spawnTrainCompositionInternal = function(cc, name, seg, dist, prefix, direction)
+  if direction ~= 2 then return cc:spawnTrainComposition(name, seg, dist) end
+  local s, d = RailwaySystem.flipSegment(RailwaySystem.walkOnSegment(seg, dist, -60))
+  local c = cc:spawnTrainComposition(name, s, d)
+  c:setActiveDirection(-1)
+  return c, {}
+end
 
 -- the server's train: front s at distance d on its segment
 function serverState(seg, dist, speed)
@@ -412,6 +421,22 @@ def main():
     c = g.puppet()
     check(abs((c.x - 60) - server["x"]) < 3.0, f"rear end follows the server ({c.x - 60:.1f} vs {server['x']:.1f})")
     check(g.MP_Puppets.stats.respawned == 0, "no respawn needed")
+
+    print("== a train that appeared in platform direction 2: its rear leads, as in the game")
+    L.execute("MP_World.trains[5].rearLeads = true")
+    server.update({"x": 900.0, "o": 1, "v": 0.0})
+    send()
+    run(2)
+    c = g.puppet()
+    reversed_before = g.MP_Puppets.stats.reversed
+    check(c.o == -1 and c.activeDirection == -1 and abs(c.x + 60 - 900) < 0.5,
+          "created the other way round, its rear at the server's front")
+    check(L.eval("puppet().aiController.direction") == -1, "the controller drives it rear first")
+    run(10, accel_to=8.0)
+    check(abs(c.x + 60 - server["x"]) < 3 and c.o == -1, "follows the server")
+    check(g.MP_Puppets.stats.reversed == reversed_before, "without changing ends")
+    run(20, accel_to=0.0)
+    L.execute("MP_World.trains[5].rearLeads = false; MP_Puppets.stats.respawned = 0")
 
     print("== jump: the server's train is far away")
     server.update({"x": 1900.0, "o": 1, "v": 0.0})
