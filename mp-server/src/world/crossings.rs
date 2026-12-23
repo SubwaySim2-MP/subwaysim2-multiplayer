@@ -162,7 +162,7 @@ impl Crossings {
         let mut add = |lock: Lock, i: usize| match out.iter_mut().find(|l| l.0 .0 == lock.0) {
             Some(l) => {
                 l.0 .1 &= lock.1;
-                l.1 = i;
+                l.1 = l.1.max(i);
             }
             None => out.push((lock, i)),
         };
@@ -176,8 +176,9 @@ impl Crossings {
             }
             if i > 0 {
                 if let (Some(back), Some(prev_back)) = (s.reverse, self.map.segments.get(&path[i - 1]).and_then(|p| p.reverse)) {
+                    // the switch is where this segment starts: passed with the one before
                     for &other in self.map.segments[&back].next.iter().filter(|&&o| o != prev_back) {
-                        add((canonical(other, 0.0, FLANK.min(0.5 * router_length(other))), true), i);
+                        add((canonical(other, 0.0, FLANK.min(0.5 * router_length(other))), true), i - 1);
                     }
                 }
             }

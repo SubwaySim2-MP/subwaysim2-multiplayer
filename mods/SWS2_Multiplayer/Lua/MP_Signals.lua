@@ -310,6 +310,7 @@ function MP_Signals:apply(wanted)
 	routeSection.mpTrainId = wanted.trainId;
 	routeSection.mpWanted = wanted;
 	routeSection.mpAspectRoute = wanted.aspectRoute;
+	routeSection.onRouteSet = MP_Signals.onRouteSet;
 	if wanted.speed ~= nil then
 		-- the timetable speed limit of the stop the route leads to, as ControlCenterTrip sets
 		-- it for the game's trains: the signal shows it (getSpeedLimit) and passes it on
@@ -382,10 +383,45 @@ function MP_Signals.whyNotSet(routeSection)
 			return string.format("track occupied by %s", tostring(composition ~= nil and composition.mpTrainId or "a train"));
 		end;
 		if not g_controlCenter:canLockRoute(routeSection, subsection.partialSegments, false) then
-			return "track locked by another route";
+			return "track locked by another route: " .. MP_Signals.describeLock(routeSection, subsection.partialSegments);
 		end;
 	end;
 	return routeSection.hasClearance and "waiting for the game (routing time)" or "no clearance";
+end;
+
+--- Which route holds a lock that keeps this route from being locked (as canLockRoute
+--- decides): "route of train 49 from Signal (segment 1466 40-60 m, protection; train gone)".
+function MP_Signals.describeLock(routeSection, partials)
+	local ok, text = pcall(function()
+		local prev, nextSection = routeSection:getPreviousSection(), routeSection:getNextSection();
+		for _, partial in ipairs(partials or {}) do
+			for locked in pairs(g_controlCenter._lockedSegmentsPartial[partial.segmentId] or {}) do
+				local other = locked.lockedFor;
+				local overlaps;
+				if partial.targetDistance < locked.targetDistance then
+					overlaps = locked.sourceDistance < partial.targetDistance - 0.01;
+				else
+					overlaps = partial.sourceDistance + 0.01 < locked.targetDistance;
+				end;
+				if other ~= routeSection and other ~= prev and other ~= nextSection and overlaps
+					and (not partial.isProtection or not locked.isProtection) then
+					local source = other ~= nil and other.sourceTrigger ~= nil and other.sourceTrigger.signal or nil;
+					local id = other ~= nil and other.mpTrainId or nil;
+					local notes = {};
+					if locked.isProtection then table.insert(notes, "protection"); end;
+					if locked.isOverlap then table.insert(notes, "overlap"); end;
+					if other ~= nil and other.isKilled then table.insert(notes, "released"); end;
+					if id ~= nil and MP_World.trains[id] == nil then table.insert(notes, "train gone"); end;
+					if id ~= nil and MP_Signals.compositionOf(id) == nil then table.insert(notes, "no puppet"); end;
+					return string.format("route of train %s from %s (segment %s %.0f-%.0f m%s)", tostring(id or "of the game"),
+						tostring(source ~= nil and source.name or "-"), tostring(partial.segmentId), locked.sourceDistance or 0,
+						locked.targetDistance or 0, #notes > 0 and ", " .. table.concat(notes, ", ") or "");
+				end;
+			end;
+		end;
+		return "not found";
+	end);
+	return ok and text or ("? " .. tostring(text));
 end;
 
 --- Takes a route section away: unlocks what it locked; the signal goes back to stop.
@@ -410,6 +446,32 @@ end;
 function MP_Signals:destroyAll()
 	for key in pairs(self.applied) do
 		self:destroy(key);
+	end;
+end;
+
+--- RouteSection.onRouteSet for the server's routes. The game shows a route's aspects once the
+--- routing time is over, but puts a signal back to stop when the train enters its part of the
+--- route, even before that. A puppet follows the server, not the signal: when it is in the route
+--- before the routing time is over (it stood at the signal, or set off early), the signal would
+--- show proceed behind it and keep it, refusing the next train's route. So put back to stop what
+--- the train has already entered, as its passing does.
+function MP_Signals.onRouteSet(routeSection, restoreFromSavedData)
+	RouteSection.onRouteSet(routeSection, restoreFromSavedData);
+	if restoreFromSavedData or not routeSection._hasTrainEntered then
+		return;
+	end;
+	for i = 1, math.min(routeSection.lastOccupiedSection or 0, #routeSection.subsections) do
+		local trigger = routeSection.subsections[i].sourceTrigger;
+		if trigger ~= nil then
+			trigger.signal:onTrainDetected(trigger, nil, TrainPart.FirstBogie);
+		end;
+	end;
+	local stats = MP_Signals.stats;
+	stats.setBehind = (stats.setBehind or 0) + 1;
+	if stats.setBehind <= 20 then
+		local wanted = routeSection.mpWanted;
+		log("Route of signal %s for train %s set after the train had entered it: signal put back to stop",
+			tostring(wanted ~= nil and wanted.signal), tostring(routeSection.mpTrainId));
 	end;
 end;
 
@@ -554,8 +616,8 @@ function MP_Signals:getStatusText()
 		end;
 	end;
 	local s = self.stats;
-	return string.format("routes %d (%d set), wanted %d; total set %d, released %d, cancelled %d, failed %d, given up %d, too late %d, slow %d",
-		count, set, MP_World.routeCount or 0, s.set, s.released, s.cancelled, s.failed, s.gaveUp, s.passedFirst, s.slow or 0);
+	return string.format("routes %d (%d set), wanted %d; total set %d, released %d, cancelled %d, failed %d, given up %d, too late %d, slow %d, set behind the train %d",
+		count, set, MP_World.routeCount or 0, s.set, s.released, s.cancelled, s.failed, s.gaveUp, s.passedFirst, s.slow or 0, s.setBehind or 0);
 end;
 
 MP_Gate.addListener(MP_Signals);

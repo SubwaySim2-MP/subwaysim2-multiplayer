@@ -266,6 +266,18 @@ def main():
     check(ev("#shown") == 1, "not once the train has passed it")
     ex("A.onRouteSet = nil")
 
+    print("== a route the game sets after its train entered it puts its signal back to stop")
+    ex('function RouteSection:onRouteSet() self.onRouteSetCalled = true; self.sourceTrigger.signal.aspect = "Hp4" end')
+    ex('detected = {}; function A:onTrainDetected(trigger) table.insert(detected, trigger); self.aspect = "Hp0" end')
+    ex('TrainPart = TrainPart or { FirstBogie = 1 }; last().subsections[1].sourceTrigger = last().sourceTrigger')
+    ex("last()._hasTrainEntered = false; last():onRouteSet()")
+    check(ev('A.aspect == "Hp4" and #detected == 0') and not ev("MP_Signals.stats.setBehind"), "set before the train is there: shows the route")
+    ex("last()._hasTrainEntered = true; last().lastOccupiedSection = 1; last():onRouteSet()")
+    check(ev('A.aspect == "Hp0" and #detected == 1 and detected[1] == last().sourceTrigger') and stat("setBehind") == 1
+          and any("set after the train had entered it" in l for l in ev("logs").values()),
+          "set once the train is in it: back to stop, as its passing does; logged")
+    ex("RouteSection.onRouteSet = nil; A.onTrainDetected = nil")
+
     print("== released by the game when the train has passed")
     ex("last().isKilled = true")       # the game released the route behind the puppet
     ex("step()")
@@ -330,6 +342,16 @@ def main():
     ex("step(2)")
     check(ev("waiting.destroyed") and stat("gaveUp") == 1, "given up after a minute")
     ex("blocked = false")
+    ex("""saved_cc = g_controlCenter
+lockedBy = { mpTrainId = 49, sourceTrigger = { signal = { name = "Signal" } } }
+g_controlCenter = { _lockedSegmentsPartial = { [77] = { [{ sourceDistance = 40, targetDistance = 60, isProtection = true, lockedFor = lockedBy }] = true } } }
+rs = { getPreviousSection = function() end, getNextSection = function() end }
+lockText = MP_Signals.describeLock(rs, { { segmentId = 77, sourceDistance = 0, targetDistance = 100 } })
+bothProtection = MP_Signals.describeLock(rs, { { segmentId = 77, sourceDistance = 0, targetDistance = 100, isProtection = true } })
+g_controlCenter = saved_cc""")
+    check(ev("lockText") == "route of train 49 from Signal (segment 77 40-60 m, protection, train gone, no puppet)",
+          "a locked track names the route holding it: " + str(ev("lockText")))
+    check(ev("bothProtection") == "not found", "two protection locks don't block each other")
 
     print("== a train's routes are linked one after the other")
     ex('train9 = puppet(9, 100)')

@@ -78,6 +78,8 @@ const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point 
 const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
 const FROM_LOOKBACK: usize = 4; // InterlockingManager.FROM_LOOKBACK_SECTIONS
 const REPLAN_AFTER: f64 = 10.0; // s waiting at a signal before trying an alternative platform (ControlCenterTrip)
+const DEFAULT_RELEASE: f64 = 5.0 / 60.0; // min: ControlCenter.getReleaseTime without an interlocking
+const GONE: u16 = u16::MAX; // the owner of locks of removed trains
 const REPLAN_RETRY: f64 = 1.0; // s between further tries (the game tries every frame)
 const REPLAN_ETA: f64 = 0.1; // min: only this close to the end of the routes set (updateAlternativePlatform)
 const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
@@ -532,6 +534,9 @@ pub struct Traffic {
     pub signal_speeds: SignalSpeeds,
     clearance: Clearance,
     crossings: Crossings,
+    /// what removed trains still lock: the game frees a destroyed route only after its
+    /// release time (RouteSection.destroy -> releaseLockedRoute)
+    gone: Vec<Held>,
     /// all locks of the trains' routes: (from, to, train, protection), by segment
     locks: HashMap<SegId, Vec<(f64, f64, u16, bool)>>,
     /// signals and markers by name
@@ -662,6 +667,7 @@ impl Traffic {
             signal_speeds,
             clearance,
             crossings,
+            gone: Vec::new(),
             locks: HashMap::new(),
             signal_names,
             switches,
@@ -929,6 +935,7 @@ impl Traffic {
         let now = self.clock.minutes;
         self.spawn_due(now);
         let mut occupancy = self.occupancy(None);
+        self.gone.retain(|h| h.left_at.is_none_or(|t| now < t + h.release));
         self.locks = self.all_locks();
         self.physical = None;
         let ids: Vec<u16> = self.trains.keys().copied().collect();
@@ -1080,6 +1087,18 @@ impl Traffic {
     }
 
     fn remove(&mut self, train: &mut Train, reason: RemoveReason) {
+        // its routes stay locked for their release time, as in the game
+        let now = self.clock.minutes;
+        let release = train.held.last().map_or(DEFAULT_RELEASE, |h| h.release);
+        let mut pieces = self.train_pieces(train);
+        pieces.extend(train.locks.iter().map(|l| l.0 .0));
+        for mut h in std::mem::take(&mut train.held) {
+            h.left_at.get_or_insert(now);
+            if self.still_held(&h) {
+                self.gone.push(h);
+            }
+        }
+        self.gone.push(Held { pieces, signal_odo: 0.0, end_odo: 0.0, release, left_at: Some(now) });
         train.state = State::Done;
         train.reserved.clear();
         train.locks.clear();
@@ -1296,12 +1315,14 @@ impl Traffic {
 
     /// The extra locks of the block from s_a to s_b of the train's route, each with the
     /// route distance its tail has to pass to release it (the end of the segment that needs
-    /// it). Only a block that starts at a route signal is a route of the game: a train set
-    /// down on the track has none.
-    fn block_locks(&self, train: &Train, s_a: f64, s_b: f64) -> Vec<(Lock, f64)> {
-        if self.route_signals_between(train, s_a - 1.0, s_a + 1.0) == 0 {
+    /// it). Only the part from a route signal on is a route of the game (a train set down
+    /// on the track has none; one at a platform stops a few metres before its signal).
+    fn block_locks(&self, train: &Train, s_b: f64, s_end: f64) -> Vec<(Lock, f64)> {
+        let signals = self.signals_along(train, s_b - 1.0, s_end - 0.5);
+        let Some(first) = signals.iter().filter(|x| x.2 && !self.map.signals[x.1].routes.is_empty()).map(|x| x.0).reduce(f64::min) else {
             return vec![];
-        }
+        };
+        let (s_a, s_b) = (first.max(s_b - 1.0), s_end);
         let mut s = -train.front.1;
         let (mut path, mut ends) = (Vec::new(), Vec::new());
         for &seg in &train.route {
@@ -1328,6 +1349,9 @@ impl Traffic {
             for &(((seg, lo, hi), protection), _) in &t.locks {
                 all.entry(seg).or_default().push((lo, hi, t.id, protection));
             }
+        }
+        for &(seg, lo, hi) in self.gone.iter().flat_map(|h| &h.pieces) {
+            all.entry(seg).or_default().push((lo, hi, GONE, false));
         }
         all
     }
@@ -1421,7 +1445,7 @@ impl Traffic {
     /// for the train's own route (`own`): the game sets it only once that is released.
     fn held_by_others(&self, pieces: &[Piece], own_id: u16, own: &[Piece]) -> bool {
         let others = self.trains.values().filter(|t| t.id != own_id);
-        others.flat_map(|t| &t.held).filter(|h| self.still_held(h)).flat_map(|h| &h.pieces).any(|&(seg, lo, hi)| {
+        others.flat_map(|t| &t.held).chain(&self.gone).filter(|h| self.still_held(h)).flat_map(|h| &h.pieces).any(|&(seg, lo, hi)| {
             pieces.iter().filter(|p| p.0 == seg).any(|&(_, a, b)| {
                 let (from, to) = (lo.max(a), hi.min(b));
                 to - from > 0.01 && !own.iter().any(|o| o.0 == seg && o.1 <= from + 0.01 && to <= o.2 + 0.01)
@@ -3513,6 +3537,39 @@ mod tests {
         }
         assert!(checked > 0 && extra > 0, "{checked} {extra}");
         assert!(tr.stats.route_waits.contains_key("flank or crossing locked"), "{:?}", tr.stats.route_waits);
+    }
+
+    /// A removed train's routes stay locked for their release time, as the game frees a
+    /// destroyed route only then.
+    #[test]
+    fn removed_trains_keep_their_locks_for_the_release_time() {
+        let Some(mut tr) = berlin(20.0 * 60.0 + 30.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let mut checked = 0;
+        for _ in 0..(20 * 60 * 2) {
+            let before = tr.gone.len();
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            if tr.gone.len() > before {
+                let h = tr.gone.last().unwrap();
+                let (pieces, release, left) = (h.pieces.clone(), h.release, h.left_at.unwrap());
+                assert!(release > 0.0 && !pieces.is_empty());
+                assert!(tr.held_by_others(&pieces, 0, &[]), "locked right after the removal");
+                assert!(tr.all_locks().values().flatten().any(|l| l.2 == GONE));
+                while tr.clock.minutes < left + release + 1.0 / 60.0 {
+                    tr.clock.advance(0.5);
+                    tr.update(0.5);
+                }
+                assert!(!tr.gone.iter().any(|g| g.left_at == Some(left) && g.pieces == pieces), "freed after the release time");
+                checked += 1;
+                if checked == 3 {
+                    break;
+                }
+            }
+        }
+        assert!(checked > 0, "no train removed");
     }
 
     #[test]
