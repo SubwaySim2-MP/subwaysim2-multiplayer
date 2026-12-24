@@ -70,6 +70,8 @@ local DOOR_STOP_GAP		= 3.0;		-- m from the server's position: close enough to op
 local DOOR_UNLOCK_GIVE_UP = 10.0;	-- s trying to find the platform side
 local DOORS_WARNING		= 2.0;		-- s of closing warning (TrainAIController.DOORS_CLOSING_WARNING_TIME)
 local DOORS_CLOSE_MAX	= 10.0;		-- s at most holding for the doors to close
+local PARKED_CAB_OFF	= 10.0;		-- s until the driver of a parked train switches the cab off (deactivateCabTimer)
+local PARKED_CAB_ON		= 5;		-- min before the departure the driver comes back (updateWalkToOtherCab)
 local PIS_AFTER			= 30;		-- m after departure: displays show the next stop
 local TIMETABLE_RETRY	= 5.0;		-- s until a trip that wasn't found is looked up again
 local INDEX_REBUILD		= 30.0;		-- s between rebuilds of the timetable index
@@ -212,7 +214,7 @@ end;
 --- Switches the cab at the leading end on once the driver got there, or at once when the
 --- train starts to move (the server did not wait).
 function MP_PuppetController:updateCab(serverSpeed)
-	if self.cabChangeAt == nil or (now() < self.cabChangeAt and serverSpeed < 0.1) then
+	if self.cabChangeAt == nil or ((self.cabOff or now() < self.cabChangeAt) and serverSpeed < 0.1) then
 		return;
 	end;
 	self.cabChangeAt = nil;
@@ -268,6 +270,8 @@ function MP_PuppetController:drive(dt)
 
 	self:updateTimetable(state, dt);
 	self:updateStopInfo(state);
+	self:updateCargo(state);
+	self:updateParked(state);
 
 	if self:updateDoors(state, dt) then
 		composition:setCurrentSpeed(0);		-- doors still closing
@@ -496,6 +500,81 @@ function MP_PuppetController:updateStopInfo(state)
 		self.currentStopPhase = phases.waitingForDeparture;
 	else
 		self.currentStopPhase = phases.approaching;
+	end;
+end;
+
+--- Is the train standing at the stop the server names?
+function MP_PuppetController:standsAtStop(state)
+	return not state.departed and state.atStop ~= nil and state.atStop == state.stopIndex and math.abs(self.lastSpeed) < 0.1;
+end;
+
+--- Works trains are loaded and unloaded at the stops whose timetable says so, as the game's
+--- AI does on arrival (TrainAIController.updateCargo). A train that appears here under way
+--- (joined later) gets what the last such stop behind it left on it.
+function MP_PuppetController:updateCargo(state)
+	local timetable = self.timetable;
+	if timetable == nil or CargoManager == nil then
+		return;
+	end;
+	local last = math.min(math.max(state.stopIndex or 1, 1), timetable:getNumStops());
+	if not state.departed and not self:standsAtStop(state) then
+		last = last - 1;		-- still on its way there
+	end;
+	if self.cargoTimetable == timetable and self.cargoStop == last then
+		return;
+	end;
+	local first = self.cargoTimetable == timetable and (self.cargoStop or 0) + 1 or 1;
+	self.cargoTimetable, self.cargoStop = timetable, last;
+	for index = last, first, -1 do
+		local stop = timetable:getStop(index);
+		if stop ~= nil and stop.cargoState ~= nil then
+			self.trainComposition:foreachVehicle(function(vehicle)
+				local cargoManager = vehicle:getComponent(CargoManager);
+				if cargoManager ~= nil then
+					cargoManager:setLoadState(stop.cargoState);
+				end;
+			end);
+			return;
+		end;
+	end;
+end;
+
+--- Parked trains are dark, as with the game's AI (TrainAIController.updateDeactivateCab,
+--- updateWalkToOtherCab, updateCloseDoors): the lights inside go off, 10 s later the cab; the
+--- driver is back 5 min before the departure, the lights are automatic again when it leaves.
+function MP_PuppetController:updateParked(state)
+	local timetable = self.timetable;
+	local parked = timetable ~= nil and timetable.isParking ~= nil and timetable:isParking()
+		and state.driverId == nil and self:standsAtStop(state);
+	local composition = self.trainComposition;
+	if not parked then
+		if self.parkedAt ~= nil then
+			self.parkedAt = nil;
+			composition:callEvent("setInteriorLightState", EInteriorLightState.Auto);
+			if self.cabOff then
+				self.cabOff = nil;
+				if state.driverId == nil then
+					self.cabChangeAt = now();		-- it leaves without the usual wait
+				end;
+			end;
+		end;
+		return;
+	end;
+	if self.parkedAt == nil then
+		self.parkedAt = now();
+		composition:callEvent("setInteriorLightState", EInteriorLightState.Off);
+	end;
+	if (timetable:getTimeUntilDeparture(self.currentStopIndex)) > PARKED_CAB_ON then
+		if not self.cabOff and now() - self.parkedAt >= PARKED_CAB_OFF then
+			self.cabOff = true;
+			local cab = composition:getActiveCab();
+			if cab ~= nil then
+				composition:deactivateCab(cab);
+			end;
+		end;
+	elseif self.cabOff then
+		self.cabOff = nil;
+		self.cabChangeAt = now() + (composition:getLength() or 0) / WALK_SPEED;
 	end;
 end;
 

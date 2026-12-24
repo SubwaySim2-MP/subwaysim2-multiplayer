@@ -63,10 +63,11 @@ const BRAKE_MAX: f64 = 1.3; // m/s2, what the controller may use to recover
 const MIN_DWELL: f64 = 8.0; // s at stops with doors, none without (TrainAIController.updateWaitForDeparture)
 const LEAVE_EARLY: f64 = 1.5; // min before the departure that trains without boarding passengers may leave
 const DEPARTURE_SIGNAL_RANGE: f64 = 250.0; // m ahead of the stop a signal must be clear to leave early
-pub const SIGNAL_MARGIN: f64 = 5.0; // stop this far before the end of authority at a signal
+pub const SIGNAL_MARGIN: f64 = 8.5; // stop this far before the end of authority at a signal (TrainAIController._driveRaw)
 const CREEP: f64 = 1.0; // m/s: final approach speed to a stop point
 const SPAWN_FROM: f64 = 1.5; // min before the departure a train may appear (ControlCenter.spawnBeforeDepartureMax)
 const SPAWN_UNTIL: f64 = 0.5; // min before the departure it no longer may (spawnBeforeDepartureMin)
+const SPAWN_AT_START: f64 = 8.0; // min before their departure trains appear when the world starts (spawnBeforeDepartureMaxInitial)
 const SPAWN_SIGNAL_RANGE: f64 = 200.0; // m from the platform to the signal its route ends at (_spawn_lockPlatformRoute)
 const PASS_REACHED: f64 = 15.0; // m before a stop point a passing train counts as there (TrainAIController._driveRaw)
 pub const PLAYER_STOP_TOLERANCE: f64 = 30.0; // m short of the stop point a player's train counts as arrived
@@ -84,13 +85,12 @@ const REPLAN_RETRY: f64 = 1.0; // s between further tries (the game tries every 
 const REPLAN_ETA: f64 = 0.1; // min: only this close to the end of the routes set (updateAlternativePlatform)
 const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
 const WAIT_SPEED: f64 = 3.333333333333333; // m/s: and this slow
-const DOOR_CLOSE_TIME: f64 = 4.0; // s from "doors closing" until the train moves
 const CHOOSE_BEFORE: f64 = 0.3; // s before a signal shows on the clients that its aspect is chosen (time for the message)
 const TAIL_TO_LAST_BOGIE: f64 = 2.6; // m: the game's trains end at their last bogie (TrainComposition.initVirtualTrain; Berlin: 2.5-2.8)
 const ROUTE_SET_MARGIN: f64 = 1.0; // s added to the routing time for the message to reach the clients
 const TURN_DEACTIVATE: f64 = 10.0; // s after arriving before the driver leaves the cab
 const TURN_ACTIVATE: f64 = 10.0; // s in the new cab before departing
-const TRIP_CHANGE: f64 = 10.0; // s after arriving at a terminus before the next trip from there starts
+const WALK_FAST: f64 = 3.0; // s the walk takes at most at stops with fastTurnAround
 const WALK_SPEED: f64 = 1.3888888888888888; // m/s the driver walks to the other cab
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
 
@@ -360,6 +360,10 @@ pub struct Train {
     pub load: f64,
     pub doors: Doors,
     closing_until: f64,
+    /// s its doors take to close, with the warning
+    door_time: f64,
+    /// minutes until the driver has changed ends
+    turning_until: f64,
     blocked_since: Option<f64>,
     /// minute since which only the signal keeps it at its stop
     signal_wait: Option<f64>,
@@ -591,6 +595,8 @@ pub struct Traffic {
     /// minutes the game keeps a route locked behind a train, per signal
     release_times: Vec<f64>,
     physical: Option<Occupancy>,
+    /// the trains under way when the world started have appeared
+    started: bool,
     sign_limits: HashMap<SegId, Vec<(f64, f64)>>,
     pub off_map_stations: Vec<String>,
     /// (station, platform) where some timetable lets passengers on
@@ -719,6 +725,7 @@ impl Traffic {
             route_set_time,
             release_times,
             physical: None,
+            started: false,
             sign_limits,
             off_map_stations: off_map,
             passenger_platforms,
@@ -883,6 +890,8 @@ impl Traffic {
                 load: 0.0,
                 doors: Doors::Closed,
                 closing_until: 0.0,
+                door_time: if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
+                turning_until: 0.0,
                 blocked_since: None,
                 signal_wait: None,
                 signal_routes: vec![],
@@ -901,7 +910,7 @@ impl Traffic {
                 departure_offsets: vec![],
                 waiting_for: None,
             };
-            self.catch_up(&mut train);
+            self.catch_up(&mut train, if self.started { SPAWN_UNTIL } else { 0.0 });
             self.pending.push(train);
             added += 1;
         }
@@ -998,7 +1007,33 @@ impl Traffic {
         }
     }
 
+    /// The trains under way when the world starts: at the next stop they leave within 8 min,
+    /// the next to leave first, and all parked ones (ControlCenter.onScenarioStartedAsync).
+    /// Those without room get their turn as usual.
+    fn spawn_at_start(&mut self, now: f64) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.sort_by(|a, b| Self::spawn_minute(a).total_cmp(&Self::spawn_minute(b)));
+        for mut train in pending {
+            let until = train.stop_departure(train.stop_key()) - now;
+            let trip = train.trip().unwrap();
+            let parked = trip.is_parking && train.stop_index == 0 && until > 0.0 && train.day_index as f64 * 1440.0 + trip.first_arrival() <= now;
+            let ends_here = train.trip_index + 1 >= train.chain.len() && trip.is_last(train.stop_index);
+            if (parked || ((0.0..SPAWN_AT_START).contains(&until) && !ends_here)) && !self.already_runs(&train) {
+                match self.try_spawn(train) {
+                    Err(Some(t)) => train = t,
+                    _ => continue,
+                }
+            }
+            self.catch_up(&mut train, SPAWN_UNTIL);
+            self.pending.push(train);
+        }
+        self.sort_pending();
+    }
+
     fn spawn_due(&mut self, now: f64) {
+        if !std::mem::replace(&mut self.started, true) {
+            self.spawn_at_start(now);
+        }
         let pending = std::mem::take(&mut self.pending);
         let mut keep = Vec::new();
         for mut train in pending {
@@ -1073,13 +1108,14 @@ impl Traffic {
         if train.trip().is_none() {
             return false;
         }
-        self.catch_up(train);
+        self.catch_up(train, SPAWN_UNTIL);
         true
     }
 
     /// A trip already under way (server start, skipped predecessor): appear at its next stop.
-    fn catch_up(&self, train: &mut Train) {
-        let limit = self.clock.minutes + SPAWN_UNTIL;
+    /// `ahead`: minutes there must be left until its departure.
+    fn catch_up(&self, train: &mut Train, ahead: f64) {
+        let limit = self.clock.minutes + ahead;
         let n = train.n_real();
         while train.stop_index + 1 < n && train.stop_departure(train.stop_key()) < limit {
             train.stop_index += 1;
@@ -2569,7 +2605,10 @@ impl Traffic {
         if let Some(t) = train.target {
             constraints.push((t, 0.0));
         }
-        let s_eoa = train.eoa - train.odo - if train.eoa_is_signal { SIGNAL_MARGIN } else { 0.0 };
+        // only signals before the stop point are braked for with a margin
+        let margin = |rel: f64| if train.target.is_some_and(|t| t <= rel) { 0.0 } else { SIGNAL_MARGIN };
+        let s_eoa = train.eoa - train.odo;
+        let s_eoa = s_eoa - if train.eoa_is_signal { margin(s_eoa) } else { 0.0 };
         constraints.push((s_eoa, 0.0));
         for &(key, odo) in &train.vias {
             if odo - train.odo > PASS_REACHED {
@@ -2609,11 +2648,11 @@ impl Traffic {
         for e in &train.signal_routes {
             let rel = e.odo - train.odo;
             if e.clear_at > now && -1.0 < rel && rel <= horizon {
-                constraints.push((rel - SIGNAL_MARGIN, 0.0));
+                constraints.push((rel - margin(rel), 0.0));
             }
             if let Some(v) = e.speed {
                 if 0.0 < rel && rel <= horizon {
-                    constraints.push((rel - LIMIT_AHEAD, v * KMH));
+                    constraints.push((rel - margin(rel), v * KMH));
                 }
             }
         }
@@ -2958,6 +2997,9 @@ impl Traffic {
                 self.drop_preclear(train);
                 self.schedule_preclear(train);
                 train.turn_pending = self.needs_turn(train); // the next trip may leave the other way
+                if train.boards_at_stop() {
+                    train.ready_at = train.ready_at.max(self.clock.minutes + MIN_DWELL / 60.0); // it boards anew
+                }
                 return; // dwell on: the next trip starts here
             }
             NextStop::Next => {}
@@ -3041,6 +3083,15 @@ impl Traffic {
         Some(StopKey { trip: train.trip_index + 1, real: 0 })
     }
 
+    /// The stop the train leaves for from here, also when its next trip starts where it stands.
+    fn way_on(&self, train: &Train) -> Option<StopKey> {
+        self.peek_next_stop(train).or_else(|| {
+            let next = train.chain.get(train.trip_index + 1).filter(|t| train.stop_index + 1 >= train.n_real() && t.real.len() > 1)?;
+            let real = (1..next.real.len()).find(|&i| !next.passes(i))?;
+            Some(StopKey { trip: train.trip_index + 1, real })
+        })
+    }
+
     /// Is the train at the end of its trip, with a next trip for passengers from the same platform?
     fn next_trip_boards_here(&self, train: &Train) -> bool {
         train.stop_index + 1 >= train.n_real()
@@ -3115,7 +3166,7 @@ impl Traffic {
 
     /// Does the train leave its stop the other way? (Its next leg starts reversed.)
     fn needs_turn(&mut self, train: &Train) -> bool {
-        let Some(key) = self.peek_next_stop(train) else { return false };
+        let Some(key) = self.way_on(train) else { return false };
         let spec = self.spec_of(train, key);
         self.plan_leg_to(train, &spec, true, None).is_some_and(|l| l.reverse_first)
     }
@@ -3125,7 +3176,7 @@ impl Traffic {
     /// driver can walk there and set up the cab.
     fn turn_at_stop(&mut self, train: &mut Train, now: f64, walk: bool) -> bool {
         train.turn_pending = false;
-        let Some(key) = self.peek_next_stop(train) else { return false };
+        let Some(key) = self.way_on(train) else { return false };
         let spec = self.spec_of(train, key);
         match self.plan_leg_to(train, &spec, true, None) {
             Some(leg) if leg.reverse_first => {}
@@ -3134,7 +3185,10 @@ impl Traffic {
         self.reverse(train);
         self.stats.turnarounds += 1;
         if walk {
-            train.ready_at = train.ready_at.max(now + (train.length / WALK_SPEED + TURN_ACTIVATE) / 60.0);
+            let fast = train.stop().is_some_and(|s| s.fast_turn_around);
+            let walk = (train.length / WALK_SPEED).min(if fast { WALK_FAST } else { f64::INFINITY });
+            train.turning_until = now + (walk + TURN_ACTIVATE) / 60.0;
+            train.ready_at = train.ready_at.max(train.turning_until);
         }
         true
     }
@@ -3527,12 +3581,9 @@ impl Traffic {
             return;
         }
         if train.state == State::Dwell {
-            if train.doors == Doors::Open
-                && (now - train.stopped_since.unwrap_or(now)) * 60.0 >= TRIP_CHANGE
-                && self.next_trip_boards_here(train)
-            {
+            if train.doors == Doors::Open && !train.turn_pending && now >= train.turning_until && self.next_trip_boards_here(train) {
                 // as the game's AI (Timetable.dontCloseDoorsAtStop): the doors stay open and
-                // the next trip starts at once, so passengers and displays see it
+                // the next trip starts at once, after changing ends if it leaves the other way
                 self.depart(train);
                 self.notify_stop(train);
             }
@@ -3651,7 +3702,7 @@ impl Traffic {
             train.load = (train.load + b).min(100.0);
         }
         train.doors = Doors::Closing;
-        train.closing_until = now + DOOR_CLOSE_TIME / 60.0;
+        train.closing_until = now + train.door_time / 60.0;
         self.notify_depart(train);
     }
 
@@ -4177,8 +4228,8 @@ mod tests {
         assert!(passed > 0 && tr.stats.stops_passed as usize >= passed, "{passed}");
     }
 
-    /// Trains appear 1.5 to 0.5 min before the departure from the stop they appear at, and
-    /// never twice for the same trip.
+    /// Trains appear 1.5 to 0.5 min before the departure from the stop they appear at (when the
+    /// world starts up to 8 min before, parked ones at any time), and never twice for the same trip.
     #[test]
     fn trains_appear_in_the_window_of_the_game() {
         let Some(mut tr) = berlin(21.75 * 60.0) else {
@@ -4186,14 +4237,22 @@ mod tests {
             return;
         };
         let mut known = HashSet::new();
-        for _ in 0..(45 * 60 * 2) {
+        let (mut parked, mut early) = (0, 0);
+        for step in 0..(45 * 60 * 2) {
             tr.clock.advance(0.5);
             tr.update(0.5);
             let now = tr.clock.minutes;
             for t in tr.trains.values() {
                 if known.insert(t.id) {
                     let before = t.depart_at - now;
-                    assert!((SPAWN_UNTIL - 0.01..=SPAWN_FROM + 0.01).contains(&before), "train {} {before:.2} min before", t.id);
+                    let trip = t.trip().unwrap();
+                    if step == 0 && (trip.is_parking || (t.trip_index > 0 && t.stop_index == 0)) {
+                        parked += trip.is_parking as usize; // or at a terminus, where its next trip started at once
+                        continue;
+                    }
+                    let window = if step == 0 { -0.01..=SPAWN_AT_START } else { SPAWN_UNTIL - 0.01..=SPAWN_FROM + 0.01 };
+                    assert!(window.contains(&before), "train {} {before:.2} min before", t.id);
+                    early += (before > SPAWN_FROM + 0.01) as usize;
                 }
             }
             let mut trips = HashSet::new();
@@ -4201,7 +4260,107 @@ mod tests {
                 assert!(trips.insert((t.day_index, t.trip().unwrap().game_key())), "{} runs twice", t.describe());
             }
         }
-        assert!(known.len() > 40, "{}", known.len());
+        assert!(known.len() > 40 && parked > 0 && early > 0, "{} {parked} {early}", known.len());
+    }
+
+    /// Closing the doors, changing ends, the next trip from the same platform and the place
+    /// before a red signal are as the game's AI has them.
+    fn drive_as_the_game(mut tr: Traffic, minutes: usize) -> [usize; 5] {
+        const DT: f64 = 0.5;
+        let [mut closed, mut turned, mut fast, mut changed, mut waiting] = [0; 5];
+        let mut closing: HashMap<u16, f64> = HashMap::new();
+        for _ in 0..minutes * 120 {
+            let before: HashMap<u16, (StopKey, f64, Doors)> =
+                tr.trains.values().filter(|t| t.state == State::Dwell).map(|t| (t.id, (t.stop_key(), t.turning_until, t.doors))).collect();
+            tr.clock.advance(DT);
+            tr.update(DT);
+            let now = tr.clock.minutes;
+            for t in tr.trains.values() {
+                if t.doors == Doors::Closing {
+                    closing.entry(t.id).or_insert(now);
+                } else if let Some(since) = closing.remove(&t.id) {
+                    let took = (now - since) * 60.0;
+                    assert!((t.door_time - 0.01..=t.door_time + DT + 0.01).contains(&took), "train {}: {took:.1} s, not {}", t.id, t.door_time);
+                    closed += 1;
+                }
+                let left = t.eoa - t.odo;
+                if t.state == State::Running && t.speed == 0.0 && t.eoa_is_signal && t.odo > 50.0 && left < 20.0 && t.target.is_none_or(|s| s > left) {
+                    assert!(left > SIGNAL_MARGIN - 1.0, "train {} stands {left:.1} m before the signal", t.id);
+                    waiting += 1;
+                }
+                let Some(&(key, turning, doors)) = before.get(&t.id) else { continue };
+                if t.turning_until > turning {
+                    let quick = t.stop().unwrap().fast_turn_around;
+                    let walk = (t.length / WALK_SPEED).min(if quick { 3.0 } else { f64::INFINITY });
+                    assert!(((t.turning_until - now) * 60.0 - walk - TURN_ACTIVATE).abs() < 0.01, "train {}", t.id);
+                    turned += 1;
+                    fast += quick as usize;
+                }
+                if t.state == State::Dwell && doors == Doors::Open && t.doors == Doors::Open && t.stop_key().trip > key.trip {
+                    let free = t.turning_until.max(t.stopped_since.unwrap());
+                    assert!(now >= t.turning_until, "train {} changed its trip before its ends", t.id);
+                    assert!(now - free < 2.0 * DT / 60.0, "train {} changed its trip late", t.id);
+                    if t.boards_at_stop() {
+                        assert!(t.ready_at >= now + MIN_DWELL / 60.0 - 1e-6, "train {} has no time to board", t.id);
+                    }
+                    changed += 1;
+                }
+            }
+        }
+        [closed, turned, fast, changed, waiting]
+    }
+
+    #[test]
+    fn trains_are_driven_as_by_the_game_berlin() {
+        let Some(tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let n = drive_as_the_game(tr, 40);
+        assert!(n[0] > 200 && n[1] > 10 && n[3] > 10 && n[4] > 0, "{n:?}");
+    }
+
+    #[test]
+    fn trains_are_driven_as_by_the_game_hamburg() {
+        let Some(tr) = city("Hamburg", 7.0 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        let n = drive_as_the_game(tr, 40);
+        assert!(n[0] > 200 && n[1] > 5, "{n:?}");
+    }
+
+    /// Only templates that no day plan uses have stops with fastTurnAround, so set it here.
+    #[test]
+    fn the_driver_hurries_at_fast_turn_arounds() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        for _ in 0..(20 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let Some(id) = tr.trains.values().find(|t| t.state == State::Dwell && t.turn_pending).map(|t| t.id) else { continue };
+            let mut train = tr.trains.remove(&id).unwrap();
+            let (trip, now) = (train.trip_index, tr.clock.minutes);
+            let mut timetable = (*train.chain[trip]).clone();
+            timetable.stops.iter_mut().for_each(|s| s.fast_turn_around = true);
+            train.chain[trip] = Arc::new(timetable);
+            assert!(train.length / WALK_SPEED > WALK_FAST && tr.turn_at_stop(&mut train, now, true));
+            assert!(((train.turning_until - now) * 60.0 - WALK_FAST - TURN_ACTIVATE).abs() < 0.01);
+            return;
+        }
+        panic!("no train changed ends");
+    }
+
+    #[test]
+    fn doors_take_as_long_as_the_slowest_car() {
+        let time = |v: &[&str]| crate::gamedata::door_time(v.iter().copied());
+        assert!((time(&["Berlin_HK_A", "Berlin_HK_B"]) - 7.3).abs() < 1e-9);
+        assert!((time(&["Hamburg_DT5"]) - 5.733).abs() < 1e-9);
+        assert!((time(&["Hamburg_DT5", "Hamburg_DT4"]) - 7.45).abs() < 1e-9);
+        assert!((time(&["SomeMod_Car"]) - 7.3).abs() < 1e-9);
+        assert!((time(&["Berlin_BR481"]) - 2.0).abs() < 1e-9);
     }
 
     /// No two routes lock the same crossing, flank or crossing switch at once, unless both

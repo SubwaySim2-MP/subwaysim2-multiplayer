@@ -342,7 +342,8 @@ fn doors_stay_open_between_trips() {
         }
     }
     println!("{turned} trips started with the doors open (at most {longest:.0} s after arriving), {service} service runs");
-    assert!(turned > 20 && longest < 15.0);
+    // 10 s, the walk along the train (at most 110 m), 10 s: then the ends are changed
+    assert!(turned > 20 && longest < 100.0, "{turned} {longest:.0}");
 }
 
 #[test]

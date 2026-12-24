@@ -57,6 +57,8 @@ pub struct Stop {
     pub direction: Option<usize>,
     /// the train changes ends here
     pub turn_around: bool,
+    /// the driver needs at most 3 s to the other cab
+    pub fast_turn_around: bool,
     pub off_map: bool,
 }
 
@@ -82,6 +84,7 @@ impl Stop {
             alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
             direction: as_i64(obj_get(v, "direction")).filter(|d| (1..=2).contains(d)).map(|d| d as usize),
             turn_around: truthy(obj_get(v, "turnAround")),
+            fast_turn_around: truthy(obj_get(v, "fastTurnAround")),
             off_map: false,
         }
     }
@@ -263,6 +266,32 @@ impl Timetable {
 pub struct Composition {
     pub length: Option<f64>,
     pub vmax: Option<f64>,
+    /// s from the closing warning until all doors are closed
+    pub door_time: f64,
+}
+
+/// Seconds the game's AI needs to close the doors: the warning (TrainAIController.
+/// DOORS_CLOSING_WARNING_TIME), then the slowest car's animCloseWaitTimer + durationClose
+/// (its data table; not in the export). For cars of mods the usual values of the game's.
+pub fn door_time<'a>(vehicles: impl Iterator<Item = &'a str>) -> f64 {
+    const TIMES: &[(&str, f64)] = &[
+        ("Berlin_A3E", 2.0 + 3.0),
+        ("Berlin_A3L92", 2.45 + 2.3),
+        ("Berlin_HK", 2.45 + 2.85),
+        ("Berlin_G1E", 2.45 + 2.1),
+        ("Hamburg_DT4", 2.45 + 3.0),
+        ("Hamburg_DT5", 1.5 + 2.233),
+        // no passenger doors in their tables
+        ("Berlin_Flexity", 0.0),
+        ("Berlin_GI1E", 0.0),
+        ("Berlin_GI1e", 0.0),
+        ("Berlin_BR48", 0.0),
+        ("Hamburg_BR", 0.0),
+        ("Hamburg_AL1", 0.0),
+        ("Hamburg_LB6", 0.0),
+    ];
+    let slowest = vehicles.map(|v| TIMES.iter().find(|t| v.starts_with(t.0)).map_or(2.45 + 2.85, |t| t.1)).fold(0.0, f64::max);
+    2.0 + slowest
 }
 
 /// Something the game draws by chance when it creates a train: left to right, a multiple
@@ -399,7 +428,8 @@ impl GameData {
             .map(|m| {
                 m.iter()
                     .map(|(k, c)| {
-                        (k.clone(), Composition { length: as_f64(obj_get(c, "length")), vmax: as_f64(obj_get(c, "vmax")) })
+                        let door_time = door_time(arr(obj_get(c, "vehicles")).iter().filter_map(|v| v.as_str()));
+                        (k.clone(), Composition { length: as_f64(obj_get(c, "length")), vmax: as_f64(obj_get(c, "vmax")), door_time })
                     })
                     .collect()
             })

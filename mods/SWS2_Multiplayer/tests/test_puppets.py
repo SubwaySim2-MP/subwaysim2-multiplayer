@@ -644,6 +644,59 @@ def main():
     L.execute("puppet().timetable = before; P5:onTimetableChanged(before, 2)")
     check(L.eval("puppet().pisOf") is not None, "the next passenger trip is shown again")
 
+    print("== parked trains are dark, works trains get their cargo")
+    L.execute('''EInteriorLightState = { Off = 1, Auto = 3 }; CargoManager = {}; lights, cargo, untilDeparture = {}, {}, 60
+      parkedTT = setmetatable({ id = "26-12-16_Park", isParking = function() return parkedTT.parks end, parks = true,
+        getTimeUntilDeparture = function() return untilDeparture end,
+        getStop = function(_, i) return { index = i, cargoState = ({ [2] = "SleepersAll", [5] = "UnloadedAll" })[i] } end }, getmetatable(before))
+      getmetatable(before).isParking = function() return false end
+      table.insert(timetableList, parkedTT); MP_Puppets.timetableIndex = nil
+      MP_World.trains[8] = { id = 8, line = "", composition = "Hamburg_AL1x1", hidden = true, load = 0, doors = "closed", tripKey = "Park",
+        tripDay = 20803, stopIndex = 4, atStop = 4, departed = false, segment = 1, distance = 900, speed = 0, updatedAt = clock }''')
+
+    def parked(seconds):
+        for _ in range(int(seconds / dt)):
+            g.clock = g.clock + dt
+            L.execute("MP_World.trains[8].updatedAt = clock; MP_Puppets:updateNoPause(%f)" % dt)
+            L.execute('''local p = MP_Puppets.puppets[8]; if p then
+              if not p.tapped then p.tapped = true
+                p.composition.callEvent = function(c, name, v) if name == "setInteriorLightState" then table.insert(lights, v) end end
+                for i, v in ipairs(p.composition.vehicles) do
+                  local get = v.getComponent
+                  v.getComponent = function(self, class)
+                    if class == CargoManager then return i == 1 and { setLoadState = function(_, s) table.insert(cargo, s) end } or nil end
+                    return get(self, class)
+                  end
+                end
+              end
+              p.composition:step(%f) end''' % dt)
+
+    cab = "MP_Puppets.puppets[8].composition:getActiveCab()"
+    parked(3)
+    check(L.eval("MP_Puppets.puppets[8].controller.parkedAt") is not None and L.eval(cab) is not None, "parked, the cab is still on")
+    parked(10)
+    check(L.eval(cab) is None, "the cab is off after 10 s")
+    parked(5)
+    L.execute("untilDeparture = 4.9")
+    parked(1)
+    check(L.eval(cab) is None, "the driver walks to the cab")
+    parked(60 / 1.38 + 1)
+    check(L.eval(cab) is not None, "in the cab before the departure")
+    L.execute("lights = {}; MP_World.trains[8].departed = true; MP_World.trains[8].speed = 0")
+    parked(1)
+    check(L.eval("#lights == 1 and lights[1] == EInteriorLightState.Auto"), "lights automatic again when it leaves")
+    L.execute("cargo = {}; parkedTT.parks = false; MP_World.trains[8].stopIndex = 5; MP_World.trains[8].departed = false")
+    parked(1)
+    check(L.eval("#cargo") == 0, "on the way to the stop: nothing yet")
+    L.execute("MP_World.trains[8].atStop = 5")
+    parked(1)
+    check(L.eval("#cargo == 1 and cargo[1] == 'UnloadedAll'"), "unloaded once at the stop")
+    L.execute("MP_Puppets.puppets[8].controller.cargoTimetable = nil; cargo = {}; MP_World.trains[8].stopIndex = 4; MP_World.trains[8].departed = true")
+    parked(1)
+    check(L.eval("#cargo == 1 and cargo[1] == 'SleepersAll'"), "a train that appears under way has the cargo of the last stop with one")
+    L.execute("MP_World.trains[8] = nil; EInteriorLightState = nil; CargoManager = nil; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
+    run(0.5)
+
     print("== train removed on the server")
     server["gone"] = True
     L.execute("MP_World.trains[5] = nil")
