@@ -226,6 +226,8 @@ struct Held {
     release: f64,
     /// minutes when the tail left it
     left_at: Option<f64>,
+    /// the train has changed ends in it: left when no part of the train is on it any more
+    turned: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1296,7 +1298,7 @@ impl Traffic {
                 self.gone.push(h);
             }
         }
-        self.gone.push(Held { pieces, locks: train.locks.iter().map(|l| l.0).collect(), signal_odo: 0.0, end_odo: 0.0, release, left_at: Some(now) });
+        self.gone.push(Held { pieces, locks: train.locks.iter().map(|l| l.0).collect(), signal_odo: 0.0, end_odo: 0.0, release, left_at: Some(now), turned: false });
         train.state = State::Done;
         train.reserved.clear();
         train.locks.clear();
@@ -1340,14 +1342,15 @@ impl Traffic {
 
     // -- occupancy and reservations ------------------------------------------------------
 
+    /// The track under the train.
+    fn stands_on(&self, train: &Train) -> Vec<Piece> {
+        let under = self.router.tail_of(train.front, &train.trail, train.length);
+        under.into_iter().map(|(s, lo, hi)| self.router.canonical_piece(s, lo, hi)).collect()
+    }
+
     /// Physical pieces a train occupies or has reserved.
     fn train_pieces(&self, train: &Train) -> Vec<Piece> {
-        let mut pieces: Vec<Piece> = self
-            .router
-            .tail_of(train.front, &train.trail, train.length)
-            .into_iter()
-            .map(|(s, lo, hi)| self.router.canonical_piece(s, lo, hi))
-            .collect();
+        let mut pieces = self.stands_on(train);
         pieces.extend(train.reserved.iter().map(|&(s, lo, hi, _)| (s, lo, hi)));
         pieces
     }
@@ -1455,9 +1458,9 @@ impl Traffic {
         let odo = train.odo;
         train.locks.extend(extra.into_iter().map(|(lock, s)| (lock, odo + s)));
         let known = train.signal_routes.len();
-        self.set_routes(train, s_eoa, s_end, occupancy);
+        self.set_routes(train, s_eoa, s_end);
         if train.signal_routes.len() > known {
-            self.upgrade_aspects(train, known, s_end, occupancy);
+            self.upgrade_aspects(train, known, s_end);
         }
         train.eoa = train.odo + s_end;
         train.eoa_is_signal = is_signal;
@@ -1470,12 +1473,23 @@ impl Traffic {
         train.locks.retain(|l| l.1 > tail_odo);
         train.signal_routes.retain(|e| e.odo > tail_odo);
         let now = self.clock.minutes;
-        for h in train.held.iter_mut().filter(|h| h.left_at.is_none() && h.end_odo <= tail_odo + TAIL_TO_LAST_BOGIE) {
+        for h in train.held.iter_mut().filter(|h| !h.turned && h.left_at.is_none() && h.end_odo <= tail_odo + TAIL_TO_LAST_BOGIE) {
             h.left_at = Some(now);
+        }
+        if train.held.iter().any(|h| h.turned && h.left_at.is_none()) {
+            // one after the other from the start of the route, as the game checks them
+            // (RouteSection._checkHasTrainLeftAnySubsection)
+            let on = self.stands_on(train);
+            for h in train.held.iter_mut().filter(|h| h.turned && h.left_at.is_none()) {
+                if h.pieces.iter().any(|p| on.iter().any(|o| o.0 == p.0 && o.1.max(p.1) < o.2.min(p.2) - 0.01)) {
+                    break;
+                }
+                h.left_at = Some(now);
+            }
         }
         // the track of the parts just left is free although the tail may still be in the same
         // segment (a train parked just clear of a switch); `held` keeps it a moment longer
-        let cut = train.held.iter().filter(|h| h.left_at.is_some()).map(|h| h.end_odo).fold(f64::MIN, f64::max);
+        let cut = train.held.iter().filter(|h| !h.turned && h.left_at.is_some()).map(|h| h.end_odo).fold(f64::MIN, f64::max);
         train.reserved.retain(|p| p.3 > cut);
         for (seg, lo, hi, end) in train.reserved.iter_mut() {
             let rest = *end - cut;
@@ -1657,7 +1671,7 @@ impl Traffic {
                 v
             };
             let locks = self.path_locks(&path).into_iter().map(|l| l.0).collect();
-            train.held.push(Held { pieces, locks, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None });
+            train.held.push(Held { pieces, locks, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None, turned: false });
             from = to;
         }
     }
@@ -2268,7 +2282,8 @@ impl Traffic {
 
     /// Routes for the main signals the train may now pass: from the old end of authority
     /// (a signal there is passed now) to before the new one.
-    fn set_routes(&mut self, train: &mut Train, s_from: f64, s_to: f64, occupancy: &Occupancy) {
+    fn set_routes(&mut self, train: &mut Train, s_from: f64, s_to: f64) {
+        self.physical_occupancy(train);
         let mut s = -train.front.1;
         let route = train.route.clone();
         for (i, &seg) in route.iter().enumerate() {
@@ -2302,7 +2317,7 @@ impl Traffic {
                     tt: Self::timetable_limit(train),
                     speed: None,
                     self_block: None,
-                    aspect: self.choose_aspect(train, sig, index, odo, s_to, &train.recent_signals, occupancy),
+                    aspect: self.choose_aspect(train, sig, index, odo, s_to, &train.recent_signals),
                     came_from: train.recent_signals.clone(),
                     choose_at: self.choose_at(sig),
                 };
@@ -2327,13 +2342,16 @@ impl Traffic {
     }
 
     /// The interlocking route a signal at `odo` takes its aspect from, with the train's
-    /// authority ending s_end metres ahead of its front.
+    /// authority ending s_end metres ahead of its front. Free is as in InterlockingManager.
+    /// _isPartFree: no train there (`physical`) and no route locked. The authority of a train
+    /// that has no route yet (it appeared at a platform) is neither.
     #[allow(clippy::too_many_arguments)]
-    fn choose_aspect(&self, train: &Train, sig: usize, index: usize, odo: f64, s_end: f64, came_from: &[String], occupancy: &Occupancy) -> Option<Choice> {
+    fn choose_aspect(&self, train: &Train, sig: usize, index: usize, odo: f64, s_end: f64, came_from: &[String]) -> Option<Choice> {
+        let physical = self.physical.as_ref().expect("physical_occupancy before");
         let authority = train.odo + s_end - odo;
         let own = self.route_pieces(sig, index);
         self.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], came_from, authority, &|pieces| {
-            !taken(pieces, occupancy, train.id) && !self.held_by_others(pieces, train.id, &own)
+            !taken(pieces, physical, train.id) && !self.held_by_others(pieces, train.id, &own)
         })
     }
 
@@ -2347,10 +2365,11 @@ impl Traffic {
     }
 
     /// Signals about to show choose their aspect for good.
-    fn settle_aspects(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
+    fn settle_aspects(&mut self, train: &mut Train, now: f64) {
         if !train.signal_routes.iter().any(|e| e.choose_at.is_some_and(|t| t <= now)) {
             return;
         }
+        self.physical_occupancy(train);
         let map = self.map.clone();
         let s_end = train.eoa - train.odo;
         let mut routes = std::mem::take(&mut train.signal_routes);
@@ -2358,7 +2377,7 @@ impl Traffic {
             e.choose_at = None;
             let Some(&sig) = map.signal_index.get(&e.signal) else { continue };
             let Some(i) = train.route.iter().position(|&seg| seg == e.segment).filter(|_| e.odo > train.odo - 0.5) else { continue };
-            let aspect = self.choose_aspect(train, sig, e.route, e.odo, s_end, &e.came_from, occupancy);
+            let aspect = self.choose_aspect(train, sig, e.route, e.odo, s_end, &e.came_from);
             if aspect != e.aspect {
                 e.aspect = aspect;
                 let path = self.path_signals(train, i, map.signals[sig].distance, s_end);
@@ -2372,7 +2391,8 @@ impl Traffic {
 
     /// New routes behind the first `known`: signals of interlockings with aspectUpgrade
     /// (Uhlandstrasse) up to three routes before them choose again and may show more.
-    fn upgrade_aspects(&mut self, train: &mut Train, known: usize, s_end: f64, occupancy: &Occupancy) {
+    fn upgrade_aspects(&mut self, train: &mut Train, known: usize, s_end: f64) {
+        self.physical_occupancy(train);
         let map = self.map.clone();
         let mut routes = std::mem::take(&mut train.signal_routes);
         let first = known.saturating_sub(MATCH_LOOKAHEAD_SECTIONS - 1);
@@ -2382,7 +2402,7 @@ impl Traffic {
             }
             let Some(&sig) = map.signal_index.get(&e.signal) else { continue };
             let Some(i) = train.route.iter().position(|&seg| seg == e.segment) else { continue };
-            let aspect = self.choose_aspect(train, sig, e.route, e.odo, s_end, &e.came_from, occupancy);
+            let aspect = self.choose_aspect(train, sig, e.route, e.odo, s_end, &e.came_from);
             if aspect == e.aspect {
                 continue;
             }
@@ -2755,7 +2775,8 @@ impl Traffic {
         train.trail = pieces.iter().filter_map(|&(s, _, _)| self.router.reverse(s)).collect();
         train.rear_leads = !train.rear_leads;
         self.cancel_all_routes(train); // everything ahead was for the other direction
-        train.held.clear();
+        // the game's route into the platform stays locked until the train has left it again
+        train.held.iter_mut().for_each(|h| h.turned = true);
         train.route = vec![rev];
         train.target = Some(0.0);
         train.vias.clear();
@@ -3309,12 +3330,12 @@ impl Traffic {
                 self.notify_route_cancel(train, &e);
             }
         }
-        let occupancy = if redo.is_empty() { Occupancy::new() } else { self.occupancy(Some(train)) };
+        self.physical_occupancy(train);
         for (e, index, si) in redo {
             self.switches.set_path(&map.signals[si].routes[index - 1].segments);
             self.hold_route(train, si, index, e.odo);
             let mut entry = RouteEntry {
-                aspect: self.choose_aspect(train, si, index, e.odo, train.eoa - train.odo, &e.came_from, &occupancy),
+                aspect: self.choose_aspect(train, si, index, e.odo, train.eoa - train.odo, &e.came_from),
                 choose_at: self.choose_at(si),
                 route: index,
                 target: map.signals[si].routes[index - 1].target.clone().unwrap_or_default(),
@@ -3500,7 +3521,7 @@ impl Traffic {
     }
 
     fn update_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {
-        self.settle_aspects(train, now, occupancy);
+        self.settle_aspects(train, now);
         if train.driver.is_some() {
             self.update_player_train(train, dt, now, occupancy);
             return;
@@ -3897,7 +3918,7 @@ mod tests {
             tr.clock.advance(0.5);
             tr.update(0.5);
             for t in tr.trains.values() {
-                for h in t.held.iter().filter(|h| h.left_at.is_some()) {
+                for h in t.held.iter().filter(|h| !h.turned && h.left_at.is_some()) {
                     for &(seg, lo, hi, end) in &t.reserved {
                         assert!(hi - lo <= end - h.end_odo + 0.01, "train {}: segment {seg} still reserved behind it", t.id);
                         freed += (hi - lo < tr.router.length(seg) - 0.01 && (hi - lo - (end - h.end_odo)).abs() < 0.01) as usize;
@@ -3967,7 +3988,7 @@ mod tests {
             for t in tr.trains.values() {
                 let tail = t.odo - t.length + TAIL_TO_LAST_BOGIE;
                 split += t.held.iter().filter(|h| t.held.iter().filter(|o| o.signal_odo == h.signal_odo).count() > 1).count();
-                for h in t.held.iter().filter(|h| tr.still_held(h)) {
+                for h in t.held.iter().filter(|h| !h.turned && tr.still_held(h)) {
                     let mine = tr.held_by_others(&h.pieces, t.id, &[]);
                     let theirs = tr.held_by_others(&h.pieces, 0, &[]);
                     assert!(theirs, "locked for the others");
@@ -3983,6 +4004,78 @@ mod tests {
             }
         }
         assert!(released > 100 && split > 0, "{released} {split}");
+    }
+
+    /// A train that changed ends keeps its way into the platform locked until it has left it.
+    #[test]
+    fn routes_stay_locked_under_a_turned_train() {
+        let Some(mut tr) = berlin(6.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let (mut standing, mut released) = (0, 0);
+        let mut before: HashSet<u16> = HashSet::new();
+        for _ in 0..(25 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let mut locked = HashSet::new();
+            for t in tr.trains.values().filter(|t| t.held.iter().any(|h| h.turned)) {
+                let on = tr.stands_on(t);
+                let under = |h: &Held| h.pieces.iter().any(|p| on.iter().any(|o| o.0 == p.0 && o.1.max(p.1) < o.2.min(p.2) - 0.01));
+                let mut turned = t.held.iter().filter(|h| h.turned).peekable();
+                while turned.peek().is_some_and(|h| h.left_at.is_some()) {
+                    turned.next();
+                }
+                if let Some(h) = turned.next() {
+                    assert!(under(h), "train {} has left the part", t.id);
+                    assert!(tr.held_by_others(&h.pieces, 0, &[]) && !tr.held_by_others(&h.pieces, t.id, &[]), "locked for the others only");
+                    locked.insert(t.id);
+                    standing += 1;
+                }
+            }
+            released += before.iter().filter(|id| tr.trains.contains_key(id) && !locked.contains(id)).count();
+            before = locked;
+        }
+        assert!(standing > 0 && released > 0, "{standing} {released}");
+    }
+
+    /// Aspects look at trains and locked routes; the authority of a train that appeared at a
+    /// platform is no route (K#N1 behind a train that starts at Krumme Lanke).
+    #[test]
+    fn authority_without_a_route_does_not_lower_an_aspect() {
+        let Some(mut tr) = berlin(12.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        for _ in 0..240 {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        }
+        let map = tr.map.clone();
+        let named = |name: &str| map.signals.iter().position(|s| s.name.as_deref() == Some(name)).unwrap();
+        let (n1, d1) = (named("K#N1"), named("K#D1"));
+        let to_d1 = map.signals[n1].routes.iter().position(|r| r.target.as_deref() == Some(map.signals[d1].id.as_str())).unwrap() + 1;
+        tr.switches.set_path(&map.signals[n1].routes[to_d1 - 1].segments);
+        tr.switches.set_path(&map.signals[d1].routes[0].segments);
+        let marker = &map.signals[named("K Gl1a")];
+        let track = tr.router.canonical_piece(marker.segment.unwrap(), 0.0, marker.distance);
+        let mut ids: Vec<u16> = tr.trains.keys().copied().collect();
+        ids.sort();
+        let (own, other) = (tr.trains.remove(&ids[0]).unwrap(), ids[1]);
+        tr.trains.retain(|id, _| *id == other);
+        tr.gone.clear();
+        tr.physical = Some(Occupancy::new());
+        let choice = |tr: &Traffic| tr.choose_aspect(&own, n1, to_d1, own.odo + 200.0, 300.0, &[]).unwrap().route;
+        let t = tr.trains.get_mut(&other).unwrap();
+        t.held.clear();
+        t.reserved = vec![(track.0, track.1, track.2, t.odo + 100.0)];
+        assert_eq!(choice(&tr), "n1-1a", "only authority");
+        let held = Held { pieces: vec![track], locks: vec![], signal_odo: 0.0, end_odo: 0.0, release: 0.1, left_at: None, turned: true };
+        tr.trains.get_mut(&other).unwrap().held.push(held);
+        assert_eq!(choice(&tr), "n1", "a locked route");
+        tr.trains.get_mut(&other).unwrap().held.clear();
+        tr.physical.as_mut().unwrap().insert(track.0, vec![(track.1, track.2, other)]);
+        assert_eq!(choice(&tr), "n1", "a train");
     }
 
     /// A signal's aspect is chosen when it shows, not when its route is locked: the train ahead
