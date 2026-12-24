@@ -12,6 +12,9 @@ use crate::wire::{frame, Reader, WireError, Writer};
 
 pub const PROTOCOL_VERSION: u16 = 17;
 pub const HEADER: u8 = 180;
+/// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
+/// its connection.
+pub const LOADING_TIMEOUT: f64 = 120.0;
 
 #[allow(dead_code)]
 pub mod msg {

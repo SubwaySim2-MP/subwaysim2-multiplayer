@@ -31,7 +31,9 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than the server waits for a game that loads the map: closed before, the game would
+/// come back over a new connection that the server doesn't know as its player.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(mp_proto::LOADING_TIMEOUT as u64 + 30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]

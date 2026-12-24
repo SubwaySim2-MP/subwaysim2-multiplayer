@@ -52,7 +52,7 @@ use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, Worl
 pub const RESEND_INTERVAL: f64 = 0.25;
 pub const RELIABLE_WINDOW: i32 = 1024;
 pub const TIMEOUT: f64 = 10.0;
-pub const LOADING_TIMEOUT: f64 = 300.0; // a client loading the map sends nothing for a while
+pub use mp_proto::LOADING_TIMEOUT; // a client loading the map sends nothing for a while
 pub const MAX_NAME_LENGTH: usize = 32;
 pub const MAX_CHAT_LENGTH: usize = 200;
 /// wrong passwords from one address before it has to wait AUTH_LOCK
