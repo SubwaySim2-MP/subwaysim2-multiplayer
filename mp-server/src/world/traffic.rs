@@ -95,6 +95,8 @@ const WALK_SPEED: f64 = 1.3888888888888888; // m/s the driver walks to the other
 const SECTIONS_AHEAD: usize = 10; // a trip plans the way to one more stop while it has at most as many route sections (ControlCenterTrip.executeCurrentCommand)
 const PLAYER_LEFT: f64 = 15.0; // m behind the stop point a player's train has left the stop, whatever the timetable
 const PLAYER_PASSED: f64 = 60.0; // m behind the stop point a player's train that moves on has passed the stop
+pub const IDLE_TAKEOVER: f64 = 180.0; // s (real time) a player's train may stand although it may go (idle_takeover)
+const IDLE_WARNING: f64 = 60.0; // s before that its driver is warned
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
 
 /// Share of riders per time of day, as the game's Environment.passengerFrequency.
@@ -395,6 +397,8 @@ pub struct Train {
     report: Option<Report>,
     report_new: bool,
     player_still: f64,
+    /// s (real time) it has been standing with a player although it may go
+    idle: f64,
     player_doors: bool,
     pub parked: bool,
     /// could not appear because the same trip is on the way already
@@ -565,6 +569,8 @@ pub struct Stats {
     pub passed_without_route: u64,
     pub taken_over: u64,
     pub handed_back: u64,
+    /// players who stood too long although they could go
+    pub player_idle: u64,
     pub player_off_route: u64,
     pub player_jumps: u64,
     pub player_spads: u64,
@@ -583,7 +589,7 @@ impl std::fmt::Display for Stats {
             f,
             "spawned {}, finished {}, removed stuck {}, spawn skipped {}, same trip already running {}, spawn moved {}, stops passed {}, held by signal {}, unroutable {}, platform fallback {}, platform switches {}, trips done {}, \
              routes set {} (cancelled {}, unmatched {}, partial {}), signals passed {} (without route {}), \
-             taken over {}, handed back {}, player off route {}, jumps {}, SPADs {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, route waits {:?}",
+             taken over {}, handed back {}, idle players {}, player off route {}, jumps {}, SPADs {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, route waits {:?}",
             self.spawned,
             self.finished,
             self.removed_stuck,
@@ -604,6 +610,7 @@ impl std::fmt::Display for Stats {
             self.passed_without_route,
             self.taken_over,
             self.handed_back,
+            self.player_idle,
             self.player_off_route,
             self.player_jumps,
             self.player_spads,
@@ -648,7 +655,11 @@ pub struct Traffic {
     pub problems: Vec<String>,
     /// messages for the clients: (type, data), all reliable
     pub events: Vec<(u8, Data)>,
+    /// messages for one player: (player, type, data), all reliable
+    pub notices: Vec<(u16, u8, Data)>,
     pub log: Vec<String>,
+    /// s (real time) until the AI drives for a player who could go on but stands, 0: never
+    pub idle_takeover: f64,
     block_signals: HashMap<SegId, Vec<f64>>,
     /// main signals with routes, by directed segment: (distance, signal index)
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
@@ -784,6 +795,8 @@ impl Traffic {
             stats: Stats::default(),
             problems: Vec::new(),
             events: Vec::new(),
+            notices: Vec::new(),
+            idle_takeover: IDLE_TAKEOVER,
             log,
             block_signals,
             route_signals,
@@ -974,6 +987,7 @@ impl Traffic {
                 report: None,
                 report_new: false,
                 player_still: 0.0,
+                idle: 0.0,
                 player_doors: false,
                 parked: false,
                 twin: false,
@@ -3656,6 +3670,7 @@ impl Traffic {
             train.report = None;
             train.report_new = false;
             train.player_still = 0.0;
+            train.idle = 0.0;
             train.player_doors = train.doors == Doors::Open;
             self.stats.taken_over += 1;
             self.log.push(format!("Train {} ({}) taken over by player {}", train.id, train.describe(), player_id));
@@ -3754,6 +3769,7 @@ impl Traffic {
         }
         train.player_still = if train.speed < 0.05 { train.player_still + dt } else { 0.0 };
         self.release_behind(train);
+        self.watch_idle(train, dt, now);
 
         if train.state == State::Running {
             let s_eoa = train.eoa - train.odo;
@@ -3791,6 +3807,41 @@ impl Traffic {
                 self.leave_with_player(train, now);
             }
         }
+    }
+
+    /// May a player's train drive on: its departure time is past, and the signals let it go to
+    /// its next stop or at least as far as the game looks for one at a departure?
+    fn may_go(&self, train: &Train, now: f64) -> bool {
+        if train.state != State::Running {
+            return false;
+        }
+        let shown = train.signal_routes.iter().filter(|e| e.odo > train.odo && now < e.clear_at).map(|e| e.odo);
+        let room = shown.fold(train.eoa, f64::min) - train.odo;
+        room > DEPARTURE_SIGNAL_RANGE || train.target.is_some_and(|t| t > PLAYER_STOP_TOLERANCE && room >= t - 0.5)
+    }
+
+    /// A player who stands although the train may go: first a warning, then the player's
+    /// game lets its AI drive. As long as nothing changes, again after the same time.
+    fn watch_idle(&mut self, train: &mut Train, dt: f64, now: f64) {
+        let (limit, timescale) = (self.idle_takeover, self.clock.timescale);
+        if limit <= 0.0 || timescale <= 0.0 || train.player_still <= 0.0 || !self.may_go(train, now) {
+            train.idle = 0.0;
+            return;
+        }
+        let before = train.idle;
+        train.idle += dt / timescale;
+        let warn_at = limit - IDLE_WARNING.min(limit / 2.0);
+        let left = if train.idle >= limit {
+            train.idle = 0.0;
+            self.stats.player_idle += 1;
+            0.0
+        } else if before < warn_at && train.idle >= warn_at {
+            limit - warn_at
+        } else {
+            return;
+        };
+        let message = Data::new().with("trainId", train.id).with("seconds", left.round() as i64);
+        self.notices.push((train.driver.unwrap_or(0), msg::PLAYER_IDLE, message));
     }
 
     /// A player's train leaves its stop: towards the next one, or for its next trip from here.
@@ -4533,6 +4584,66 @@ mod tests {
 
     /// Closing the doors, changing ends, the next trip from the same platform and the place
     /// before a red signal are as the game's AI has them.
+    /// A player who doesn't drive on with a clear signal is warned, then the AI is to drive.
+    #[test]
+    fn idle_players_are_relieved() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        };
+        for _ in 0..240 {
+            step(&mut tr);
+        }
+        assert_eq!(tr.idle_takeover, IDLE_TAKEOVER);
+        tr.idle_takeover = 100.0;
+        let ids: Vec<u16> = tr.trains.values().filter(|t| t.state == State::Dwell && t.doors == Doors::Open && !t.is_hidden()).map(|t| t.id).collect();
+        let drivers: Vec<(u16, u16)> = ids.iter().zip(1..).filter(|&(&id, player)| tr.take_over(id, player).0).map(|(&id, p)| (id, p)).collect();
+        assert!(drivers.len() > 5, "{} trains taken over", drivers.len());
+        let mut free: HashMap<u16, f64> = HashMap::new(); // s each may have gone for
+        let (mut warned, mut relieved) = (HashMap::new(), HashMap::new());
+        for _ in 0..1200 {
+            for &(id, player) in &drivers {
+                if let Some(t) = tr.trains.get(&id) {
+                    let (front, open) = (t.front, t.doors == Doors::Open);
+                    tr.player_report(id, player, front.0, front.1, 0.0, open);
+                }
+            }
+            step(&mut tr);
+            let now = tr.clock.minutes;
+            for (player, t, d) in std::mem::take(&mut tr.notices) {
+                assert_eq!(t, msg::PLAYER_IDLE);
+                let id = d.int("trainId") as u16;
+                assert!(drivers.contains(&(id, player)), "sent to its driver");
+                let times = if d.int("seconds") == 0 { &mut relieved } else { &mut warned };
+                times.entry(id).or_insert((free.get(&id).copied().unwrap_or(0.0), d.int("seconds")));
+            }
+            for &(id, _) in &drivers {
+                if let Some(t) = tr.trains.get(&id) {
+                    let s = free.entry(id).or_insert(0.0);
+                    *s = if tr.may_go(t, now) { *s + 0.5 } else { 0.0 };
+                    assert!(t.state == State::Running || *s == 0.0, "not before its departure");
+                }
+            }
+        }
+        assert!(relieved.len() > 3, "{} of {} drivers relieved", relieved.len(), drivers.len());
+        for (id, (s, _)) in &relieved {
+            assert!((99.0..=101.0).contains(s), "train {id}: the AI drives after {s} s");
+            let (s, left) = warned[id];
+            assert!((49.0..=51.0).contains(&s) && left == 50, "train {id}: warned after {s} s, {left} s left");
+        }
+
+        // a server can do without
+        tr.idle_takeover = 0.0;
+        for _ in 0..600 {
+            step(&mut tr);
+        }
+        assert!(tr.notices.is_empty(), "switched off");
+    }
+
     fn drive_as_the_game(mut tr: Traffic, minutes: usize) -> [usize; 5] {
         const DT: f64 = 0.5;
         let [mut closed, mut turned, mut fast, mut changed, mut waiting] = [0; 5];

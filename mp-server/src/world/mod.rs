@@ -135,7 +135,9 @@ impl World {
 
     /// Traffic events as reliable messages.
     fn drain_events(&mut self) -> Vec<Out> {
-        self.traffic.events.drain(..).map(|(t, d)| Out::reliable(t, d)).collect()
+        let mut out: Vec<Out> = self.traffic.events.drain(..).map(|(t, d)| Out::reliable(t, d)).collect();
+        out.extend(self.traffic.notices.drain(..).map(|(player, t, d)| Out::reliable_to(t, d, vec![player])));
+        out
     }
 
     // -- player trains (M4) ----------------------------------------------------------------

@@ -23,6 +23,8 @@ MP_Texts.en = {
 	-- take-over (MP_Takeover)
 	MP_Takeover_AIDrives		= "You have taken over %s. The AI drives it until you take control.",
 	MP_Takeover_NextService		= "Next service: %s",
+	MP_Takeover_IdleWarning		= "Your signal is clear. The AI takes over in %d seconds if you don't drive on.",
+	MP_Takeover_IdleAI			= "The AI drives %s, as you didn't drive on. You can take control again.",
 	MP_Takeover_DrivenByOther	= "Another player drives this train.",
 	MP_Takeover_OnlyAtPlatform	= "Trains can only be taken over at a platform with open doors.",
 	MP_Takeover_ReleaseFirst	= "You have already taken over another train. Release it first.",
@@ -47,6 +49,8 @@ MP_Texts.en = {
 MP_Texts.de = {
 	MP_Takeover_AIDrives		= "Fahrt %s übernommen. Die KI fährt, bis du die Steuerung übernimmst.",
 	MP_Takeover_NextService		= "Nächste Fahrt: %s",
+	MP_Takeover_IdleWarning		= "Dein Signal zeigt Fahrt. Die KI übernimmt in %d Sekunden, wenn du nicht weiterfährst.",
+	MP_Takeover_IdleAI			= "Die KI fährt %s, weil du nicht weitergefahren bist. Du kannst die Steuerung wieder übernehmen.",
 	MP_Takeover_DrivenByOther	= "Diesen Zug fährt ein anderer Spieler.",
 	MP_Takeover_OnlyAtPlatform	= "Züge können nur am Bahnsteig mit offenen Türen übernommen werden.",
 	MP_Takeover_ReleaseFirst	= "Du hast schon einen anderen Zug übernommen. Gib ihn zuerst frei.",

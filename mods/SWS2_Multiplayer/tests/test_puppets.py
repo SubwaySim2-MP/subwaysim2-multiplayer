@@ -661,6 +661,32 @@ def main():
     L.execute('MP_World.trains[5].doors = "closed"')
     run(3)
 
+    print("== an idle player")
+    L.execute('''third.followup = second
+      MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); sent = {}
+      MP_Takeover:onIdle({ trainId = 5, seconds = 60 })''')
+    check(L.eval("MP_Takeover.getMode()") == "player" and "in 60 seconds" in L.eval("lastMessage()"), "warned first")
+    L.execute("puppet().currentSpeed = 3; MP_Takeover:onIdle({ trainId = 5, seconds = 0 }); puppet().currentSpeed = 0")
+    L.execute("MP_Takeover:onIdle({ trainId = 6, seconds = 0 })")
+    check(L.eval("MP_Takeover.getMode()") == "player", "nothing happens when the train moves again, or for another train")
+    L.execute("MP_Takeover:onIdle({ trainId = 5, seconds = 0 })")
+    check(L.eval("MP_Takeover.getMode()") == "ai" and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0
+          and L.eval("lastMessage()") == "The AI drives U2 (26-12-16_MB:0480_Zo:0500), as you didn't drive on. You can take control again.",
+          "then the local AI drives, the player is told")
+    L.execute("n = #freePlay.messages; MP_Takeover:onIdle({ trainId = 5, seconds = 60 })")
+    check(L.eval("#freePlay.messages == n"), "no more warnings while it does")
+    L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes()")
+    check(L.eval("MP_Takeover.getMode()") == "player" and L.eval("MP_Takeover.driving.idle") is None, "the player takes control again")
+    L.execute("MP_Takeover:onIdle({ trainId = 5, seconds = 0 }); puppet().timetable.followup = second; puppet().aiController.finished = true")
+    c = g.puppet()
+    c.step(c, dt)
+    L.execute("MP_Takeover:updateNoPause(%f)" % dt)
+    check(L.eval("MP_Takeover.driving") is None and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 1,
+          "still away at the end of the service: the server gets the train back, whatever comes next")
+    L.execute("MP_World.trains[5].doors = 'closed'; puppet().timetable.followup = nil")
+    run(3)
+
     print("== the game refuses the service")
     L.execute('''startService = freePlay.startService
       function freePlay:startService(composition) self.service = { composition = composition }; return false, "no way" end

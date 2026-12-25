@@ -55,6 +55,7 @@ MP_Msg = {
 	INTEREST		= 57,	-- client -> server, on change: how much of each player's train can be seen here
 	PLAYER_LOOK		= 59,	-- both directions: a player's character (client: playerId 0; server: whose)
 	MAP_CHECK		= 60,	-- client -> server, once when a mod's map has loaded: its track
+	PLAYER_IDLE		= 61,	-- server -> the driver: may go on but stands; the AI drives in some seconds, or now
 
 	-- unreliable, frequent
 	WORLD_CLOCK		= 40,	-- server -> clients, 1 Hz: date, time of day, time scale, weather preset
@@ -124,6 +125,8 @@ MP_Protocol.SCHEMA = {
 								{"lx", "fix"}, {"ly", "fix"}, {"lz", "fix"}, {"lyaw", "fix"} } } },
 	-- the loaded map's track (MP_MapCheck)
 	[MP_Msg.MAP_CHECK]		= { {"segments", "str"}, {"length", "fix"}, {"signals", "str"} },
+	-- seconds until the local AI is to drive, 0: now (MP_Takeover:onIdle)
+	[MP_Msg.PLAYER_IDLE]	= { {"trainId", "u16"}, {"seconds", "u16"} },
 	[MP_Msg.PLAYER_LOOK]	= { {"playerId", "u16"}, {"character", "str"} },
 	[MP_Msg.TRAIN_REMOVE]	= { {"trainId", "u16"}, {"reason", "u8"} },
 	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"} },

@@ -294,6 +294,11 @@ async fn main_async(args: Args) -> Result<(), String> {
             log(format!("World starts {} at x{}", world.clock(), fmt_g(world.clock().timescale)));
             let mut world = world;
             world.traffic.repaints = repaints;
+            world.traffic.idle_takeover = file.idle_takeover();
+            log(match world.traffic.idle_takeover {
+                s if s > 0.0 => format!("Idle players: the AI drives after {} s at a clear signal", fmt_g(s)),
+                _ => "Idle players: may stand as long as they like (idle_takeover = 0)".to_string(),
+            });
             Some(world)
         }
         _ => {

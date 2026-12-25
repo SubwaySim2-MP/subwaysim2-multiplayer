@@ -215,6 +215,12 @@ function MP_World:onReliableMessage(msgType, data)
 		MP_Vehicle.receive(self.trains[data.trainId], data, MP_Session.server ~= nil and MP_Session.server.playerId or nil);
 		return true;
 
+	elseif msgType == MP_Msg.PLAYER_IDLE then
+		if MP_Takeover ~= nil then
+			MP_Takeover:onIdle(data);
+		end;
+		return true;
+
 	elseif msgType == MP_Msg.TAKEOVER_REPLY then
 		if MP_Takeover ~= nil then
 			MP_Takeover:onReply(data);

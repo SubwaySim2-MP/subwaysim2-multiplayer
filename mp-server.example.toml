@@ -36,6 +36,12 @@ web_map = false
 # again. false lets everybody in and only writes the differences to the log.
 # check_map_mod = true
 
+# A player who stands although the departure time is past and the signal is clear holds up
+# the trains behind. After this many seconds the AI drives the train in the player's game;
+# a minute before, the player is warned. The player can take control again whenever the
+# train stands. 0 switches this off.
+# idle_takeover = 180
+
 # Repaints: for a train composition the timetables ask for, the compositions the server
 # spawns instead, with weights. In SubwaySim 2 a repaint is its own train composition
 # (a repaint mod's trainComposition). Names are content names as the game knows them;

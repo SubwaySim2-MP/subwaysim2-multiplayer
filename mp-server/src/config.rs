@@ -9,6 +9,7 @@
 //! web_map = true               # live map for browsers on the WebSocket port
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
 //! check_map_mod = false        # let players with another version of the map's mod in
+//! idle_takeover = 180          # s until the AI drives for a player who stands at a clear signal, 0: never
 //!
 //! # Repaints: for a composition a timetable asks for, the compositions spawned instead,
 //! # with weights (a repaint mod's trainComposition, see the game's sample repaint mods).
@@ -29,7 +30,7 @@ use serde::Deserialize;
 use mp_proto::version;
 
 use crate::gamedata::GameData;
-use crate::world::traffic::Repaints;
+use crate::world::traffic::{Repaints, IDLE_TAKEOVER};
 
 pub const DEFAULT_FILE: &str = "mp-server.toml";
 
@@ -48,6 +49,9 @@ pub struct FileConfig {
     pub min_mod_version: Option<String>,
     /// turn down players whose map mod is not the one of the export (default: yes)
     pub check_map_mod: Option<bool>,
+    /// seconds until the AI drives for a player who stands although the signal lets the
+    /// train go; 0: never (default: 180)
+    pub idle_takeover: Option<u32>,
     /// composition -> repaint composition -> weight
     pub repaints: BTreeMap<String, BTreeMap<String, f64>>,
 }
@@ -85,6 +89,11 @@ impl FileConfig {
             Some(v) if version::is_new_enough(v, built_in) => Ok(v.into()),
             Some(_) => Ok(built_in.into()),
         }
+    }
+
+    /// Seconds an idle player's train may stand at a clear signal, 0: as long as they like.
+    pub fn idle_takeover(&self) -> f64 {
+        self.idle_takeover.map_or(IDLE_TAKEOVER, f64::from)
     }
 
     /// The repaint table for the traffic, and warnings about it. With game data, names it
@@ -189,6 +198,10 @@ web_map = true
         assert_eq!(c.password(), None);
         assert_eq!(c.max_players, Some(4));
         assert!(c.web_map && !FileConfig::default().web_map);
+        assert_eq!(c.idle_takeover(), IDLE_TAKEOVER);
+        assert_eq!(FileConfig::parse("idle_takeover = 0").unwrap().idle_takeover(), 0.0);
+        assert_eq!(FileConfig::parse("idle_takeover = 300").unwrap().idle_takeover(), 300.0);
+        assert!(FileConfig::parse("idle_takeover = -1").is_err());
         let min = |text: &str| FileConfig::parse(text).unwrap().min_mod_version();
         assert_eq!(c.min_mod_version().as_deref(), Ok(version::MIN_MOD_VERSION));
         assert_eq!(min("min_mod_version = \"\"").as_deref(), Ok(version::MIN_MOD_VERSION));

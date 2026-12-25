@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -53,6 +53,7 @@ pub mod msg {
     pub const PLAYER_AVATAR: u8 = 58;
     pub const PLAYER_LOOK: u8 = 59;
     pub const MAP_CHECK: u8 = 60;
+    pub const PLAYER_IDLE: u8 = 61;
 }
 
 pub const NAMES: &[(u8, &str)] = &[
@@ -91,6 +92,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::PLAYER_AVATAR, "PLAYER_AVATAR"),
     (msg::PLAYER_LOOK, "PLAYER_LOOK"),
     (msg::MAP_CHECK, "MAP_CHECK"),
+    (msg::PLAYER_IDLE, "PLAYER_IDLE"),
 ];
 
 pub fn name(t: u8) -> String {
@@ -252,6 +254,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::PLAYER_LOOK => &[("playerId", U16), ("character", Str)],
         // v18: the loaded map's track (mp-server: mapcheck.rs)
         msg::MAP_CHECK => &[("segments", Str), ("length", Fix), ("signals", Str)],
+        // v19: the driver could go on but stands; seconds until the AI drives, 0: now
+        msg::PLAYER_IDLE => &[("trainId", U16), ("seconds", U16)],
         msg::TRAIN_REMOVE => &[("trainId", U16), ("reason", U8)],
         msg::WORLD_CLOCK => &[("day", U32), ("minute", Fix), ("timescale", Fix), ("weather", U8)],
         msg::TRAIN_STATES => &[("serverTime", U32), ("trains", List(STATE))],

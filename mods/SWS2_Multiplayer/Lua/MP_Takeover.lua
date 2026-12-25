@@ -20,6 +20,8 @@
 -- "Hand Over Service" (the sandbox's own menu tile and question, also its prompt after
 -- leaving the cab for long) goes back to mode "ai". At the end of the timetable the train
 -- goes on with its next service, in the same mode, as long as there is one (nextService).
+-- A player who stands for long although the signal lets the train go gets a warning, then
+-- the local AI drives (PLAYER_IDLE from the server, `idle_takeover` in its config).
 -- "Release Train" (menu), the end of the last service, leaving the session or the train
 -- going away give it back to the server; the puppet follows the server again where the
 -- train is.
@@ -256,7 +258,7 @@ function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
 		pcall(freePlay._clearService, freePlay);
 		return false;
 	end;
-	driving.mode = "player";
+	driving.mode, driving.idle = "player", nil;
 	driving.playerTimetable, driving.playerStop = timetable, stopIndex;
 	freePlay:showMessage("$SSB_FreePlay_ServiceTakenOver", serviceName(driving));
 	log("Train %d: the player has control", driving.trainId);
@@ -457,7 +459,8 @@ end;
 
 --- The sandbox's "Hand Over Service" (menu tile, or its prompt after leaving the cab for
 --- long): the local AI drives on from where the player's service is.
-function MP_Takeover:letAIDrive(freePlay)
+---@param message string|nil what the player is told instead of the sandbox's message
+function MP_Takeover:letAIDrive(freePlay, message)
 	local driving = self.driving;
 	if driving == nil or driving.mode ~= "player" then
 		return false;
@@ -480,9 +483,26 @@ function MP_Takeover:letAIDrive(freePlay)
 
 	local atStop = MP_Takeover.isStanding(composition) and doorsOpen(composition);
 	self:startLocalAI(timetable, math.max(stopIndex or 1, 1), atStop);
-	freePlay:showMessage("$SSB_FreePlay_ServiceHandedToAI", serviceName(driving));
+	freePlay:showMessage(message or "$SSB_FreePlay_ServiceHandedToAI", serviceName(driving));
 	log("Train %d: the local AI drives", driving.trainId);
 	return true;
+end;
+
+--- PLAYER_IDLE from the server: our train stands although it may go. A warning first, then
+--- (0 s left) the local AI drives, until the player takes control again. Without them the
+--- train goes back to the server at the end of its service.
+function MP_Takeover:onIdle(data)
+	local driving = self.driving;
+	if driving == nil or driving.trainId ~= data.trainId or driving.mode ~= "player"
+		or not MP_Takeover.isStanding(driving.composition) then		-- drove on meanwhile
+		return;
+	end;
+	local freePlay = driving.freePlay;
+	if data.seconds > 0 then
+		freePlay:showMessage(T("$MP_Takeover_IdleWarning", data.seconds));
+	elseif self:letAIDrive(freePlay, T("$MP_Takeover_IdleAI", "%s")) and self.driving == driving then
+		driving.idle = true;
+	end;
 end;
 
 --- Menu "Release Train": asks, then gives the train back to the server.
@@ -639,7 +659,10 @@ function MP_Takeover:updateNoPause(dt)
 		return;
 	end;
 	if driving.serviceEnded then
-		local ok, continued = pcall(self.continueWithAI, self);
+		local ok, continued = true, false;
+		if not driving.idle then
+			ok, continued = pcall(self.continueWithAI, self);
+		end;
 		if ok and continued then
 			driving.serviceEnded = nil;
 			driving.freePlay:showMessage(T("$MP_Takeover_NextService", serviceName(driving)));
