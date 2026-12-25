@@ -251,6 +251,7 @@ function MP_Session:onMessage(connection, msgType, data)
 				local rtt = self:addClockSample(sentAt, data.serverTime);
 				self.server.rtt			= math.max(1, math.floor(rtt + 0.5));		-- 0: not known
 				self.server.clockOffset	= self.clock.offset;		-- server clock - own clock, ms
+				MP_Net:setPing(connection, self.clock.best.rtt / 1000);
 			end;
 		end;
 

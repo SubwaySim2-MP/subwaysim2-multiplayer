@@ -187,8 +187,15 @@ async fn session(
         tokio::select! {
             d = rx.recv() => match d {
                 Some(d) => {
-                    up += 1;
-                    if sink.send(Message::Binary(d.into())).await.is_err() {
+                    // everything that waits goes out in one go
+                    let mut next = Some(d);
+                    let mut sent = true;
+                    while let Some(d) = next.filter(|_| sent) {
+                        up += 1;
+                        sent = sink.feed(Message::Binary(d.into())).await.is_ok();
+                        next = rx.try_recv().ok();
+                    }
+                    if !sent || sink.flush().await.is_err() {
                         break "connection to the server lost".to_string();
                     }
                 }

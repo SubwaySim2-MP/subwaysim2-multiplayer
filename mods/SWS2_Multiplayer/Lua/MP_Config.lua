@@ -35,7 +35,9 @@ MP_Config.PING_FAST_COUNT		= 8;
 MP_Config.TIMEOUT				= 10.0;		-- s of silence until a peer is dropped
 MP_Config.LOADING_TIMEOUT		= 300.0;	-- s of silence allowed while the map loads
 MP_Config.HITCH					= 2.0;		-- s: a longer frame is our own stall, not the server's silence
-MP_Config.RESEND_INTERVAL		= 0.25;		-- s until an unacknowledged reliable message is resent
+MP_Config.RESEND_INTERVAL		= 0.25;		-- s until an unacknowledged reliable message is resent, before the ping is known
+MP_Config.RESEND_MIN			= 0.1;		-- s; with a known ping it is resent after twice the ping, then ever more rarely
+MP_Config.RESEND_MAX			= 1.0;
 MP_Config.RELIABLE_WINDOW		= 1024;		-- reliable messages further ahead than this are dropped
 
 MP_Config.DEBUG_KEYS			= false;	-- Ctrl+Shift+J/L/N/T/G, see MP_Debug.lua; on with My Games/SubwaySim 2/MP_Dev.lua (MP_Gate.lua)

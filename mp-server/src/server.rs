@@ -32,10 +32,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use mp_proto::modfiles::{self, ModFiles};
 use mp_proto::version;
 use mp_proto::{decode, encode, msg, seq_diff, unframe, Data, Val, PROTOCOL_VERSION};
@@ -50,7 +51,13 @@ use crate::web;
 use crate::world::traffic::State;
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
 
+/// until an unacknowledged message is sent again: before the ping is known, and the limits
 pub const RESEND_INTERVAL: f64 = 0.25;
+pub const RESEND_MIN: f64 = 0.1;
+pub const RESEND_MAX: f64 = 1.0;
+/// WebSocket messages waiting for a slow connection: with more, positions are left out until
+/// it has caught up (they would arrive late, the next ones are better)
+pub const WS_BACKLOG: usize = 64;
 pub const RELIABLE_WINDOW: i32 = 1024;
 pub const TIMEOUT: f64 = 10.0;
 pub use mp_proto::LOADING_TIMEOUT; // a client loading the map sends nothing for a while
@@ -85,7 +92,7 @@ pub enum PeerAddr {
 pub enum Event {
     /// a datagram (length prefix included) from a player
     Datagram(PeerAddr, Vec<u8>),
-    WsOpen(u64, UnboundedSender<Message>, SocketAddr),
+    WsOpen(u64, WsPeer),
     /// a launcher query (JSON)
     WsText(u64, String),
     WsClosed(u64),
@@ -93,11 +100,46 @@ pub enum Event {
     Quit,
 }
 
+/// The server's end of a WebSocket connection.
+pub struct WsPeer {
+    tx: UnboundedSender<Message>,
+    addr: SocketAddr,
+    /// messages in `tx` that are not written to the connection yet
+    queued: Arc<AtomicUsize>,
+}
+
+impl WsPeer {
+    fn send(&self, m: Message) -> Result<(), String> {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        self.tx.send(m).map_err(|_| "connection closed".to_string())
+    }
+}
+
+/// A reliable message until its ACK.
+struct Pending {
+    t: u8,
+    data: Data,
+    sent: Instant,
+    tries: u32,
+}
+
+/// Seconds until a reliable message is sent again after `tries` resends, for a ping in ms
+/// (0: unknown): soon after the ACK should have come, then ever more rarely.
+fn resend_after(rtt: i64, tries: u32) -> f64 {
+    let first = if rtt <= 0 { RESEND_INTERVAL } else { (rtt as f64 * 0.002 + 0.05).clamp(RESEND_MIN, RESEND_MAX) };
+    (first * f64::from(1u32 << tries.min(8))).min(RESEND_MAX)
+}
+
+/// Positions that the next message of the kind replaces anyway.
+fn is_position(t: u8) -> bool {
+    matches!(t, msg::TRAIN_STATES | msg::TRAIN_MOTION | msg::AVATARS)
+}
+
 #[derive(Default)]
 struct Channel {
     next_send: u16,
     next_recv: u16,
-    pending: BTreeMap<u16, (u8, Data, Instant)>,
+    pending: BTreeMap<u16, Pending>,
     held: HashMap<u16, (u8, Data)>,
 }
 
@@ -117,6 +159,8 @@ struct Stats {
     received: u64,
     resent: u64,
     errors: u64,
+    /// positions left out for slow connections
+    skipped: u64,
 }
 
 pub struct Config {
@@ -150,7 +194,7 @@ struct WsAuth {
 pub struct Server {
     cfg: Config,
     udp: Arc<UdpSocket>,
-    ws: HashMap<u64, (UnboundedSender<Message>, SocketAddr)>,
+    ws: HashMap<u64, WsPeer>,
     ws_auth: HashMap<u64, WsAuth>,
     /// wrong passwords by address: (count, last)
     auth_failures: HashMap<IpAddr, (u32, Instant)>,
@@ -184,7 +228,7 @@ impl Server {
         match addr {
             PeerAddr::Udp(a) => a.to_string(),
             PeerAddr::Ws(id) => match self.ws.get(&id) {
-                Some((_, a)) => format!("{a} (WebSocket {id})"),
+                Some(p) => format!("{} (WebSocket {id})", p.addr),
                 None => format!("WebSocket {id}"),
             },
         }
@@ -196,7 +240,7 @@ impl Server {
         let result = match addr {
             PeerAddr::Udp(a) => self.udp.try_send_to(datagram, a).map(|_| ()).map_err(|e| e.to_string()),
             PeerAddr::Ws(id) => match self.ws.get(&id) {
-                Some((tx, _)) => tx.send(Message::Binary(datagram.to_vec().into())).map_err(|_| "connection closed".to_string()),
+                Some(p) => p.send(Message::Binary(datagram.to_vec().into())),
                 None => Err("connection closed".into()),
             },
         };
@@ -211,7 +255,19 @@ impl Server {
         }
     }
 
+    /// Is this connection behind with what it was sent?
+    fn is_behind(&self, addr: PeerAddr) -> bool {
+        match addr {
+            PeerAddr::Udp(_) => false,
+            PeerAddr::Ws(id) => self.ws.get(&id).is_some_and(|p| p.queued.load(Ordering::Relaxed) > WS_BACKLOG),
+        }
+    }
+
     fn send(&mut self, addr: PeerAddr, t: u8, data: &Data) {
+        if is_position(t) && self.is_behind(addr) {
+            self.stats.skipped += 1;
+            return;
+        }
         match encode(t, data, None) {
             Ok(d) => self.send_raw(addr, &d),
             Err(e) => log(format!("Cannot encode {}: {e}", mp_proto::name(t))),
@@ -223,7 +279,7 @@ impl Server {
         let seq = channel.next_send;
         channel.next_send = seq.wrapping_add(1);
         let encoded = encode(t, &data, Some(seq));
-        channel.pending.insert(seq, (t, data, Instant::now()));
+        channel.pending.insert(seq, Pending { t, data, sent: Instant::now(), tries: 0 });
         match encoded {
             Ok(d) => self.send_raw(addr, &d),
             Err(e) => log(format!("Cannot encode {}: {e}", mp_proto::name(t))),
@@ -240,7 +296,11 @@ impl Server {
     fn broadcast(&mut self, t: u8, data: &Data) {
         let Ok(d) = encode(t, data, None) else { return };
         for addr in self.peer_addrs() {
-            self.send_raw(addr, &d);
+            if is_position(t) && self.is_behind(addr) {
+                self.stats.skipped += 1;
+            } else {
+                self.send_raw(addr, &d);
+            }
         }
     }
 
@@ -301,10 +361,10 @@ impl Server {
                 if self.ws_auth.get(&id).is_some_and(|a| a.ok) {
                     return true;
                 }
-                if let Some((tx, a)) = self.ws.remove(&id) {
+                if let Some(p) = self.ws.remove(&id) {
                     let error = json!({"type": "error", "error": "this server needs a password"});
-                    let _ = tx.send(Message::Text(error.to_string().into()));
-                    log(format!("Closed WebSocket {id} from {a}: game traffic without logging in"));
+                    let _ = p.send(Message::Text(error.to_string().into()));
+                    log(format!("Closed WebSocket {id} from {}: game traffic without logging in", p.addr));
                 }
                 false
             }
@@ -669,10 +729,12 @@ impl Server {
         }
         let mut resend: Vec<(PeerAddr, Vec<u8>)> = Vec::new();
         for (addr, ch) in self.channels.iter_mut() {
+            let rtt = self.peers.get(addr).map_or(0, |p| p.rtt);
             for (seq, m) in ch.pending.iter_mut() {
-                if now.duration_since(m.2).as_secs_f64() >= RESEND_INTERVAL {
-                    m.2 = now;
-                    if let Ok(d) = encode(m.0, &m.1, Some(*seq)) {
+                if now.saturating_duration_since(m.sent).as_secs_f64() >= resend_after(rtt, m.tries) {
+                    m.sent = now;
+                    m.tries += 1;
+                    if let Ok(d) = encode(m.t, &m.data, Some(*seq)) {
                         resend.push((*addr, d));
                     }
                 }
@@ -699,7 +761,7 @@ impl Server {
     pub fn status(&self) -> String {
         let ws = if self.cfg.ws_port == 0 { "no WebSocket".to_string() } else { format!("WebSocket {}", self.cfg.ws_port) };
         let mut lines = vec![format!(
-            "Server '{}' on UDP {}, {ws}, map '{}', {}/{} players, packets sent {}, received {}, resent {}, errors {}",
+            "Server '{}' on UDP {}, {ws}, map '{}', {}/{} players, packets sent {}, received {}, resent {}, skipped {}, errors {}",
             self.cfg.name,
             self.cfg.port,
             if self.cfg.map_name.is_empty() { "-" } else { &self.cfg.map_name },
@@ -708,6 +770,7 @@ impl Server {
             self.stats.sent,
             self.stats.received,
             self.stats.resent,
+            self.stats.skipped,
             self.stats.errors
         )];
         if let Some(w) = &self.world {
@@ -828,7 +891,7 @@ impl Server {
         let Some(password) = self.cfg.password.clone() else {
             return json!({"type": "auth", "ok": true}); // open server: nothing to check
         };
-        let Some(ip) = self.ws.get(&id).map(|(_, a)| a.ip()) else {
+        let Some(ip) = self.ws.get(&id).map(|p| p.addr.ip()) else {
             return json!({"type": "auth", "ok": false, "error": "connection closed"});
         };
         if let Some((n, last)) = self.auth_failures.get(&ip) {
@@ -890,8 +953,8 @@ impl Server {
         let request: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         if let Some(kind @ ("map" | "live")) = request.get("type").and_then(Value::as_str) {
             let answer = self.web_answer(id, kind);
-            if let Some((tx, _)) = self.ws.get(&id) {
-                let _ = tx.send(answer);
+            if let Some(p) = self.ws.get(&id) {
+                let _ = p.send(answer);
             }
             return;
         }
@@ -912,8 +975,8 @@ impl Server {
             }),
             _ => json!({"type": "error", "error": "unknown request"}),
         };
-        if let Some((tx, _)) = self.ws.get(&id) {
-            let _ = tx.send(Message::Text(answer.to_string().into()));
+        if let Some(p) = self.ws.get(&id) {
+            let _ = p.send(Message::Text(answer.to_string().into()));
         }
     }
 
@@ -1015,8 +1078,8 @@ async fn run(server: &mut Server, mut rx: UnboundedReceiver<Event>) {
 fn handle(server: &mut Server, ev: Event) {
     match ev {
         Event::Datagram(addr, d) => server.on_datagram(addr, &d),
-        Event::WsOpen(id, tx, addr) => {
-            server.ws.insert(id, (tx, addr));
+        Event::WsOpen(id, peer) => {
+            server.ws.insert(id, peer);
         }
         Event::WsClosed(id) => {
             let addr = PeerAddr::Ws(id);
@@ -1080,11 +1143,14 @@ async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: b
                 }
                 Err(_) => return,
             };
-            let (mut sink, mut stream) = ws.split();
-            let (otx, mut orx) = mpsc::unbounded_channel::<Message>();
-            if tx.send(Event::WsOpen(id, otx, addr)).is_err() {
+            let (sink, mut stream) = ws.split();
+            let (otx, orx) = mpsc::unbounded_channel::<Message>();
+            let queued = Arc::new(AtomicUsize::new(0));
+            if tx.send(Event::WsOpen(id, WsPeer { tx: otx, addr, queued: queued.clone() })).is_err() {
                 return;
             }
+            // of its own, so that a slow connection does not keep what the player sends waiting
+            let mut writer = tokio::spawn(write_ws(sink, orx, queued));
             loop {
                 tokio::select! {
                     m = stream.next() => match m {
@@ -1101,20 +1167,32 @@ async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: b
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                         Some(Ok(_)) => {} // ping/pong handled by tungstenite
                     },
-                    o = orx.recv() => match o {
-                        Some(m) => {
-                            if sink.send(m).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
+                    _ = &mut writer => break, // connection lost, or closed by the server
                 }
             }
-            let _ = sink.close().await;
-            let _ = tx.send(Event::WsClosed(id));
+            let _ = tx.send(Event::WsClosed(id)); // the server drops its sender: the writer ends
         });
     }
+}
+
+/// Writes a player's messages; those that wait together go out in one go.
+async fn write_ws<S: Sink<Message> + Unpin>(mut sink: S, mut rx: UnboundedReceiver<Message>, queued: Arc<AtomicUsize>) {
+    while let Some(m) = rx.recv().await {
+        let mut next = Some(m);
+        let mut n = 0;
+        while let Some(m) = next {
+            if sink.feed(m).await.is_err() {
+                return;
+            }
+            n += 1;
+            next = rx.try_recv().ok();
+        }
+        if sink.flush().await.is_err() {
+            return;
+        }
+        queued.fetch_sub(n, Ordering::Relaxed);
+    }
+    let _ = sink.close().await;
 }
 
 /// Console commands from stdin (a thread; ends quietly when there is no stdin, as under
@@ -1167,5 +1245,35 @@ impl fmt::Display for PeerAddr {
             PeerAddr::Udp(a) => write!(f, "{a}"),
             PeerAddr::Ws(id) => write!(f, "WebSocket {id}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resends_follow_the_ping() {
+        assert_eq!(resend_after(0, 0), RESEND_INTERVAL, "ping unknown");
+        assert_eq!(resend_after(5, 0), RESEND_MIN);
+        assert!((resend_after(100, 0) - 0.25).abs() < 1e-9);
+        assert!((resend_after(300, 0) - 0.65).abs() < 1e-9, "not before the ACK can be there");
+        assert!((resend_after(100, 1) - 0.5).abs() < 1e-9 && resend_after(100, 2) == RESEND_MAX, "ever more rarely");
+        assert_eq!(resend_after(5, 200), RESEND_MAX);
+        assert_eq!(resend_after(60_000, 0), RESEND_MAX);
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_are_counted() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let peer = WsPeer { tx, addr: "127.0.0.1:1".parse().unwrap(), queued: queued.clone() };
+        for i in 0..100 {
+            peer.send(Message::Text(i.to_string().into())).unwrap();
+        }
+        assert_eq!(queued.load(Ordering::Relaxed), 100);
+        drop(peer);
+        write_ws(futures_util::sink::drain().sink_map_err(|_| ()), rx, queued.clone()).await;
+        assert_eq!(queued.load(Ordering::Relaxed), 0, "all written");
     }
 }

@@ -246,7 +246,7 @@ function MP_Net:sendReliable(connection, msgType, data)
 	local seq		= channel.nextSendSeq;
 	channel.nextSendSeq = (seq + 1) % 65536;
 
-	channel.pending[seq] = { msgType = msgType, data = data or {}, lastSent = MP_Net.now() };
+	channel.pending[seq] = { msgType = msgType, data = data or {}, lastSent = MP_Net.now(), tries = 0 };
 
 	if MP_Config.VERBOSE then
 		MP_Net.log("=> %s #%d to %s", MP_Protocol.getName(msgType), seq, tostring(connection));
@@ -292,6 +292,22 @@ function MP_Net:getPendingCount(connection)
 	return count;
 end;
 
+--- The round trip to a connection (s), measured by the session's pings: how long to wait
+--- for an acknowledgement.
+function MP_Net:setPing(connection, ping)
+	self:getChannel(connection).ping = ping;
+end;
+
+--- Seconds until a reliable message is sent again after `tries` resends: soon after its
+--- acknowledgement should have come, then ever more rarely (as the server's resend_after).
+function MP_Net.resendAfter(ping, tries)
+	local first = MP_Config.RESEND_INTERVAL;
+	if ping ~= nil then
+		first = math.max(MP_Config.RESEND_MIN, math.min(MP_Config.RESEND_MAX, 2 * ping + 0.05));
+	end;
+	return math.min(first * 2 ^ math.min(tries, 8), MP_Config.RESEND_MAX);
+end;
+
 function MP_Net:update(dt)
 	if self.socket == nil then
 		return;
@@ -301,8 +317,9 @@ function MP_Net:update(dt)
 
 	for connection, channel in pairs(self.channels) do
 		for seq, message in pairs(channel.pending) do
-			if now - message.lastSent >= MP_Config.RESEND_INTERVAL then
+			if now - message.lastSent >= MP_Net.resendAfter(channel.ping, message.tries) then
 				message.lastSent = now;
+				message.tries = message.tries + 1;
 				MP_Net.stats.resent = MP_Net.stats.resent + 1;
 				sendWith(Network.sendBuffer, connection, nil, message.data, seq, message.msgType);
 			end;
