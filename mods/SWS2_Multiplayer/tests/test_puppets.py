@@ -562,7 +562,7 @@ def main():
     reports = L.eval("sentOf(MP_Msg.PLAYER_TRAIN)")
     n = len(reports)
     first, last_ = reports[1].data, reports[n].data
-    check(18 <= n <= 22, f"position reported 10 times a second ({n} in 2 s)")
+    check(38 <= n <= 42, f"position reported 20 times a second ({n} in 2 s)")
     check(last_.segment == 1 and abs(last_.distance - g.puppet().x) < 0.6 and abs(last_.speed - 5.0) < 0.01
           and last_.distance > first.distance + 8, "reports: front, speed, moving on")
     check(g.puppet() is not None and abs(g.puppet().x - (x0 + 10)) < 0.2 and g.MP_Puppets.stats.respawned == respawned0,

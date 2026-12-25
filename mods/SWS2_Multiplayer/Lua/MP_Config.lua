@@ -13,8 +13,8 @@
 
 MP_Config = MP_Config or {};
 
-MP_Config.PROTOCOL_VERSION		= 19;
-MP_Config.MOD_VERSION			= "0.9.4";	-- the same as in mod.lua and the .uplugin; the server turns down older mods than it needs
+MP_Config.PROTOCOL_VERSION		= 20;
+MP_Config.MOD_VERSION			= "0.9.5";	-- the same as in mod.lua and the .uplugin; the server turns down older mods than it needs
 MP_Config.PACKET_HEADER			= 180;		-- first byte of every packet of this mod (the engine's own ids are 199-255)
 MP_Config.PORT					= 47820;	-- UDP; server and clients bind the same port (broadcast goes to it)
 
@@ -30,6 +30,8 @@ MP_Config.DISCOVERY_DURATION	= 3.0;		-- s to collect server answers before joini
 MP_Config.JOIN_RETRY_INTERVAL	= 1.0;		-- s between join requests
 MP_Config.JOIN_GIVE_UP			= 10.0;		-- s until a join attempt fails
 MP_Config.PING_INTERVAL			= 1.0;		-- s between heartbeats
+MP_Config.PING_FAST_INTERVAL	= 0.25;		-- s between the first ones after joining: the server's clock is known sooner
+MP_Config.PING_FAST_COUNT		= 8;
 MP_Config.TIMEOUT				= 10.0;		-- s of silence until a peer is dropped
 MP_Config.LOADING_TIMEOUT		= 300.0;	-- s of silence allowed while the map loads
 MP_Config.HITCH					= 2.0;		-- s: a longer frame is our own stall, not the server's silence

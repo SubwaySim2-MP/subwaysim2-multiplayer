@@ -30,9 +30,10 @@
 -- train is.
 -- Questions and messages are the sandbox's own texts where it has one ("$SSB_FreePlay_"),
 -- with the sandbox's service name ("U2 (Pankow - Ruhleben)"); the rest are MP_Texts.
--- In both modes the server sees a player's train: every 0.1 s the client reports the
--- train's front (leading end in the active direction), its speed and whether doors are
--- open (PLAYER_TRAIN), which doors are unlocked or open when that changed (PLAYER_DOORS,
+-- In both modes the server sees a player's train: 20 times a second the client reports the
+-- train's front (leading end in the active direction), its speed and acceleration, when
+-- that was (the server's clock) and whether doors are open (PLAYER_TRAIN; the server passes
+-- it on at once), which doors are unlocked or open when that changed (PLAYER_DOORS,
 -- MP_Doors), and what changed of its lights, cabs and announcements (PLAYER_VEHICLE,
 -- MP_Vehicle). Everybody else sees it as a puppet following the server.
 -- While the local AI drives, the game may not destroy the train (traffic density, end of
@@ -45,7 +46,9 @@
 --
 MP_Takeover = MP_Takeover or {};
 
-local REPORT_INTERVAL	= 0.1;		-- s between position reports
+local REPORT_INTERVAL	= 0.05;		-- s between position reports of a moving train
+local STILL_INTERVAL	= 0.1;		-- s: of a standing one
+local ACCEL_LIMIT		= 4.0;		-- m/s2: more is no driving (a collision, put back)
 local REQUEST_TIMEOUT	= 5.0;		-- s waiting for the server's answer
 local RED_DISTANCE		= 10.0;		-- m before the red signal a train that passed it is put back (the server allows 50)
 local FADE_OUT			= 0.5;		-- s until the screen is dark
@@ -691,13 +694,38 @@ MP_Takeover.ICON_RELEASE = "/SubwaySim2_Core/UI/Icons/IconTrain.IconTrain";
 ---------------------------------------------------------------------------------------
 -- driving
 
+--- m/s2 from the speeds of the last reports, smoothed a little.
+local function acceleration(driving, speed)
+	local time, last = now(), driving.lastSpeed;
+	local accel = 0;
+	if last ~= nil and speed > 0 and time > last.time and time - last.time < 0.5 then
+		accel = math.max(-ACCEL_LIMIT, math.min(ACCEL_LIMIT, (speed - last.speed) / (time - last.time)));
+		accel = (accel + last.accel) / 2;
+	end;
+	driving.lastSpeed = { time = time, speed = speed, accel = accel };
+	return accel;
+end;
+
+--- The server's clock for a report (0: not known, the server takes its own).
+local function reportTime()
+	return MP_Session.serverNow ~= nil and MP_Session:serverNow() or 0;
+end;
+
+--- m/s in the direction the train's leading end looks; rolling back counts as standing.
+local function forwardSpeed(driving)
+	local direction = driving.composition:getActiveDirection();
+	if direction ~= 0 and direction ~= nil then
+		driving.direction = direction;		-- reverser at 0: the end that led last
+	end;
+	direction = (driving.direction or 1) < 0 and -1 or 1;
+	return math.max((driving.composition:getCurrentSpeed() or 0) * direction, 0), direction;
+end;
+
+--- Where the train is, for everyone who shows it.
 function MP_Takeover:report()
 	local driving = self.driving;
 	local composition = driving.composition;
-	local direction = composition:getActiveDirection();
-	if direction == 0 or direction == nil then
-		direction = 1;
-	end;
+	local speed, direction = forwardSpeed(driving);
 	local segment, distance = MP_PuppetController.getLeadingEnd({ trainComposition = composition }, direction);
 	if segment == nil then
 		return;
@@ -707,8 +735,10 @@ function MP_Takeover:report()
 		trainId		= driving.trainId,
 		segment		= segment,
 		distance	= distance,
-		speed		= composition:getCurrentSpeed(true),
+		speed		= speed,
 		doors		= doors and 1 or 0,
+		time		= reportTime(),
+		accel		= acceleration(driving, speed),
 	};
 	MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, driving.lastReport);
 	-- which doors: sides unlocked, single doors open (others see them on their puppets)
@@ -790,12 +820,16 @@ function MP_Takeover:updateNoPause(dt)
 	end;
 
 	driving.reportTimer = driving.reportTimer - dt;
-	if driving.reportTimer <= 0 then
-		driving.reportTimer = REPORT_INTERVAL;
+	local moving = not passedRed and forwardSpeed(driving) > 0.01;
+	local movedLast = driving.lastReport ~= nil and driving.lastReport.speed > 0.01;
+	-- it has just set off or come to a stop: at once
+	if driving.reportTimer <= 0 or moving ~= movedLast then
+		driving.reportTimer = moving and REPORT_INTERVAL or STILL_INTERVAL;
 		if passedRed then
 			-- for the others it stands where it last was before the signal
 			if driving.lastReport ~= nil then
-				driving.lastReport.speed = 0;
+				driving.lastReport.speed, driving.lastReport.accel = 0, 0;
+				driving.lastReport.time = reportTime();
 				MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, driving.lastReport);
 			end;
 			return;

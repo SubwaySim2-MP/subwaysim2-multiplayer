@@ -397,6 +397,25 @@ def main():
                   "Anna comes near: she gets the outside")
             check(a.ev(f"{vm}[1][1].hF1.num") == 3 and a.ev(f"{vm}[1][1].pis.text") == "S9\nSonderzug"
                   and a.ev(f"{vm}[2][1] == nil"), "  values kept by the server, no cabs")
+            # both know the server's clock, each by its own pings
+            off = a.ev("MP_Session:serverNow()") - b.ev("MP_Session:serverNow()")
+            check(abs(off) < 40, f"Anna and Bert agree on the server's clock ({off:.1f} ms)")
+            # a position report is passed on at once, with its time, not at the next tick
+            a.ex("""motions = {}
+              local onMessage = MP_World.onMessage
+              MP_World.onMessage = function(w, t, d)
+                if t == MP_Msg.TRAIN_MOTION then table.insert(motions, { late = MP_Session:ageOf(d.time), distance = d.distance, accel = d.accel }) end
+                return onMessage(w, t, d)
+              end""")
+            for i in range(20):
+                b.ex(f"MP_Net:send(MP_Session.server.connection, MP_Msg.PLAYER_TRAIN, {{ trainId = {granted}, segment = {seg}, "
+                     f"distance = {dist + 3.4 + i * 0.05}, speed = 1, doors = 1, time = MP_Session:serverNow(), accel = 0.5 }})")
+                H.run(clients, 0.05)
+            H.run(clients, 0.3)
+            late = sorted(m.late for m in a.L.globals().motions.values())
+            check(len(late) >= 18 and late[len(late) // 2] < 0.1, f"Bert's train moves on Anna's screen at once ({len(late)} of 20, "
+                  f"typically {late[len(late) // 2] * 1000 if late else 0:.0f} ms old)")
+            check(late and abs(a.ev("motions[#motions].distance") - (dist + 3.4 + 19 * 0.05)) < 0.01 and a.ev("motions[#motions].accel") == 0.5, "  all fields")
             a.ex(interest % 2)
             check(H.run(clients, 3, lambda: a.ev(f"{vm}[2][1] ~= nil and {vm}[2][1]['kF1:i:reverser'] ~= nil")),
                   "  closer: the cabs too")

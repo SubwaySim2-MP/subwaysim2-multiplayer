@@ -76,6 +76,18 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 impl Relay {
+    /// The players (without the driver) who see at least `level` of a train.
+    pub fn watchers(&self, train_id: u16, driver: u16, level: u8) -> Vec<u16> {
+        let mut to: Vec<u16> = self
+            .interest
+            .iter()
+            .filter(|(p, seen)| **p != driver && seen.get(&train_id).copied().unwrap_or(0) >= level)
+            .map(|(p, _)| *p)
+            .collect();
+        to.sort();
+        to
+    }
+
     /// PLAYER_DOORS from `player_id` (`driver`: who drives that train): passed on to
     /// everyone as TRAIN_DOORS. Older states (by `seq`) and reports from anyone else are
     /// dropped.
@@ -131,16 +143,10 @@ impl Relay {
                 state.insert((e.int("car") as u8, e.str("key").to_string()), value);
             }
         }
-        let mut to: Vec<u16> = self
-            .interest
-            .iter()
-            .filter(|(p, seen)| **p != player_id && seen.get(&train_id).copied().unwrap_or(0) >= needed_level(level))
-            .map(|(p, _)| *p)
-            .collect();
+        let to = self.watchers(train_id, player_id, needed_level(level));
         if to.is_empty() {
             return Vec::new();
         }
-        to.sort();
         vehicle_messages(train_id, level, entries)
             .into_iter()
             .map(|data| Out::reliable_to(msg::TRAIN_VEHICLE, data, to.clone()))

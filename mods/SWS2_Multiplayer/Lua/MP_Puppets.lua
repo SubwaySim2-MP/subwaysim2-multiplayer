@@ -14,15 +14,20 @@
 --   * about 5 times a second it looks up the path from the train's front to the
 --     server's front (RailwaySystem.getDistanceBetweenSegments) and sets the switches
 --     along it, so the train takes the server's route
+--   * every state says when it was true and how the train accelerates: the controller works
+--     out where the server's train is at this moment (MP_PuppetController.moved) and keeps
+--     the puppet there, however long the state took to arrive
 --   * it follows with the speed the server's train had where the puppet is now, plus a
---     correction for the gap, and never drives past the server's position (limitDeltaWay)
+--     correction for the gap, and never drives past the server's standing train
+--     (limitDeltaWay)
 --   * it makes the server's stops even when it has fallen behind: it runs to where the
 --     server's train stood, opens its doors there for at least 8 s and only then follows
 --     on, wherever the server's train is by then (the "due" stop)
 --   * it never drives faster than the game allows where it is: the lowest of the
 --     train's own speed limits (track under the whole train, signs, the signal passed
 --     last, the vehicle), as the game's AI and the player keep to them. A red signal's 0
---     is left out: the server's route may not be set here yet
+--     is left out: the server's route may not be set here yet. A train another player
+--     drives is shown as that player drives it, limits or not
 --   * when the server's front is at the other end (the train reversed), it drives the
 --     other way; when there is no path, it respawns the train at the server's position
 --
@@ -60,12 +65,17 @@ local HOP_LIMIT			= 24;		-- segments to search for the server's position
 local MAX_FOLLOW		= 800;		-- m: further ahead, respawn at the server's position
 local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove past it)
 local PUT_BACK			= 5.0;		-- m the train of a player stands behind ours: it was put back
-local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap
+local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap, clearly behind
+local GAIN_NEAR			= 1.2;		-- 1/s: near the server's train
+local CREEP				= 0.2;		-- m/s: the last centimetres to a standing train
+local AT_REST			= 0.02;		-- m: there
+local LEAD				= 0.1;		-- s: a puppet may get this far ahead of a moving train (it is not held on the spot)
+local ACCEL_KEPT		= 0.5;		-- s: a train is taken to accelerate for so long after its state
 local MAX_CORRECTION	= 3.0;		-- m/s, slower than the server (catching a train that is behind us)
 local MAX_CATCH_UP		= 1.0;		-- m/s, faster than the server: stays within the signals' limits
 local CATCH_UP_FLOOR	= 5.0;		-- m/s: not slower than this while clearly behind, also where the server's train stood
 local BEHIND			= 5.0;		-- m: clearly behind the server's train
-local HISTORY_MAX		= 600;		-- speeds of the server's train kept per puppet (5 per second)
+local HISTORY_MAX		= 1500;		-- speeds of the server's train kept per puppet (5 per second, near player trains 25)
 local HISTORY_JUMP		= 150.0;	-- m between two states: the server's train was moved
 local DUE_STAND			= 8.0;		-- s the doors are open at a stop at least (TrainAIController)
 local LEFT_BEHIND		= 20.0;		-- m from the server's position: it stands at another stop
@@ -76,6 +86,10 @@ local WALK_SPEED		= 1.3888888888888888;	-- m/s: the driver walks to the other ca
 local ACCEL_MAX			= 1.0;		-- m/s2: the server drives with 0.7, a little more to catch up
 local BRAKE				= 0.8;		-- m/s2: braking curve to the server's position (TrainAIController.deceleration)
 local BRAKE_MAX			= 1.3;		-- m/s2: at most, as the server's controller
+local BRAKE_RESERVE		= 1.15;		-- brakes this much harder than the server's train may: room to catch up at speed
+local PLAYER_ACCEL_MAX	= 2.5;		-- m/s2: the same for a train another player drives, who may drive as they like
+local PLAYER_BRAKE		= 1.2;
+local PLAYER_BRAKE_MAX	= 3.5;
 local ACCEL_SMOOTHING	= 0.5;		-- s: lastAcceleration (engine sound) as TrainAIController smooths it
 local RETRY_SPAWN		= 2.0;		-- s until a failed spawn is tried again
 local STATE_TIMEOUT		= 3.0;		-- s without a state from the server: stand still
@@ -174,6 +188,26 @@ local function setSwitches(segments)
 	RailwaySystem.setSwitchesForPathSegments(CCUtils.flipSegments(segments));
 end;
 
+--- How far a train has moved since its state was true, and its speed now.
+---@return number way m
+---@return number speed m/s
+function MP_PuppetController.moved(state)
+	local speed = math.max(state.speed or 0, 0);
+	local accel = state.accel or 0;
+	local time = math.max(now() - (state.validAt or state.updatedAt or now()), 0);
+	if speed <= 0 or accel == 0 then
+		return speed * time, speed;
+	end;
+	-- until it stands, or for as long as the acceleration can be relied on
+	local t = accel < 0 and math.min(time, speed / -accel) or math.min(time, ACCEL_KEPT);
+	local way = speed * t + 0.5 * accel * t * t;
+	local newSpeed = math.max(speed + accel * t, 0);
+	if accel > 0 then
+		way = way + newSpeed * (time - t);
+	end;
+	return way, newSpeed;
+end;
+
 --- Finds where the server's train is relative to ours: sets direction and gap, sets the
 --- switches on the way. Marks the puppet for a respawn when it can't be found.
 function MP_PuppetController:lookUp(state)
@@ -195,8 +229,28 @@ function MP_PuppetController:lookUp(state)
 		self:changeEnds(bestDirection);
 	end;
 	setSwitches(bestPath);
-	self.gap	= best;
-	self.gapAt	= now();
+	self.gap		= best;
+	self.gapAt		= now();
+	self.gapSegment	= state.segment;		-- the state the gap leads to (updateGap)
+	self.gapDistance = state.distance;
+end;
+
+--- The gap to the state now: looked up every PATH_INTERVAL and when the state is on another
+--- segment; in between by what both have covered since.
+function MP_PuppetController:updateGap(state, dt)
+	local step = self.lastStep or 0;
+	self.lastStep = 0;
+	self.pathTimer = self.pathTimer - dt;
+	if self.pathTimer <= 0 or state.segment ~= self.gapSegment then
+		self.pathTimer = PATH_INTERVAL;
+		self:lookUp(state);
+		if not self.needsRespawn then
+			self:followBack(state);
+		end;
+		return;
+	end;
+	self.gap = self.gap - step + (state.distance - self.gapDistance);
+	self.gapDistance = state.distance;
 end;
 
 --- Puts a train back along the track it came on, without driving there: no signals are
@@ -377,6 +431,7 @@ function MP_PuppetController:updateDue(state)
 				due[name] = value;
 			end;
 			due.speed	= 0;
+			due.accel	= 0;
 			due.since	= now();
 			due.way		= self.way;
 			local last = self.due[#self.due];
@@ -433,18 +488,10 @@ function MP_PuppetController:drive(dt)
 	local server = state;
 	state = self:updateDue(state);
 
-	self.pathTimer = self.pathTimer - dt;
-	if self.pathTimer <= 0 or state.updatedAt ~= self.lastStateAt then
-		self.pathTimer		= PATH_INTERVAL;
-		self.lastStateAt	= state.updatedAt;
-		self:lookUp(state);
-		if self.needsRespawn then
-			composition:setCurrentSpeed(0);
-			return;
-		end;
-		self:followBack(state);
-	else
-		self.gap = self.gap - math.abs(self.lastSpeed) * dt;		-- driven since the lookup
+	self:updateGap(state, dt);
+	if self.needsRespawn then
+		composition:setCurrentSpeed(0);
+		return;
 	end;
 
 	self:updateTimetable(state, dt);
@@ -462,9 +509,10 @@ function MP_PuppetController:drive(dt)
 	end;
 
 	-- where the server's train is now: it moved on since its last state
-	local serverSpeed	= math.max(state.speed or 0, 0);
+	local covered, serverSpeed = MP_PuppetController.moved(state);
 	self:updateCab(serverSpeed);
-	local target		= self.gap + serverSpeed * math.max(now() - state.updatedAt, 0);
+	local target		= self.gap + covered;
+	local byPlayer		= state.driverId ~= nil;
 	-- a puppet behind drives as the server's train did there, not as it does now: that one
 	-- may be braking for a stop, or standing, far ahead
 	local there			= serverSpeed;
@@ -474,21 +522,29 @@ function MP_PuppetController:drive(dt)
 	local pace			= target > BEHIND and math.max(there, CATCH_UP_FLOOR) or there;
 	-- the server keeps to the signals' limits; catching up adds only a little on top
 	-- (more only to close up to a train that is (almost) standing)
-	local catchUp		= serverSpeed < 2 and MAX_CORRECTION or MAX_CATCH_UP;
-	local speed			= pace + math.max(-MAX_CORRECTION, math.min(catchUp, GAIN * target));
+	local catchUp		= (serverSpeed < 2 or byPlayer) and MAX_CORRECTION or MAX_CATCH_UP;
+	-- what is left of the gap after this frame at the server's speed
+	local rest			= target - serverSpeed * dt;
+	local speed			= pace + math.max(-MAX_CORRECTION, math.min(catchUp, (target > BEHIND and GAIN or GAIN_NEAR) * rest));
 	-- brake for the server's position as the game's AI brakes for a stop: when the server's
 	-- train stops, so does the puppet, smoothly
-	speed = math.min(speed, math.sqrt(serverSpeed * serverSpeed + 2 * BRAKE * math.max(target - 0.3, 0)));
+	local brake			= byPlayer and PLAYER_BRAKE or BRAKE;
+	speed = math.min(speed, math.sqrt(BRAKE_RESERVE * (serverSpeed * serverSpeed + 2 * brake * math.max(target, 0))));
+	local standing		= serverSpeed < 0.1;
+	if standing and target > AT_REST then
+		speed = math.max(speed, CREEP);
+	end;
 	-- no jumps when a new state comes in: limited acceleration and braking
 	local maxDt = math.max(dt, 1e-3);
-	speed = math.max(self.lastSpeed - BRAKE_MAX * maxDt, math.min(self.lastSpeed + ACCEL_MAX * maxDt, speed));
-	if target <= 0.05 and serverSpeed < 0.1 then
-		speed = 0;		-- at the server's standing train (moving: limitDeltaWay keeps us behind it)
+	speed = math.max(self.lastSpeed - (byPlayer and PLAYER_BRAKE_MAX or BRAKE_MAX) * maxDt,
+		math.min(self.lastSpeed + (byPlayer and PLAYER_ACCEL_MAX or ACCEL_MAX) * maxDt, speed));
+	if standing and target <= AT_REST then
+		speed = 0;		-- at the server's standing train
 	end;
 	speed = math.max(speed, 0);
 	-- the game's own speed limit here: never above it (the server keeps to the same limits;
 	-- following it a little behind or catching up must not push us over them)
-	local limit = self:getLocalSpeedLimit();
+	local limit = not byPlayer and self:getLocalSpeedLimit() or nil;
 	if limit ~= nil then
 		speed = math.min(speed, limit);
 		self:checkLimit(there, limit, dt);
@@ -497,7 +553,9 @@ function MP_PuppetController:drive(dt)
 	self:setAcceleration((speed - self.lastSpeed) / maxDt, dt);
 	self.lastSpeed			= speed;
 	composition:setCurrentSpeed(self.direction * speed);
-	composition:limitDeltaWay(self.direction * math.max(target, 0));
+	local most				= math.max(target, 0) + (standing and 0 or LEAD * serverSpeed);
+	composition:limitDeltaWay(self.direction * most);
+	self.lastStep			= math.min(speed * dt, most);
 end;
 
 --- m/s: the lowest of the train's speed limits the game keeps (TrainComposition.speedLimits,

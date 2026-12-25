@@ -3735,6 +3735,14 @@ impl Traffic {
         true
     }
 
+    /// Is (segment, distance) on the way of this train, ahead of it or a little behind?
+    pub fn is_near_route(&self, train_id: u16, segment: SegId, distance: f64) -> bool {
+        self.trains.get(&train_id).is_some_and(|t| {
+            self.route_distance(t, segment, distance).is_some()
+                || self.distance_behind(t, segment, distance).is_some_and(|d| d <= PLAYER_BACK_MAX)
+        })
+    }
+
     /// Distance along the train's route from its front to (segment, distance), or None.
     fn route_distance(&self, train: &Train, segment: SegId, distance: f64) -> Option<f64> {
         let mut s = -train.front.1;

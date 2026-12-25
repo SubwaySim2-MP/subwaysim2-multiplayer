@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 19;
+pub const PROTOCOL_VERSION: u16 = 20;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -42,6 +42,7 @@ pub mod msg {
     pub const TRAIN_STATES: u8 = 41;
     pub const TRAIN_DOORS: u8 = 42;
     pub const AVATARS: u8 = 43;
+    pub const TRAIN_MOTION: u8 = 44;
     pub const TAKEOVER_REQUEST: u8 = 50;
     pub const TAKEOVER_REPLY: u8 = 51;
     pub const HANDBACK: u8 = 52;
@@ -81,6 +82,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::TRAIN_STATES, "TRAIN_STATES"),
     (msg::TRAIN_DOORS, "TRAIN_DOORS"),
     (msg::AVATARS, "AVATARS"),
+    (msg::TRAIN_MOTION, "TRAIN_MOTION"),
     (msg::TAKEOVER_REQUEST, "TAKEOVER_REQUEST"),
     (msg::TAKEOVER_REPLY, "TAKEOVER_REPLY"),
     (msg::HANDBACK, "HANDBACK"),
@@ -116,8 +118,19 @@ pub type Field = (&'static str, Kind);
 use Kind::*;
 
 const PLAYER: &[Field] = &[("id", U16), ("name", Str), ("rtt", U16)];
-/// v17 rearLeads: 1 when the end with the last car (as the game lists them) is in front
-const STATE: &[Field] = &[("id", U16), ("segment", U16), ("distance", Fix), ("speed", Fix), ("rearLeads", U8)];
+/// v17 rearLeads: 1 when the end with the last car (as the game lists them) is in front.
+/// v20 accel, age: how long before the message's serverTime (ms) the train was there
+const STATE: &[Field] = &[
+    ("id", U16),
+    ("segment", U16),
+    ("distance", Fix),
+    ("speed", Fix),
+    ("rearLeads", U8),
+    ("accel", Fix),
+    ("age", U16),
+];
+/// v20: where a player's train is at `time` (the server's clock, ms: MP_Session:serverNow)
+const MOTION: &[Field] = &[("trainId", U16), ("time", U32), ("segment", U16), ("distance", Fix), ("speed", Fix), ("accel", Fix)];
 /// A car of PLAYER_DOORS / TRAIN_DOORS: unlocked sides (bit 0 left, bit 1 right) and a bit
 /// per door of each side, front to back
 const DOOR_CAR: &[Field] = &[("unlocked", U8), ("left", U16), ("right", U16)];
@@ -244,7 +257,18 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::HANDBACK => &[("trainId", U16)],
         // playerId 0: the AI drives
         msg::TRAIN_CONTROL => &[("trainId", U16), ("playerId", U16)],
-        msg::PLAYER_TRAIN => &[("trainId", U16), ("segment", U16), ("distance", Fix), ("speed", Fix), ("doors", U8)],
+        msg::PLAYER_TRAIN => &[
+            ("trainId", U16),
+            ("segment", U16),
+            ("distance", Fix),
+            ("speed", Fix),
+            ("doors", U8),
+            // v20: when it was there (the server's clock, ms) and how it accelerates
+            ("time", U32),
+            ("accel", Fix),
+        ],
+        // v20: a PLAYER_TRAIN passed on at once to who is near the train
+        msg::TRAIN_MOTION => MOTION,
         msg::PLAYER_DOORS | msg::TRAIN_DOORS => DOORS,
         msg::PLAYER_VEHICLE | msg::TRAIN_VEHICLE => VEHICLE,
         msg::INTEREST => &[("trains", List(INTEREST_TRAIN))],
@@ -257,7 +281,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         // v19: the driver could go on but stands; seconds until the AI drives, 0: now
         msg::PLAYER_IDLE => &[("trainId", U16), ("seconds", U16)],
         msg::TRAIN_REMOVE => &[("trainId", U16), ("reason", U8)],
-        msg::WORLD_CLOCK => &[("day", U32), ("minute", Fix), ("timescale", Fix), ("weather", U8)],
+        msg::WORLD_CLOCK => &[("day", U32), ("minute", Fix), ("timescale", Fix), ("weather", U8), ("serverTime", U32)],
         msg::TRAIN_STATES => &[("serverTime", U32), ("trains", List(STATE))],
         _ => return None,
     })

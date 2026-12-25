@@ -36,6 +36,8 @@ MP_GameMode = MP_GameMode or {};
 local CLOCK_CHECK_INTERVAL	= 1.0;		-- s between clock and weather checks
 local LOADING_ACK_WAIT		= 3.0;		-- s at most waiting for the server to get "loading"
 local CLOCK_TOLERANCE		= 2.0;		-- s the game clock may differ from the server before it is set
+local CLOCK_NUDGE			= 0.1;		-- s it is moved towards the server's per check when it differs less (nobody sees that)
+local CLOCK_FINE			= 0.05;		-- s: close enough
 local WEATHER_TRANSITION	= 5;		-- min to fade into a new weather of the server
 
 --- Mods run in a sandbox: `_G` is the sandbox, the game's globals are behind its
@@ -572,11 +574,17 @@ function MP_GameMode.applyWorld(scenario, initial)
 
 	local serverTime = MP_World:getOSTime();
 	if serverTime ~= nil then
-		local difference = serverTime - environment:getOSTime();
+		local gameTime = environment:getOSTime();
+		local difference = serverTime - gameTime;
 		if initial or math.abs(difference) > CLOCK_TOLERANCE then
 			environment:setTime(serverTime, initial);		-- at the start: the day's timetables
 			if not initial then
 				MP_Net.log("World clock corrected by %.1f s", difference);
+			end;
+		elseif math.abs(difference) > CLOCK_FINE then
+			local nudged = gameTime + math.max(-CLOCK_NUDGE, math.min(CLOCK_NUDGE, difference));
+			if math.floor(nudged) >= math.floor(gameTime) then		-- no second twice
+				environment:setTime(nudged);
 			end;
 		end;
 	end;

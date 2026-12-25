@@ -12,6 +12,7 @@ pub mod selfblock;
 pub mod signalspeed;
 pub mod traffic;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,7 +28,9 @@ pub const TICK: f64 = 0.2; // s real time between simulation updates and state m
 pub const MAX_SUBSTEP: f64 = 0.5; // s simulated per traffic step
 pub const CLOCK_INTERVAL: f64 = 1.0; // s real time between WORLD_CLOCK messages
 pub const DOORS_INTERVAL: f64 = 1.0; // s real time between repeats of the player trains' doors
-pub const STATES_PER_MESSAGE: usize = 100; // trains per TRAIN_STATES datagram (list count is a u8)
+pub const STATES_PER_MESSAGE: usize = 60; // trains per TRAIN_STATES datagram (21 bytes each: under 1300)
+pub const REPORT_LATE_MAX: i64 = 1000; // ms a player's position report may have travelled; older: its time is wrong
+const ACCEL_MAX: f64 = 2.0; // m/s2 told of AI trains (they start and stop at once at a tick)
 
 /// The game's EWeatherPreset (Environment.lua)
 pub const WEATHER_PRESETS: &[(&str, u8)] = &[
@@ -72,6 +75,16 @@ pub struct Out {
     pub to: Option<Vec<u16>>,
 }
 
+/// Where a player's train was at `time` (ms, `World::server_ms`), as its driver reported it.
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    time: i64,
+    segment: i64,
+    distance: f64,
+    speed: f64,
+    accel: f64,
+}
+
 impl Out {
     fn reliable(t: u8, data: Data) -> Self {
         Out { t, data, reliable: true, to: None }
@@ -93,6 +106,11 @@ pub struct World {
     /// doors, lights and cabs of player trains (doors repeated every DOORS_INTERVAL)
     relay: Relay,
     next_doors: Option<Instant>,
+    /// the player trains' newest reports: more exact than the simulation, which takes them
+    /// over at its next tick
+    motions: HashMap<u16, Motion>,
+    /// every train's speed at the last states message (for the acceleration)
+    speeds: HashMap<u16, f64>,
 }
 
 impl World {
@@ -117,7 +135,20 @@ impl World {
             server_start: Instant::now(),
             relay: Relay::default(),
             next_doors: None,
+            motions: HashMap::new(),
+            speeds: HashMap::new(),
         }
+    }
+
+    /// The time `server_ms` counts from: the server's PONGs must use it too, the clients
+    /// compare the two.
+    pub fn server_start(&self) -> Instant {
+        self.server_start
+    }
+
+    /// The server's clock in ms, as in serverTime (which is a u32 of it).
+    fn server_ms(&self, now: Instant) -> i64 {
+        now.saturating_duration_since(self.server_start).as_millis() as i64
     }
 
     pub fn clock(&self) -> &WorldClock {
@@ -155,6 +186,7 @@ impl World {
         let ok = self.traffic.hand_back(train_id, player_id);
         if ok {
             self.relay.released(train_id);
+            self.motions.remove(&train_id);
         }
         let mut out = self.drain_events();
         if ok && self.traffic.trains.contains_key(&train_id) {
@@ -178,15 +210,43 @@ impl World {
         self.traffic.map.stations.get(id).and_then(|s| s.name_full.clone()).unwrap_or_else(|| id.to_string())
     }
 
-    pub fn player_report(&mut self, player_id: u16, d: &Data) -> bool {
-        self.traffic.player_report(
-            d.int("trainId") as u16,
-            player_id,
-            d.int("segment"),
-            d.num("distance"),
-            d.num("speed"),
-            d.int("doors") != 0,
-        )
+    /// PLAYER_TRAIN from a player: for the simulation, and passed on at once to the players
+    /// near the train (TRAIN_MOTION). The time in it says when the train was there: the
+    /// others work out where it is now, however long the report took.
+    pub fn player_report(&mut self, player_id: u16, d: &Data, now: Instant) -> Vec<Out> {
+        let train_id = d.int("trainId") as u16;
+        if self.driver_of(train_id) != Some(player_id) {
+            return Vec::new();
+        }
+        let now = self.server_ms(now);
+        // the u32 in the report, nearest to now
+        let late = (now - d.int("time")) & 0xFFFF_FFFF;
+        let late = if late >= 0x8000_0000 { late - 0x1_0000_0000 } else { late };
+        // from the future or too old: the client does not know the server's clock (yet)
+        let time = if (0..=REPORT_LATE_MAX).contains(&late) { now - late } else { now };
+        if self.motions.get(&train_id).is_some_and(|m| time < m.time) {
+            return Vec::new(); // overtaken by a newer one
+        }
+        let (segment, distance, speed) = (d.int("segment"), d.num("distance"), d.num("speed").max(0.0));
+        self.traffic.player_report(train_id, player_id, segment, distance, speed, d.int("doors") != 0);
+        if !self.traffic.is_near_route(train_id, segment, distance) {
+            self.motions.remove(&train_id); // the others see it where the simulation has it
+            return Vec::new();
+        }
+        let accel = if speed > 0.0 { d.num("accel").clamp(-5.0, 5.0) } else { 0.0 };
+        self.motions.insert(train_id, Motion { time, segment, distance, speed, accel });
+        let to = self.relay.watchers(train_id, player_id, 1);
+        if to.is_empty() {
+            return Vec::new();
+        }
+        let data = Data::new()
+            .with("trainId", train_id)
+            .with("time", time & 0xFFFF_FFFF)
+            .with("segment", segment)
+            .with("distance", distance)
+            .with("speed", speed)
+            .with("accel", accel);
+        vec![Out { t: msg::TRAIN_MOTION, data, reliable: false, to: Some(to) }]
     }
 
     fn driver_of(&self, train_id: u16) -> Option<u16> {
@@ -220,11 +280,14 @@ impl World {
 
     pub fn clock_message(&self) -> Data {
         let c = self.clock();
+        // the world clock moves with the ticks: it was this late at the last one
+        let at = self.last.map_or(0, |t| self.server_ms(t));
         Data::new()
             .with("day", c.unix_day())
             .with("minute", c.minute_of_day())
             .with("timescale", c.timescale)
             .with("weather", self.weather)
+            .with("serverTime", at & 0xFFFF_FFFF)
     }
 
     /// Change the weather for everyone (clients fade over to it).
@@ -276,7 +339,7 @@ impl World {
             sim -= dt;
         }
         let mut out = self.drain_events();
-        out.extend(self.states(now));
+        out.extend(self.states(now, real));
         if self.next_clock.is_none_or(|t| now >= t) {
             self.next_clock = Some(now + std::time::Duration::from_secs_f64(CLOCK_INTERVAL));
             out.push(Out::unreliable(msg::WORLD_CLOCK, self.clock_message()));
@@ -288,16 +351,39 @@ impl World {
         Some(out)
     }
 
-    fn states(&self, now: Instant) -> Vec<Out> {
-        let states: Vec<Data> = self
-            .traffic
-            .snapshot()
-            .into_iter()
-            .map(|(id, seg, dist, speed, rear_leads)| {
-                Data::new().with("id", id).with("segment", seg).with("distance", dist).with("speed", speed).with("rearLeads", rear_leads as i64)
-            })
-            .collect();
-        let server_time = (now.saturating_duration_since(self.server_start).as_millis() as u64 & 0xFFFF_FFFF) as i64;
+    /// Every train's position. `real`: seconds since the last ones.
+    fn states(&mut self, now: Instant, real: f64) -> Vec<Out> {
+        let now_ms = self.server_ms(now);
+        let mut speeds = HashMap::new();
+        let mut states: Vec<Data> = Vec::new();
+        for (id, segment, distance, speed, rear_leads) in self.traffic.snapshot() {
+            let before = self.speeds.get(&id).copied().unwrap_or(speed);
+            speeds.insert(id, speed);
+            // a player's train: where its driver last said it was, not where the simulation is
+            let motion = self.motions.get(&id).filter(|m| now_ms - m.time <= REPORT_LATE_MAX).copied().unwrap_or(Motion {
+                time: now_ms,
+                segment,
+                distance,
+                speed,
+                accel: if speed > 0.0 && self.driver_of(id).is_none() {
+                    ((speed - before) / real).clamp(-ACCEL_MAX, ACCEL_MAX)
+                } else {
+                    0.0
+                },
+            });
+            states.push(
+                Data::new()
+                    .with("id", id)
+                    .with("segment", motion.segment)
+                    .with("distance", motion.distance)
+                    .with("speed", motion.speed)
+                    .with("rearLeads", rear_leads as i64)
+                    .with("accel", motion.accel)
+                    .with("age", (now_ms - motion.time).max(0)),
+            );
+        }
+        self.speeds = speeds;
+        let server_time = now_ms & 0xFFFF_FFFF;
         let mut out = Vec::new();
         let chunks: Vec<&[Data]> = if states.is_empty() { vec![&[]] } else { states.chunks(STATES_PER_MESSAGE).collect() };
         for chunk in chunks {

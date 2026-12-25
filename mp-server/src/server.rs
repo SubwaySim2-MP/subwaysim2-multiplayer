@@ -171,7 +171,7 @@ pub struct Server {
     web_map: Option<Message>,
     web_live: Option<(Instant, Message)>,
     running: bool,
-    /// PONG serverTime counts from here
+    /// PONG serverTime counts from here: the world's `server_start`
     start: Instant,
 }
 
@@ -403,7 +403,8 @@ impl Server {
             }
             msg::PLAYER_TRAIN => {
                 if let (Some(peer), Some(world)) = (self.peers.get(&addr), self.world.as_mut()) {
-                    world.player_report(peer.id, &data);
+                    let out = world.player_report(peer.id, &data, Instant::now());
+                    self.send_world(out);
                 }
             }
             msg::PLAYER_AVATAR => {
@@ -965,6 +966,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
     spawn_console(tx.clone());
     tokio::spawn(signals(tx.clone()));
 
+    let start = world.as_ref().map_or_else(Instant::now, World::server_start);
     let mut server = Server {
         cfg,
         udp,
@@ -983,7 +985,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         web_map: None,
         web_live: None,
         running: true,
-        start: Instant::now(),
+        start,
     };
     server.world_log();
     log(HELP);

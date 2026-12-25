@@ -27,6 +27,88 @@ local function nowMs()
 	return math.floor(MP_Net.now() * 1000) % 4294967296;
 end;
 
+---------------------------------------------------------------------------------------
+-- the server's clock
+--
+-- Positions come with the time they were true at, on the server's clock (serverTime, `time`).
+-- To know how long ago that was, every PONG gives a sample: the server's time in the middle
+-- of the round trip. The sample with the shortest round trip is the most exact one; the own
+-- idea of the clock moves towards it slowly, so that nothing on screen jumps with it.
+
+MP_Session.CLOCK_SAMPLES	= 16;		-- pings looked at (the last seconds: the PCs' clocks drift)
+MP_Session.CLOCK_SETTLE		= 8;		-- the first samples are taken over at once
+MP_Session.CLOCK_SLEW		= 20;		-- ms per second the own idea of the clock moves at most
+MP_Session.CLOCK_JUMP		= 250;		-- ms: further off, it is set at once
+MP_Session.MAX_AGE			= 1.5;		-- s: a time further back is not believed
+
+--- a - b of two u32 times in ms, -2^31..2^31 (they wrap after 49 days).
+local function timeDiff(a, b)
+	return (a - b + 2147483648) % 4294967296 - 2147483648;
+end;
+MP_Session.timeDiff = timeDiff;
+
+--- A PONG: when its ping was sent (own clock, ms, with fractions), and the server's time.
+function MP_Session:addClockSample(sentAt, serverTime)
+	local received = MP_Net.now() * 1000;
+	local rtt = math.max(received - sentAt, 0);
+	local offset = serverTime + 0.5 - (sentAt + rtt / 2);		-- serverTime is cut to whole ms
+	local clock = self.clock;
+	if clock == nil then
+		clock = { samples = {}, count = 0 };
+		self.clock = clock;
+	end;
+
+	local best = clock.best;
+	if best ~= nil and math.abs(offset - best.offset) > (rtt + best.rtt) / 2 + 50 then
+		-- can't both be right: one of the clocks was set, or stood still while the map loaded
+		clock.samples, clock.count = {}, 0;
+	end;
+	table.insert(clock.samples, { rtt = rtt, offset = offset });
+	if #clock.samples > MP_Session.CLOCK_SAMPLES then
+		table.remove(clock.samples, 1);
+	end;
+	clock.count = clock.count + 1;
+	best = nil;
+	for _, sample in ipairs(clock.samples) do
+		if best == nil or sample.rtt <= best.rtt then
+			best = sample;
+		end;
+	end;
+	clock.best = best;
+	if clock.offset == nil or clock.count <= MP_Session.CLOCK_SETTLE or math.abs(best.offset - clock.offset) > MP_Session.CLOCK_JUMP then
+		clock.offset = best.offset;
+	end;
+	return rtt;
+end;
+
+function MP_Session:updateClock(dt)
+	local clock = self.clock;
+	if clock ~= nil and clock.offset ~= nil then
+		local step = MP_Session.CLOCK_SLEW * dt;
+		clock.offset = clock.offset + math.max(-step, math.min(step, clock.best.offset - clock.offset));
+	end;
+end;
+
+--- The server's clock now, in ms (as serverTime), or nil while it isn't known.
+---@return number|nil
+function MP_Session:serverNow()
+	local clock = self.clock;
+	if clock == nil or clock.offset == nil then
+		return nil;
+	end;
+	return (MP_Net.now() * 1000 + clock.offset) % 4294967296;
+end;
+
+--- Seconds since a time on the server's clock; 0 while the clock isn't known, or for an
+--- impossible time.
+function MP_Session:ageOf(serverTime)
+	local serverNow = self:serverNow();
+	if serverNow == nil or serverTime == nil then
+		return 0;
+	end;
+	return math.max(0, math.min(MP_Session.MAX_AGE, timeDiff(serverNow, serverTime) / 1000));
+end;
+
 local function makeNonce()
 	return (math.random(1, 1073741823) + os.time() * 7919 + nowMs()) % 4294967296;
 end;
@@ -88,6 +170,7 @@ function MP_Session:join()
 	self.discoveryTimer	= 0;
 	self.server			= nil;
 	self.players		= {};
+	self.clock			= nil;
 	MP_Net:setHandler(self);
 
 	MP_Session.notify("Searching for servers (UDP port %d)...", MP_Config.PORT);
@@ -144,6 +227,8 @@ function MP_Session:onMessage(connection, msgType, data)
 			self.server.mapName		= data.mapName;
 			self.pingTimer			= 0;
 			self.pingSeq			= 0;
+			self.pings				= {};		-- seq -> own time it was sent (ms)
+			self.clock				= nil;
 			MP_Session.notify("Joined '%s' as player %d. Server map: %s, world time %s.",
 				data.serverName, data.playerId, data.mapName ~= "" and data.mapName or "-",
 				os.date("!%Y-%m-%d %H:%M:%S", data.worldTime));
@@ -160,10 +245,13 @@ function MP_Session:onMessage(connection, msgType, data)
 
 	elseif msgType == MP_Msg.PONG then
 		if fromServer then
-			local now = nowMs();
-			local rtt = (now - data.clientTime) % 4294967296;
-			self.server.rtt			= rtt;
-			self.server.clockOffset	= data.serverTime + rtt / 2 - now;	-- server clock - own clock, ms
+			local sentAt = self.pings ~= nil and self.pings[data.seq] or nil;
+			if sentAt ~= nil then		-- nil: a duplicate
+				self.pings[data.seq] = nil;
+				local rtt = self:addClockSample(sentAt, data.serverTime);
+				self.server.rtt			= math.max(1, math.floor(rtt + 0.5));		-- 0: not known
+				self.server.clockOffset	= self.clock.offset;		-- server clock - own clock, ms
+			end;
 		end;
 
 	elseif msgType == MP_Msg.LEAVE then
@@ -281,10 +369,13 @@ function MP_Session:update(dt)
 		end;
 
 	elseif self.state == "connected" then
+		self:updateClock(dt);
 		self.pingTimer = self.pingTimer - dt;
 		if self.pingTimer <= 0 then
-			self.pingTimer	= MP_Config.PING_INTERVAL;
+			self.pingTimer	= self.pingSeq < MP_Config.PING_FAST_COUNT and MP_Config.PING_FAST_INTERVAL or MP_Config.PING_INTERVAL;
 			self.pingSeq	= (self.pingSeq + 1) % 65536;
+			self.pings[self.pingSeq] = now * 1000;
+			self.pings[(self.pingSeq - 60) % 65536] = nil;		-- lost ones
 			MP_Net:send(self.server.connection, MP_Msg.PING, { seq = self.pingSeq, clientTime = nowMs(), rtt = self.server.rtt });
 		end;
 

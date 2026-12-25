@@ -9,6 +9,11 @@
 -- from the segment start, as in the map export). Showing the trains in the game
 -- (puppets) builds on this store.
 --
+-- Positions come with the server's time they were true at: `validAt` is that moment on the
+-- own clock (MP_Session:serverNow), so whoever shows the train knows how far it has got since,
+-- however long the message took. Trains other players drive near here also come in
+-- TRAIN_MOTION, sent on as soon as their driver reports.
+--
 --
 -- Author:	divadsn
 -- Date:	16/12/2026
@@ -19,7 +24,7 @@ MP_World = MP_World or {};
 
 function MP_World:reset()
 	self.clock		= nil;		-- { day, minute, timescale, weather, receivedAt }
-	self.trains		= {};		-- trainId -> { id, line, service, composition, length, hidden, load, doors, segment, distance, speed, updatedAt }
+	self.trains		= {};		-- trainId -> { id, line, service, composition, length, hidden, load, doors, segment, distance, speed, accel, updatedAt, validAt }
 								-- doors: "closed", "open" (stopped, doors released) or "closing"; load: percent of the seats
 	self.trainCount	= 0;
 	self.routes		= {};		-- "trainId:signal" -> { trainId, signal, route, target, receivedAt }: signal routes set by the server
@@ -90,22 +95,47 @@ function MP_World:getTimeText()
 		math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60);
 end;
 
+local LATE_MAX = 1000;		-- ms: a position older than the one known is dropped, unless the clock was set
+
+--- A train's position (an entry of TRAIN_STATES, or TRAIN_MOTION), true at `time` on the
+--- server's clock (ms).
+function MP_World:applyPosition(train, state, time)
+	if train.positionTime ~= nil then
+		local newer = MP_Session.timeDiff(time, train.positionTime);
+		if newer < 0 and newer > -LATE_MAX then
+			return;		-- overtaken on the way by a newer one
+		end;
+	end;
+	local now = MP_Net.now();
+	train.positionTime	= time;
+	train.segment		= state.segment;
+	train.distance		= state.distance;
+	train.speed			= state.speed;
+	train.accel			= state.accel;
+	train.updatedAt		= now;
+	train.validAt		= now - MP_Session:ageOf(time);
+end;
+
 function MP_World:onMessage(msgType, data)
 	if msgType == MP_Msg.WORLD_CLOCK then
-		self.clock = { day = data.day, minute = data.minute, timescale = data.timescale, weather = data.weather, receivedAt = MP_Net.now() };
+		self.clock = { day = data.day, minute = data.minute, timescale = data.timescale, weather = data.weather,
+					   receivedAt = MP_Net.now() - MP_Session:ageOf(data.serverTime) };
 		return true;
 
 	elseif msgType == MP_Msg.TRAIN_STATES then
-		local now = MP_Net.now();
 		for _, state in ipairs(data.trains) do
 			local train = self.trains[state.id];
 			if train ~= nil then
-				train.segment	= state.segment;
-				train.distance	= state.distance;
-				train.speed		= state.speed;
 				train.rearLeads	= state.rearLeads == 1;
-				train.updatedAt	= now;
+				self:applyPosition(train, state, (data.serverTime - state.age) % 4294967296);
 			end;
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_MOTION then
+		local train = self.trains[data.trainId];
+		if train ~= nil then
+			self:applyPosition(train, data, data.time);
 		end;
 		return true;
 

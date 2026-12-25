@@ -49,7 +49,7 @@ MP_Msg = {
 	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
 	HANDBACK		= 52,	-- client -> server: the AI may drive it again
 	TRAIN_CONTROL	= 53,	-- server -> clients: who drives a train (0: the AI)
-	PLAYER_TRAIN	= 54,	-- client -> server, 10 Hz: position of the train the player drives
+	PLAYER_TRAIN	= 54,	-- client -> server, unreliable, 20 Hz moving, 10 Hz standing: position of the train the player drives
 	PLAYER_DOORS	= 55,	-- client -> server, on change and 1 Hz: doors of the train the player drives
 	PLAYER_VEHICLE	= 56,	-- client -> server, on change: lights, cabs, announcements of the train the player drives
 	INTEREST		= 57,	-- client -> server, on change: how much of each player's train can be seen here
@@ -62,6 +62,7 @@ MP_Msg = {
 	TRAIN_STATES	= 41,	-- server -> clients, 5 Hz: positions of all trains (in chunks)
 	TRAIN_DOORS		= 42,	-- server -> clients, on change and 1 Hz: doors of a player's train
 	AVATARS			= 43,	-- server -> clients, 10 Hz: avatars of the players near
+	TRAIN_MOTION	= 44,	-- server -> clients near a player's train: its PLAYER_TRAIN, passed on at once
 	PLAYER_AVATAR	= 58,	-- client -> server, 10 Hz moving, 1 Hz still: where the player's avatar is
 };
 
@@ -98,7 +99,9 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.TAKEOVER_REPLY]	= { {"trainId", "u16"}, {"ok", "u8"}, {"reason", "str"} },
 	[MP_Msg.HANDBACK]		= { {"trainId", "u16"} },
 	[MP_Msg.TRAIN_CONTROL]	= { {"trainId", "u16"}, {"playerId", "u16"} },
-	[MP_Msg.PLAYER_TRAIN]	= { {"trainId", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"}, {"doors", "u8"} },
+	[MP_Msg.PLAYER_TRAIN]	= { {"trainId", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"}, {"doors", "u8"},
+								{"time", "u32"}, {"accel", "fix"} },	-- when it was there (the server's clock, ms: MP_Session:serverNow)
+	[MP_Msg.TRAIN_MOTION]	= { {"trainId", "u16"}, {"time", "u32"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"}, {"accel", "fix"} },
 	-- doors of a player's train (MP_Doors): `segment`/`distance` is the end the cars are
 	-- counted from; per car the unlocked sides (bit 0 left, bit 1 right, facing away from
 	-- that end) and per side a bit per door, front to back, set while it opens or is open
@@ -129,9 +132,10 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.PLAYER_IDLE]	= { {"trainId", "u16"}, {"seconds", "u16"} },
 	[MP_Msg.PLAYER_LOOK]	= { {"playerId", "u16"}, {"character", "str"} },
 	[MP_Msg.TRAIN_REMOVE]	= { {"trainId", "u16"}, {"reason", "u8"} },
-	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"} },
+	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"}, {"serverTime", "u32"} },
 	[MP_Msg.TRAIN_STATES]	= { {"serverTime", "u32"}, {"trains", "list", { {"id", "u16"}, {"segment", "u16"}, {"distance", "fix"}, {"speed", "fix"},
-								{"rearLeads", "u8"} } } },	-- 1: the end with the last car is in front (MP_Puppets:create)
+								{"rearLeads", "u8"},	-- 1: the end with the last car is in front (MP_Puppets:create)
+								{"accel", "fix"}, {"age", "u16"} } } },	-- age: how long before serverTime it was there (ms)
 };
 
 MP_Protocol.NAMES = {};
