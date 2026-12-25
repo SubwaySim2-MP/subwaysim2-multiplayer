@@ -416,6 +416,14 @@ def main():
             check(len(late) >= 18 and late[len(late) // 2] < 0.1, f"Bert's train moves on Anna's screen at once ({len(late)} of 20, "
                   f"typically {late[len(late) // 2] * 1000 if late else 0:.0f} ms old)")
             check(late and abs(a.ev("motions[#motions].distance") - (dist + 3.4 + 19 * 0.05)) < 0.01 and a.ev("motions[#motions].accel") == 0.5, "  all fields")
+            # the horn: two quick presses in one message stay two
+            b.ex("MP_Net:sendReliable(MP_Session.server.connection, MP_Msg.PLAYER_VEHICLE, { trainId = %d, level = 1, entries = { "
+                 "{ car = 1, key = 'horn', num = 1, text = '' }, { car = 1, key = 'horn', num = 0, text = '60' }, "
+                 "{ car = 1, key = 'horn', num = 1, text = '' }, { car = 1, key = 'horn', num = 0, text = '90' } } })" % granted)
+            horns = f"MP_World.trains[{granted}].horns"
+            check(H.run(clients, 3, lambda: a.ev(f"{horns} ~= nil and #{horns}[1].queue == 2"))
+                  and a.ev(f"{horns}[1].queue[1].length") == 0.06 and a.ev(f"{horns}[1].queue[2].length") == 0.09,
+                  "Bert's two quick presses of the horn are two for Anna")
             a.ex(interest % 2)
             check(H.run(clients, 3, lambda: a.ev(f"{vm}[2][1] ~= nil and {vm}[2][1]['kF1:i:reverser'] ~= nil")),
                   "  closer: the cabs too")

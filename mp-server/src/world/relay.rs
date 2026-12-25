@@ -89,15 +89,17 @@ impl Relay {
     }
 
     /// PLAYER_DOORS from `player_id` (`driver`: who drives that train): passed on to
-    /// everyone as TRAIN_DOORS. Older states (by `seq`) and reports from anyone else are
-    /// dropped.
+    /// everyone as TRAIN_DOORS, reliably when a door changed. Older states (by `seq`) and
+    /// reports from anyone else are dropped.
     pub fn doors(&mut self, driver: Option<u16>, player_id: u16, d: &Data) -> Vec<Out> {
         let train_id = d.int("trainId") as u16;
         if driver != Some(player_id) {
             return Vec::new();
         }
         let seq = d.int("seq") as u16;
+        let mut changed = true;
         if let Some(old) = self.doors.get(&train_id) {
+            changed = old.list("cars") != d.list("cars");
             let delta = seq.wrapping_sub(old.int("seq") as u16);
             if delta == 0 || delta >= 0x8000 {
                 return Vec::new(); // the same or an older state (reordered)
@@ -110,7 +112,7 @@ impl Relay {
             .with("distance", d.num("distance"))
             .with("cars", Val::List(d.list("cars").to_vec()));
         self.doors.insert(train_id, msg.clone());
-        vec![Out::unreliable(msg::TRAIN_DOORS, msg)]
+        vec![Out { t: msg::TRAIN_DOORS, data: msg, reliable: changed, to: None }]
     }
 
     /// PLAYER_VEHICLE from `player_id`: levels 1 and 2 are kept; passed on as TRAIN_VEHICLE
@@ -247,11 +249,14 @@ mod tests {
         let mut r = Relay::default();
         let out = r.doors(Some(5), 5, &doors(3, 5));
         assert_eq!(out.len(), 1);
-        assert!(out[0].to.is_none() && !out[0].reliable && out[0].t == msg::TRAIN_DOORS, "to everyone, unreliable");
+        assert!(out[0].to.is_none() && out[0].reliable && out[0].t == msg::TRAIN_DOORS, "a change: to everyone, reliable");
         assert_eq!(out[0].data.list("cars")[0].int("right"), 5);
-        assert!(r.doors(Some(5), 6, &doors(4, 1)).is_empty(), "someone else's report for that train is dropped");
+        let again = r.doors(Some(5), 5, &doors(4, 5));
+        assert!(again.len() == 1 && !again[0].reliable, "the same doors again: unreliable");
+        assert!(r.doors(Some(5), 5, &doors(5, 7))[0].reliable, "another change");
+        assert!(r.doors(Some(5), 6, &doors(6, 1)).is_empty(), "someone else's report for that train is dropped");
         assert!(r.doors(Some(5), 5, &doors(2, 1)).is_empty(), "an older one is dropped");
-        assert!(r.doors(Some(5), 5, &doors(3, 1)).is_empty(), "the same one is dropped");
+        assert!(r.doors(Some(5), 5, &doors(5, 1)).is_empty(), "the same one is dropped");
         assert!(r.doors(None, 5, &doors(9, 1)).is_empty(), "a train nobody drives: dropped");
         let mut wrap = Relay::default();
         wrap.doors(Some(5), 5, &doors(65535, 1));

@@ -18,8 +18,15 @@
 -- sees the train, never kept.
 --
 -- The driver's client compares the train with what it sent every REPORT_INTERVAL and
--- sends the changes (PLAYER_VEHICLE, reliable); gauges at most every GAUGE_INTERVAL and
--- when they moved more than GAUGE_STEP.
+-- sends the changes (PLAYER_VEHICLE, reliable): the outside and the cab in use; the other
+-- cabs and the gauges every GAUGE_INTERVAL, gauges when they moved more than GAUGE_STEP.
+-- The others show a change on their next frame.
+--
+-- The horn is an instrument: every press counts, and its length. The driver's client
+-- notes each one as the vehicle's own scripts sound the horn (hookHorn) and sends it in
+-- the same frame, the release with the length of the press. The others play the presses
+-- one after the other, each as long as it was (applyHorns), also when a hiccup of the
+-- network delivers several at once.
 --
 -- Entries are { car, key, num, text }: cars counted from the driver's composition front
 -- (the frame of MP_Doors, so a puppet spawned from the other end finds the same cars);
@@ -31,7 +38,7 @@
 --   t<end><n>, c<end><n>		tail lights, cab lights: dim value, 0 off
 --   x<n>					other exterior lights: dim value, 0 off
 --   il						passenger light switch (EInteriorLightState)
---   horn					1 while it sounds; sent and set at once, not on the intervals
+--   horn					1 pressed, 0 released: text = ms it was pressed ("": not known)
 --   d<n>					cab door: its step (doorStateIndex)
 --   pis					destination display: num = EDestinationDisplayData, text = line \n text
 --   k<end><n>:i:<name>		cab interactable: switch position, button down (1/0), lever value
@@ -40,7 +47,8 @@
 --   ann (level 3)			announcement: text = audio paths joined by |, num = 1 skip bell + 2 first in queue
 --
 -- On the puppets (AI-controlled, follow the server) the values are set as they are
--- missing, every APPLY_INTERVAL, so the game's own AI light handling cannot undo them.
+-- missing: changes on the next frame, and everything every APPLY_INTERVAL, so the game's own
+-- AI light handling cannot undo them.
 -- Its own announcements stay silent while another player drives. When the AI drives
 -- again the lights are the AI's again.
 --
@@ -55,14 +63,16 @@
 
 MP_Vehicle = MP_Vehicle or {};
 
-MP_Vehicle.REPORT_INTERVAL		= 0.2;		-- s between comparisons on the driver's side
-MP_Vehicle.GAUGE_INTERVAL		= 0.5;		-- s: gauges at most this often
+MP_Vehicle.REPORT_INTERVAL		= 0.05;		-- s between comparisons on the driver's side
+MP_Vehicle.GAUGE_INTERVAL		= 0.25;		-- s: gauges and the cabs not in use at most this often
 MP_Vehicle.GAUGE_STEP			= 0.01;		-- of the scale: smaller moves are not sent
 MP_Vehicle.APPLY_INTERVAL		= 0.2;		-- s between applying to puppets
 MP_Vehicle.INTEREST_INTERVAL	= 0.5;		-- s between interest checks
 MP_Vehicle.CAB_DISTANCE			= 40;		-- m from a car's middle: its cabs are seen
-MP_Vehicle.HORN_MIN				= 0.25;		-- s a horn is heard at least
-MP_Vehicle.HORN_LATE			= 2.0;		-- s after which a horn that is over is not sounded any more
+MP_Vehicle.HORN_MIN				= 0.08;		-- s a press of the horn is heard at least
+MP_Vehicle.HORN_GAP				= 0.04;		-- s between two presses at least, to hear two
+MP_Vehicle.HORN_LATE			= 2.0;		-- s after which a press that is over is not sounded any more
+MP_Vehicle.HORN_QUEUE			= 8;		-- presses waiting at most
 MP_Vehicle.CHUNK_BYTES			= 900;		-- entries per message at most this big
 MP_Vehicle.EVENT_TIMEOUT		= 5.0;		-- s an event waits for the puppet
 MP_Vehicle.MAX_TEXT				= 1000;
@@ -131,8 +141,33 @@ local function hornOf(vehicle)
 	return audio ~= nil and audio.audioHorn ~= nil and audio.audioHorn[1] or nil, audio;
 end;
 
-local function hornSounds(horn)
+--- Is it pressed? (isActive stays true while the sound fades after the release.)
+local function hornSounds(horn, audio)
+	if audio ~= nil and audio.isHornPressed ~= nil then
+		return audio.isHornPressed == true;		-- the DT4's own component (DT4_AudioComponent)
+	end;
 	return horn.isActive == true and not horn.wasReleased;
+end;
+
+--- Notes every press and release of a car's horn from now on: the vehicle's scripts call
+--- setHornState of its component. Looking at the horn once a frame would miss a press that
+--- starts and ends in between.
+local function hookHorn(audio)
+	local state = rawget(audio, "mpHorn");
+	if state == nil then
+		state = { edges = {}, pressed = false };
+		local original = audio.setHornState;
+		rawset(audio, "mpHorn", state);
+		rawset(audio, "setHornState", function(component, isActive, ...)
+			local pressed = isActive == true;
+			if state.owner ~= nil and state.owner == MP_Takeover.driving and pressed ~= state.pressed then
+				state.pressed = pressed;
+				table.insert(state.edges, { pressed = pressed, at = now() });
+			end;
+			return original(component, isActive, ...);
+		end);
+	end;
+	return state;
 end;
 
 local function hasBody(vehicle)
@@ -282,9 +317,9 @@ local function walkExterior(car, visit)
 			function(v) if v > 0 then lm:setInteriorLightState(v); end; end);
 	end;
 
-	local horn = hornOf(vehicle);
+	local horn, audio = hornOf(vehicle);
 	if horn ~= nil then
-		visit("horn", function() return hornSounds(horn) and 1 or 0; end, nil, "horn");		-- set by applyHorns
+		visit("horn", function() return hornSounds(horn, audio) and 1 or 0; end, nil, "horn");		-- see watchHorn, applyHorns
 	end;
 
 	local doorManager = component(vehicle, DoorManager);
@@ -310,77 +345,80 @@ local function walkExterior(car, visit)
 	end;
 end;
 
-local function walkCabs(car, visit)
+--- wanted (optional): only the cabs for which it returns true.
+local function walkCabs(car, visit, wanted)
 	local name = namer(car.o);
 	for _, cab in ipairs(car.vehicle.cabs or {}) do
 		local prefix = name("k", cab.cabOrientation);
-		for itemName, item in pairs(cab.interactables or {}) do
-			if type(itemName) == "string" then
-				local key = prefix .. ":i:" .. itemName;
-				if isA(item, InteractableSwitch) then
-					visit(key,
-						function() return tonumber(item.positionCurrent) or 1; end,
-						function(v)
-							item:setPosition(math.floor(v + 0.5), true, true);
-							item:updatePose(nil);
-						end);
-				elseif isA(item, InteractableButton) then
-					visit(key,
-						function() return item.isButtonDown and 1 or 0; end,
-						function(v)
-							item.isButtonDown = v > 0.5;
-							if not item._isStaticMesh and item.posePressed ~= nil and item.poseReleased ~= nil then
-								item.poseCurrent = item.isButtonDown and item.posePressed or item.poseReleased;
-								AnimInstance.setBoneTransform(item.animInstance, item.boneName, item.poseCurrent);
-							end;
-						end);
-					if item.lightMaterial ~= nil then
-						visit(prefix .. ":e:" .. itemName,
-							function()
-								if item.mpEmissive ~= nil then
-									return item.mpEmissive;		-- a puppet: what was set
-								end;
-								local ok, value = pcall(item.getEmissiveState);
-								if type(value) == "boolean" then
-									value = value and 1 or 0;
-								end;
-								return ok and tonumber(value) or 0;
-							end,
+		if wanted == nil or wanted(cab) then
+			for itemName, item in pairs(cab.interactables or {}) do
+				if type(itemName) == "string" then
+					local key = prefix .. ":i:" .. itemName;
+					if isA(item, InteractableSwitch) then
+						visit(key,
+							function() return tonumber(item.positionCurrent) or 1; end,
 							function(v)
-								item.mpEmissive = v;
-								Utils.setMaterialParameterNumber(item.lightMaterial, item.materialParameterSlots, v);
+								item:setPosition(math.floor(v + 0.5), true, true);
+								item:updatePose(nil);
+							end);
+					elseif isA(item, InteractableButton) then
+						visit(key,
+							function() return item.isButtonDown and 1 or 0; end,
+							function(v)
+								item.isButtonDown = v > 0.5;
+								if not item._isStaticMesh and item.posePressed ~= nil and item.poseReleased ~= nil then
+									item.poseCurrent = item.isButtonDown and item.posePressed or item.poseReleased;
+									AnimInstance.setBoneTransform(item.animInstance, item.boneName, item.poseCurrent);
+								end;
+							end);
+						if item.lightMaterial ~= nil then
+							visit(prefix .. ":e:" .. itemName,
+								function()
+									if item.mpEmissive ~= nil then
+										return item.mpEmissive;		-- a puppet: what was set
+									end;
+									local ok, value = pcall(item.getEmissiveState);
+									if type(value) == "boolean" then
+										value = value and 1 or 0;
+									end;
+									return ok and tonumber(value) or 0;
+								end,
+								function(v)
+									item.mpEmissive = v;
+									Utils.setMaterialParameterNumber(item.lightMaterial, item.materialParameterSlots, v);
+								end);
+						end;
+					elseif isA(item, AnalogInputDevice) then
+						visit(key,
+							function() return tonumber(item.valueCurrent) or 0; end,
+							function(v)
+								item.valueCurrent	= v;
+								item.valueVisual	= v;
+								item:updatePose(nil);
 							end);
 					end;
-				elseif isA(item, AnalogInputDevice) then
-					visit(key,
-						function() return tonumber(item.valueCurrent) or 0; end,
-						function(v)
-							item.valueCurrent	= v;
-							item.valueVisual	= v;
-							item:updatePose(nil);
-						end);
 				end;
 			end;
-		end;
-		for path, gauge in pairs(gaugesOf(cab)) do
-			visit(prefix .. ":g:" .. path,
-				function() return tonumber(gauge._valueLast) or 0; end,
-				function(v)
-					gauge.mpMirror = v;
-					if now() - (gauge.mpUpdatedAt or 0) > 0.5 then
-						snapGauge(gauge, v);	-- the cab does not update its gauges now
-					end;
-				end,
-				"gauge");
+			for path, gauge in pairs(gaugesOf(cab)) do
+				visit(prefix .. ":g:" .. path,
+					function() return tonumber(gauge._valueLast) or 0; end,
+					function(v)
+						gauge.mpMirror = v;
+						if now() - (gauge.mpUpdatedAt or 0) > 0.5 then
+							snapGauge(gauge, v);	-- the cab does not update its gauges now
+						end;
+					end,
+					"gauge");
+			end;
 		end;
 	end;
 end;
 
-function MP_Vehicle.walk(car, level, visit)
+function MP_Vehicle.walk(car, level, visit, wantedCab)
 	if level == MP_Vehicle.LEVEL_EXTERIOR then
 		walkExterior(car, visit);
 	elseif level == MP_Vehicle.LEVEL_CAB then
-		walkCabs(car, visit);
+		walkCabs(car, visit, wantedCab);
 	end;
 end;
 
@@ -413,18 +451,28 @@ end;
 -- the driver's side
 
 --- What changed since the last report, per level: { [level] = { entries } }.
-function MP_Vehicle.capture(driving, withGauges)
+---@param everything boolean also the gauges and the cabs nobody uses
+function MP_Vehicle.capture(driving, everything)
 	local sent = driving.vehicleSent;
 	if sent == nil then
 		sent = { {}, {} };
 		driving.vehicleSent = sent;
+		everything = true;
+	end;
+	local wantedCab = nil;
+	if not everything then
+		local active = driving.composition.getActiveCab ~= nil and driving.composition:getActiveCab() or nil;
+		wantedCab = function(cab)
+			return cab == active or cab.currentUser ~= nil;
+		end;
 	end;
 	local changes = {};
 	for _, level in ipairs(LEVELS) do
 		local changed = {};
 		for i, car in ipairs(MP_Vehicle.cars(driving.composition, 1)) do
 			MP_Vehicle.walk(car, level, function(key, get, set, kind)
-				if kind == "gauge" and not withGauges then
+				if kind == "gauge" and not everything
+					or kind == "horn" and sent[level][i .. "|" .. key] ~= nil then		-- from then on watchHorn
 					return;
 				end;
 				local ok, num, text = pcall(get);
@@ -439,29 +487,36 @@ function MP_Vehicle.capture(driving, withGauges)
 					sent[level][id] = { num = num, text = text };
 					table.insert(changed, { car = i, key = key, num = num, text = text });
 				end;
-			end);
+			end, wantedCab);
 		end;
 		changes[level] = changed;
 	end;
 	return changes;
 end;
 
---- Every frame: the horn of the train the player drives goes out the moment it starts or
---- stops, however short it is.
+--- Every frame: each press and release of the horns of the train the player drives since
+--- the last one, in order. The first report says whether one is pressed at the start.
 function MP_Vehicle.watchHorn(driving, send)
-	local sent = driving.vehicleSent;
-	if sent == nil then
-		return;		-- the first report sends everything
-	end;
 	local entries = {};
 	for i, car in ipairs(MP_Vehicle.cars(driving.composition, 1)) do
-		local horn = hornOf(car.vehicle);
+		local horn, audio = hornOf(car.vehicle);
 		if horn ~= nil then
-			local num = hornSounds(horn) and 1 or 0;
-			local old = sent[MP_Vehicle.LEVEL_EXTERIOR][i .. "|horn"];
-			if num ~= (old ~= nil and old.num or 0) then
-				sent[MP_Vehicle.LEVEL_EXTERIOR][i .. "|horn"] = { num = num, text = "" };
-				table.insert(entries, { car = i, key = "horn", num = num, text = "" });
+			local state = hookHorn(audio);
+			if state.owner ~= driving then
+				state.owner, state.edges, state.pressedAt = driving, {}, nil;
+				state.pressed = hornSounds(horn, audio);
+			end;
+			if #state.edges > 0 then
+				for _, edge in ipairs(state.edges) do
+					local text = "";
+					if edge.pressed then
+						state.pressedAt = edge.at;
+					elseif state.pressedAt ~= nil then
+						text = tostring(math.floor((edge.at - state.pressedAt) * 1000 + 0.5));
+					end;
+					table.insert(entries, { car = i, key = "horn", num = edge.pressed and 1 or 0, text = text });
+				end;
+				state.edges = {};
 			end;
 		end;
 	end;
@@ -480,12 +535,12 @@ function MP_Vehicle.report(driving, send)
 		return;
 	end;
 	driving.vehicleNext = time + MP_Vehicle.REPORT_INTERVAL;
-	local withGauges = time >= (driving.gaugesNext or 0);
-	if withGauges then
+	local everything = time >= (driving.gaugesNext or 0);
+	if everything then
 		driving.gaugesNext = time + MP_Vehicle.GAUGE_INTERVAL;
 	end;
 
-	local changes = MP_Vehicle.capture(driving, withGauges);
+	local changes = MP_Vehicle.capture(driving, everything);
 	changes[MP_Vehicle.LEVEL_EVENT] = driving.vehicleEvents or {};
 	driving.vehicleEvents = nil;
 	for level = 1, 3 do
@@ -570,6 +625,32 @@ end;
 ---------------------------------------------------------------------------------------
 -- everybody else
 
+--- The driver pressed or released the horn of a car: another press to play, or the end of
+--- the last one.
+local function receiveHorn(train, e)
+	train.horns = train.horns or {};
+	local horn = train.horns[e.car];
+	if horn == nil then
+		horn = { queue = {} };
+		train.horns[e.car] = horn;
+	end;
+	local last = horn.last;		-- the newest press, waiting or playing
+	if e.num > 0 then
+		if last == nil or last.length ~= nil then
+			last = { at = now() };
+			horn.last = last;
+			table.insert(horn.queue, last);
+			if #horn.queue > MP_Vehicle.HORN_QUEUE then
+				table.remove(horn.queue, 1);
+			end;
+		end;
+	elseif last ~= nil and last.length == nil then
+		local ms = tonumber(e.text);
+		last.length = ms ~= nil and math.max(ms, 0) / 1000 or now() - last.at;
+		last.over = now();
+	end;
+end;
+
 --- TRAIN_VEHICLE: keeps the driver's values of a train another player drives.
 function MP_Vehicle.receive(train, data, myId)
 	if train == nil or train.driverId == nil or train.driverId == myId then
@@ -600,19 +681,18 @@ function MP_Vehicle.receive(train, data, myId)
 		end;
 		car[e.key] = { num = e.num, text = e.text or "" };
 		if e.key == "horn" then
-			train.horns = train.horns or {};
-			local horn = train.horns[e.car] or { heard = true };
-			train.horns[e.car] = horn;
-			horn.on = e.num > 0;
-			if horn.on then
-				horn.heard, horn.receivedAt = false, now();
-			end;
+			receiveHorn(train, e);
+		else
+			-- set on the next frame (updateNoPause)
+			train.vehicleChanged = train.vehicleChanged or { {}, {} };
+			train.vehicleChanged[level][e.car] = true;
 		end;
 	end;
 end;
 
---- Every frame: sounds the horns of a train another player drives as that player does. One
---- that was over before this frame is still heard for HORN_MIN.
+--- Every frame: sounds the horns of a train another player drives as that player does, press
+--- by press, each as long as it was. When the next one waits already, a press is cut short:
+--- the presses don't fall behind.
 function MP_Vehicle.applyHorns(controller, train, f)
 	local cars = MP_Vehicle.cars(controller.trainComposition, f);
 	local time = now();
@@ -623,19 +703,25 @@ function MP_Vehicle.applyHorns(controller, train, f)
 			horn, audio = hornOf(car.vehicle);
 		end;
 		if horn ~= nil then
-			if not state.heard and not state.on and time - state.receivedAt > MP_Vehicle.HORN_LATE then
-				state.heard = true;		-- long over
+			local playing = state.playing;
+			if playing ~= nil and playing.length ~= nil then
+				local length = #state.queue > 0 and MP_Vehicle.HORN_MIN or math.max(playing.length, MP_Vehicle.HORN_MIN);
+				if time - state.startedAt >= length - 0.001 then
+					playing, state.playing, state.endedAt = nil, nil, time;
+				end;
+			elseif playing == nil and time - (state.endedAt or -1000) >= MP_Vehicle.HORN_GAP then
+				while #state.queue > 0 and playing == nil do
+					playing = table.remove(state.queue, 1);
+					if playing.over ~= nil and time - playing.over > MP_Vehicle.HORN_LATE then
+						playing = nil;		-- long over
+					end;
+				end;
+				state.playing, state.startedAt = playing, time;
 			end;
-			local want = state.on or not state.heard or time - (state.startedAt or -1000) < MP_Vehicle.HORN_MIN;
-			if want ~= hornSounds(horn) then
+			local want = playing ~= nil;
+			if want ~= hornSounds(horn, audio) then
 				audio:setHornState(want);
 				MP_Vehicle.stats.applied = MP_Vehicle.stats.applied + 1;
-				if want then
-					state.startedAt = time;
-				end;
-			end;
-			if want then
-				state.heard = true;
 			end;
 		end;
 	end;
@@ -666,7 +752,8 @@ local function playEvents(composition, cars, train)
 end;
 
 --- Sets the driver's values on a puppet where they differ.
-function MP_Vehicle.apply(controller, train, f)
+---@param changed table|nil { [level] = { [car] = true } }: only these; nil: all
+function MP_Vehicle.apply(controller, train, f, changed)
 	local composition = controller.trainComposition;
 	local cars = MP_Vehicle.cars(composition, f);
 	local mirror = train.vehicleMirror;
@@ -676,7 +763,7 @@ function MP_Vehicle.apply(controller, train, f)
 		for _, level in ipairs(LEVELS) do
 			for i, car in ipairs(cars) do
 				local want = mirror[level][i];
-				if want ~= nil and hasBody(car.vehicle) then
+				if want ~= nil and (changed == nil or changed[level][i]) and hasBody(car.vehicle) then
 					MP_Vehicle.walk(car, level, function(key, get, set, kind)
 						local w = want[key];
 						if w == nil or kind == "horn" then
@@ -713,7 +800,7 @@ function MP_Vehicle.restore(controller)
 			pcall(lm._updateHeadTailLights, lm, true);
 		end;
 		local horn, audio = hornOf(vehicle);
-		if horn ~= nil and hornSounds(horn) then
+		if horn ~= nil and hornSounds(horn, audio) then
 			pcall(audio.setHornState, audio, false);
 		end;
 		for _, cab in ipairs(vehicle.cabs or {}) do
@@ -799,7 +886,8 @@ function MP_Vehicle:updateInterest(connection)
 	end;
 end;
 
-function MP_Vehicle:applyAll()
+---@param onlyChanges boolean|nil what came in since the last time; nil: everything
+function MP_Vehicle:applyAll(onlyChanges)
 	local me = myPlayerId();
 	for id, puppet in pairs(MP_Puppets.puppets) do
 		local controller = puppet.controller;
@@ -807,10 +895,13 @@ function MP_Vehicle:applyAll()
 		if puppet.driven or controller == nil or puppet.composition.killPending then
 			-- the player here drives it, or it is going
 		elseif train ~= nil and train.driverId ~= nil and train.driverId ~= me then
-			if train.vehicleMirror ~= nil or train.vehicleEvents ~= nil then
+			local changed = train.vehicleChanged;
+			local wanted = train.vehicleMirror ~= nil and (not onlyChanges or changed ~= nil) or train.vehicleEvents ~= nil;
+			if wanted then
 				local f = MP_Doors.frameFor(controller, train);
 				if f ~= nil then
-					local ok, err = pcall(self.apply, controller, train, f);
+					train.vehicleChanged = nil;
+					local ok, err = pcall(self.apply, controller, train, f, onlyChanges and (changed or { {}, {} }) or nil);
 					if not ok and not train.vehicleWarned then
 						train.vehicleWarned = true;
 						log("Train %d: cannot apply the driver's train: %s", id, tostring(err));
@@ -862,6 +953,8 @@ function MP_Vehicle:updateNoPause(dt)
 	if self.applyTimer <= 0 then
 		self.applyTimer = self.APPLY_INTERVAL;
 		self:applyAll();
+	else
+		self:applyAll(true);
 	end;
 end;
 

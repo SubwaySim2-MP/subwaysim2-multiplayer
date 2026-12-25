@@ -50,7 +50,7 @@ MP_Msg = {
 	HANDBACK		= 52,	-- client -> server: the AI may drive it again
 	TRAIN_CONTROL	= 53,	-- server -> clients: who drives a train (0: the AI)
 	PLAYER_TRAIN	= 54,	-- client -> server, unreliable, 20 Hz moving, 10 Hz standing: position of the train the player drives
-	PLAYER_DOORS	= 55,	-- client -> server, on change and 1 Hz: doors of the train the player drives
+	PLAYER_DOORS	= 55,	-- client -> server, on change (reliable) and 1 Hz (not): doors of the train the player drives
 	PLAYER_VEHICLE	= 56,	-- client -> server, on change: lights, cabs, announcements of the train the player drives
 	INTEREST		= 57,	-- client -> server, on change: how much of each player's train can be seen here
 	PLAYER_LOOK		= 59,	-- both directions: a player's character (client: playerId 0; server: whose)
@@ -60,7 +60,7 @@ MP_Msg = {
 	-- unreliable, frequent
 	WORLD_CLOCK		= 40,	-- server -> clients, 1 Hz: date, time of day, time scale, weather preset
 	TRAIN_STATES	= 41,	-- server -> clients, 5 Hz: positions of all trains (in chunks)
-	TRAIN_DOORS		= 42,	-- server -> clients, on change and 1 Hz: doors of a player's train
+	TRAIN_DOORS		= 42,	-- server -> clients, on change (reliable) and 1 Hz (not): doors of a player's train
 	AVATARS			= 43,	-- server -> clients, 10 Hz: avatars of the players near
 	TRAIN_MOTION	= 44,	-- server -> clients near a player's train: its PLAYER_TRAIN, passed on at once
 	PLAYER_AVATAR	= 58,	-- client -> server, 10 Hz moving, 1 Hz still: where the player's avatar is

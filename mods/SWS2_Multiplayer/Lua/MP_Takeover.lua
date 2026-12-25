@@ -47,7 +47,7 @@
 MP_Takeover = MP_Takeover or {};
 
 local REPORT_INTERVAL	= 0.05;		-- s between position reports of a moving train
-local STILL_INTERVAL	= 0.1;		-- s: of a standing one
+local STILL_INTERVAL	= 0.1;		-- s: of a standing one, and between looks at its doors
 local ACCEL_LIMIT		= 4.0;		-- m/s2: more is no driving (a collision, put back)
 local REQUEST_TIMEOUT	= 5.0;		-- s waiting for the server's answer
 local RED_DISTANCE		= 10.0;		-- m before the red signal a train that passed it is put back (the server allows 50)
@@ -741,10 +741,24 @@ function MP_Takeover:report()
 		accel		= acceleration(driving, speed),
 	};
 	MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, driving.lastReport);
+end;
+
+--- What others see of the train besides its position. Every change is sent at once.
+function MP_Takeover:reportDetails(dt)
+	local driving = self.driving;
 	-- which doors: sides unlocked, single doors open (others see them on their puppets)
-	local ok, err = pcall(MP_Doors.report, driving, function(data)
-		MP_Net:send(connection(), MP_Msg.PLAYER_DOORS, data);
-	end);
+	driving.doorsTimer = (driving.doorsTimer or 0) - dt;
+	local ok, err = true, nil;
+	if driving.doorsTimer <= 0 then
+		driving.doorsTimer = STILL_INTERVAL;
+		ok, err = pcall(MP_Doors.report, driving, function(data, changed)
+			if changed then
+				MP_Net:sendReliable(connection(), MP_Msg.PLAYER_DOORS, data);
+			else
+				MP_Net:send(connection(), MP_Msg.PLAYER_DOORS, data);
+			end;
+		end);
+	end;
 	if not ok and not driving.doorsWarned then
 		driving.doorsWarned = true;
 		log("Error reporting the train's doors: %s", tostring(err));
@@ -817,6 +831,10 @@ function MP_Takeover:updateNoPause(dt)
 	if not ok and not driving.vehicleWarned then
 		driving.vehicleWarned = true;
 		log("Error reporting the train's horn: %s", tostring(err));
+	end;
+
+	if not passedRed then
+		self:reportDetails(dt);
 	end;
 
 	driving.reportTimer = driving.reportTimer - dt;

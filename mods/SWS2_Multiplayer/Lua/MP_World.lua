@@ -231,6 +231,7 @@ function MP_World:onReliableMessage(msgType, data)
 				train.doorMirror = nil;		-- the new driver's doors come with its own numbers
 				train.vehicleMirror = nil;	-- as do its lights and cabs (MP_Vehicle)
 				train.vehicleEvents = nil;
+				train.vehicleChanged = nil;
 				train.horns = nil;
 			end;
 			train.driverId = driverId;
@@ -240,6 +241,9 @@ function MP_World:onReliableMessage(msgType, data)
 	elseif msgType == MP_Msg.PLAYER_LOOK then
 		MP_Avatars:receiveLook(data);
 		return true;
+
+	elseif msgType == MP_Msg.TRAIN_DOORS then
+		return self:onMessage(msgType, data);		-- a change; the repeats are unreliable
 
 	elseif msgType == MP_Msg.TRAIN_VEHICLE then
 		MP_Vehicle.receive(self.trains[data.trainId], data, MP_Session.server ~= nil and MP_Session.server.playerId or nil);

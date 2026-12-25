@@ -472,13 +472,16 @@ impl Server {
                     self.avatars.report(peer.id, &data);
                 }
             }
-            msg::PLAYER_DOORS => {
-                if let (Some(peer), Some(world)) = (self.peers.get(&addr), self.world.as_mut()) {
-                    let out = world.player_doors(peer.id, &data);
-                    self.send_world(out);
-                }
-            }
+            msg::PLAYER_DOORS => self.on_player_doors(addr, &data),
             _ => {}
+        }
+    }
+
+    /// Changes come reliably, repeats don't.
+    fn on_player_doors(&mut self, addr: PeerAddr, data: &Data) {
+        if let (Some(peer), Some(world)) = (self.peers.get(&addr), self.world.as_mut()) {
+            let out = world.player_doors(peer.id, data);
+            self.send_world(out);
         }
     }
 
@@ -615,6 +618,7 @@ impl Server {
                     format!("{pname} may not take over train {train_id}: {reason}")
                 });
             }
+            msg::PLAYER_DOORS => self.on_player_doors(addr, &data),
             msg::PLAYER_VEHICLE => {
                 if let Some(w) = self.world.as_mut() {
                     let out = w.player_vehicle(pid, &data);

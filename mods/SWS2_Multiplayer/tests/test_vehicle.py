@@ -219,10 +219,17 @@ end
 -- the driver's cab (east end of car 1) and its things
 function driverCab() local v = car(A, 1) for _, cab in ipairs(v.cabs) do if cab.cabOrientation * v.facing > 0 then return cab end end end
 
+function A:getActiveCab() return driverCab() end
+
 sent = {}
 driving = { trainId = 7, composition = A }
 MP_Takeover = { driving = driving }
-function report() MP_Vehicle.report(driving, function(d) table.insert(sent, d) end) end
+-- as MP_Takeover: the horn every frame, then what changed
+function report()
+  local function send(d) table.insert(sent, d) end
+  MP_Vehicle.watchHorn(driving, send)
+  MP_Vehicle.report(driving, send)
+end
 
 train = { id = 7, driverId = 5, speed = 0, doorMirror = { segment = 1, distance = 460, receivedAt = 0 } }
 MP_World = { trains = { [7] = train } }
@@ -401,47 +408,144 @@ def main():
     check(len(got) == 1 and got[0]["entries"][0]["key"].endswith(":g:agSpeed"), "a gauge that moved: sent, alone")
     lua.execute("car(A, 1).components[HK_AudioComponent]:setHornState(false)")
     step()
+    step(0.5)
     same("horn off", True)
 
-    print("== a short press of the horn, between two reports")
+    print("== the horn: every press counts")
     lua.execute('''hornLog = {}
-      local audio = car(B, 1).components[HK_AudioComponent]
-      audio.setHornState = function(self, on) table.insert(hornLog, { on = on, at = clock }); return AudioManager.setHornState(self, on) end
-      function frame() MP_Vehicle.watchHorn(driving, function(d) table.insert(sent, d) end) end''')
+      -- a horn as the DT4's: its component notes the press itself, the sound fades on after it
+      DT4_AudioComponent = Class("DT4_AudioComponent", AudioManager)
+      function DT4_AudioComponent:setHornState(on)
+        if on == self.isHornPressed then return end
+        self.isHornPressed = on; self.audioHorn[1].isActive = true
+      end
+      function logHorn(audio)
+        audio.setHornState = function(self, on) table.insert(hornLog, { on = on, at = clock }); return getmetatable(self).__index.setHornState(self, on) end
+      end
+      logHorn(car(B, 1).components[HK_AudioComponent])
+      function press(on) car(A, 1).components[HK_AudioComponent]:setHornState(on) end''')
 
-    def frames(n, state=None):
-        for _ in range(n):
-            g.clock += 1 / 60
-            if state is not None:
-                lua.execute(f"car(A, 1).components[HK_AudioComponent]:setHornState({state})")
-            before = len(g.sent)
-            g.frame()
-            for i in range(before + 1, len(g.sent) + 1):
-                d = g.sent[i]
-                w.player_vehicle(5, wire(P.Msg.PLAYER_VEHICLE, {"trainId": d.trainId, "level": d.level, "entries": to_py(d.entries)}))
-
-    frames(3, "true")
-    frames(3, "false")
-    got = to_player9()          # both arrive in the same frame
-    check([(e["key"], e["num"]) for m in got for e in m["entries"]] == [("horn", 1), ("horn", 0)], "start and end are sent at once")
-    for _ in range(40):
-        frames(1, "false")
+    def frame(*presses, deliver=True):
+        """One frame at 60 fps: the driver's horn calls, sent; what arrived is played by player 9."""
+        g.clock += 1 / 60
+        for on in presses:
+            g.press(on)
+        before = len(g.sent)
+        g.report()
+        for i in range(before + 1, len(g.sent) + 1):
+            d = g.sent[i]
+            w.player_vehicle(5, wire(P.Msg.PLAYER_VEHICLE, {"trainId": d.trainId, "level": d.level, "entries": to_py(d.entries)}))
+        got = to_player9() if deliver else []
         g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
-    horn_log = [(h.on, h.at) for h in g.hornLog.values()]
-    check([h[0] for h in horn_log] == [True, False] and 0.24 < horn_log[1][1] - horn_log[0][1] < 0.3,
-          "the others hear it all the same, for a moment")
-    lua.execute("hornLog = {}")
-    frames(60, "true")
-    to_player9()
-    g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
-    g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
-    check([h.on for h in g.hornLog.values()] == [True], "held: started once")
-    lua.execute("car(B, 1).components[HK_AudioComponent].setHornState = nil")
-    frames(1, "false")
-    to_player9()
-    g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
+        return [(e["key"], e["num"], e["text"]) for m in got for e in m["entries"] if e["key"] == "horn"]
+
+    def heard():
+        """[(length, pause before it)] of the presses player 9 heard, in ms"""
+        log = [(h.on, h.at) for h in g.hornLog.values()]
+        lua.execute("hornLog = {}")
+        check([on for on, _ in log] == [True, False] * (len(log) // 2), "the horn starts and stops in turns")
+        out, end = [], None
+        for (_, start), (_, stop) in zip(log[::2], log[1::2]):
+            out.append((round((stop - start) * 1000), None if end is None else round((start - end) * 1000)))
+            end = stop
+        return out
+
+    def horn_tests(kind):
+        for _ in range(5):
+            frame()
+        got = frame(True)
+        check(got == [("horn", 1, "")] and [h.on for h in g.hornLog.values()] == [True],
+              f"{kind}: heard in the frame it is pressed ({got}, {[h.on for h in g.hornLog.values()]})")
+        for _ in range(5):
+            frame(True)
+        got = frame(False)
+        check(got == [("horn", 0, "100")], f"{kind}: the release says how long it was ({got})")
+        for _ in range(20):
+            frame(False)
+        check(heard() == [(100, None)], f"{kind}: as long as it was")
+
+        # quick single presses: 50 ms down, 67 ms up
+        for _ in range(6):
+            for on in (True, True, True, False, False, False, False):
+                frame(on)
+        for _ in range(20):
+            frame()
+        h = heard()
+        check(len(h) == 6 and all(80 <= length <= 100 for length, _ in h) and all(16 <= pause for _, pause in h[1:]), f"{kind}: six quick presses are six ({h})")
+
+        # the network hangs, all of them arrive at once
+        for i in range(4 * 9):
+            frame(i % 9 < 3, deliver=False)
+        for _ in range(60):
+            frame()
+        h = heard()
+        check(len(h) == 4 and all(length >= 80 for length, _ in h) and all(pause >= 40 for _, pause in h[1:]), f"{kind}: four presses that arrive together are four ({h})")
+
+        # a tap within one frame, and a tap and the next press within one
+        frame(True, False)
+        for _ in range(20):
+            frame()
+        frame(True, False, True)
+        for _ in range(29):
+            frame()
+        frame(False)
+        for _ in range(20):
+            frame()
+        h = heard()
+        check(len(h) == 3 and h[0][0] >= 80 and h[2][0] >= 400, f"{kind}: a tap shorter than a frame is heard ({h})")
+
+        # held for long
+        for _ in range(60):
+            frame(True)
+        check([h.on for h in g.hornLog.values()] == [True], f"{kind}: held: started once")
+        lua.execute("car(B, 1).components[HK_AudioComponent].audioHorn[1].isActive = false; car(B, 1).components[HK_AudioComponent].isHornPressed = car(B, 1).components[HK_AudioComponent].isHornPressed ~= nil and false or nil")
+        frame(True)
+        check([h.on for h in g.hornLog.values()] == [True, True], f"{kind}: a car whose body is built meanwhile sounds it too")
+        frame(False)
+        for _ in range(5):
+            frame()
+        check(g.hornLog[3].on is False and len(g.hornLog) == 3, f"{kind}: off at the release")
+        lua.execute("hornLog = {}")
+
+        # too old
+        lua.execute("body = car(B, 1).vehicleBody; car(B, 1).vehicleBody = nil")
+        for i in range(6):
+            frame(i < 3)
+        g.clock += 3
+        lua.execute("car(B, 1).vehicleBody = body")
+        for _ in range(20):
+            frame()
+        check(len(g.hornLog) == 0, f"{kind}: a press that is long over is not played any more")
+
+    horn_tests("horn")
+    lua.execute('''for _, c in ipairs({ A, B }) do
+        car(c, 1).components[HK_AudioComponent] = new(DT4_AudioComponent, { isHornPressed = false, audioHorn = { { isActive = false } } })
+      end
+      logHorn(car(B, 1).components[HK_AudioComponent])''')
+    horn_tests("DT4")
+    lua.execute('''for _, c in ipairs({ A, B }) do
+        car(c, 1).components[HK_AudioComponent] = new(HK_AudioComponent, { audioHorn = { { isActive = false, wasReleased = false } } })
+      end''')
     step()
     same("horn off again", True)
+
+    lua.execute("MP_Takeover.driving = nil; press(true); press(false); MP_Takeover.driving = driving")
+    check(len(g.car(g.A, 1).components[g.HK_AudioComponent].mpHorn.edges) == 0, "nothing is noted once the train is handed back")
+
+    print("== a change shows on the next frame")
+    step()
+    lua.execute("driverCab().interactables.throttle.valueCurrent = 0.3")
+    g.clock += 0.06
+    before = len(g.sent)
+    g.report()
+    check(len(g.sent) == before + 1 and len(list(g.sent[before + 1].entries)) == 1, "sent within a twentieth of a second, alone")
+    d = g.sent[before + 1]
+    w.player_vehicle(5, wire(P.Msg.PLAYER_VEHICLE, {"trainId": d.trainId, "level": d.level, "entries": to_py(d.entries)}))
+    to_player9()
+    applied = g.MP_Vehicle.stats.applied
+    g.MP_Vehicle.applyAll(g.MP_Vehicle, True)
+    check(g.MP_Vehicle.stats.applied == applied + 1 and g.train.vehicleChanged is None, "only the change is applied")
+    same("as the driver's", True)
 
     print("== announcements")
     lua.execute('car(A, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Bell", "/Game/A/Next" }, skipBell = true })')

@@ -142,7 +142,7 @@ end;
 -- the driver's side
 
 --- Sends the doors of the train the player drives when they changed, else every
---- REPEAT_INTERVAL. `driving` is MP_Takeover's { trainId, composition }.
+--- REPEAT_INTERVAL: send(data, changed). `driving` is MP_Takeover's { trainId, composition }.
 function MP_Doors.report(driving, send)
 	local state = MP_Doors.capture(driving.composition);
 	if state.segment == nil then
@@ -153,6 +153,7 @@ function MP_Doors.report(driving, send)
 	if key == driving.doorsKey and time - (driving.doorsSentAt or 0) < MP_Doors.REPEAT_INTERVAL then
 		return;
 	end;
+	local changed = key ~= driving.doorsKey;
 	driving.doorsKey	= key;
 	driving.doorsSentAt	= time;
 	driving.doorsSeq	= ((driving.doorsSeq or 0) + 1) % 65536;
@@ -162,7 +163,7 @@ function MP_Doors.report(driving, send)
 		segment		= state.segment,
 		distance	= state.distance,
 		cars		= state.cars,
-	});
+	}, changed);
 	MP_Doors.stats.sent = MP_Doors.stats.sent + 1;
 end;
 
