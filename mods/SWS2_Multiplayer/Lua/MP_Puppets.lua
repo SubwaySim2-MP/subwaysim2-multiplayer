@@ -846,6 +846,7 @@ function MP_PuppetController:updateDoors(state, dt)
 	if state.driverId ~= nil and state.doorMirror ~= nil then
 		return self:mirrorDoors(state, dt);
 	end;
+	self.doorsApplied = nil;		-- the next driver's doors are applied anew
 	-- open at the stop before this one: these doors close first
 	local leftBehind = self.doorPhase ~= "closed" and math.abs(self.gap) > LEFT_BEHIND;
 	if state.doors == "open" and not leftBehind then

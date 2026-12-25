@@ -20,9 +20,10 @@
 --   * per side the car's doors from front to back (by their place along the train), a
 --     bit each in `left` / `right`: set while the door opens or is open
 --
--- The receiving puppet unlocks and locks the sides as the driver's train does, and
--- opens or closes a door when its bit changes (or when the car gets a body): passengers
--- on the receiving side may still open a door of an unlocked side by themselves.
+-- The receiving puppet unlocks and locks the sides as the driver's train does, and keeps
+-- the driver's open doors open. It closes a door when its bit changes (or when the car gets
+-- a body): passengers on the receiving side may still open a door of an unlocked side by
+-- themselves.
 --
 --
 -- Author:	divadsn
@@ -261,20 +262,24 @@ function MP_Doors.apply(controller, mirror)
 					end;
 					local open = hasBit(mask, k);
 					any = any or open;
-					if applied[entry.door] ~= open then
-						if open then
+					if open then
+						-- by the door itself, not by what was applied last: it may have been shut
+						-- here since (by the server's AI before this driver, or by itself)
+						if not doorWantsOpen(entry.door) then
 							entry.door:openDoor(true);
 							if doorWantsOpen(entry.door) then		-- else not unlocked yet: again next time
-								applied[entry.door] = true;
 								stats.opened = stats.opened + 1;
 							end;
-						else
-							if doorWantsOpen(entry.door) then
-								entry.door:closeDoor();
-								stats.closed = stats.closed + 1;
-							end;
-							applied[entry.door] = false;
+						elseif applied[entry.door] ~= true then
+							entry.door:openDoor(true);		-- a passenger opened it: it stays open now
 						end;
+						applied[entry.door] = doorWantsOpen(entry.door) or nil;
+					elseif applied[entry.door] ~= false then
+						if doorWantsOpen(entry.door) then
+							entry.door:closeDoor();
+							stats.closed = stats.closed + 1;
+						end;
+						applied[entry.door] = false;
 					end;
 				end;
 			end;

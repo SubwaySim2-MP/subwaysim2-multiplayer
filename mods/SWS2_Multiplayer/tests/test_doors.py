@@ -231,6 +231,18 @@ def main():
     lua.execute("car(A, 2).dm:unlockDoors(-1); car(A, 2).dm.passengerDoors[1]:openDoor(true)")
     step("other side of one car only")
 
+    print("== opened from the cab: open for everybody, whatever happened to the doors before")
+    lua.execute("for _, v in ipairs(A.vehicles) do v.dm:lockDoors(-1); v.dm:unlockDoors(1); for _, d in ipairs(v.dm.passengerDoors) do "
+                "if d.isUnlocked then d:openDoor(true) end end end")
+    step("the driver opens all doors of a side")
+    lua.execute("for _, v in ipairs(B.vehicles) do for _, d in ipairs(v.dm.passengerDoors) do d:closeDoor() end end")
+    step("doors that closed on this side only open again (the driver's are open)")
+    # handed back to the server's AI, which shuts the doors; then somebody drives again
+    lua.execute("for _, c in ipairs({ A, B }) do for _, v in ipairs(c.vehicles) do v.dm:lockDoors(1) end end")
+    lua.execute("for _, v in ipairs(A.vehicles) do v.dm:unlockDoors(1); for _, d in ipairs(v.dm.passengerDoors) do "
+                "if d.isUnlocked then d:openDoor(true) end end end")
+    step("the next driver opens all doors")
+
     print("== sending and ordering")
     n0 = len(g.sent)
     for _ in range(5):
