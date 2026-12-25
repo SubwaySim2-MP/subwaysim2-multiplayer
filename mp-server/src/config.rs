@@ -8,6 +8,7 @@
 //! max_players = 16
 //! web_map = true               # live map for browsers on the WebSocket port
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
+//! check_map_mod = false        # let players with another version of the map's mod in
 //!
 //! # Repaints: for a composition a timetable asks for, the compositions spawned instead,
 //! # with weights (a repaint mod's trainComposition, see the game's sample repaint mods).
@@ -45,6 +46,8 @@ pub struct FileConfig {
     pub web_map: bool,
     /// oldest mod that may join, if newer than the one the server needs anyway
     pub min_mod_version: Option<String>,
+    /// turn down players whose map mod is not the one of the export (default: yes)
+    pub check_map_mod: Option<bool>,
     /// composition -> repaint composition -> weight
     pub repaints: BTreeMap<String, BTreeMap<String, f64>>,
 }

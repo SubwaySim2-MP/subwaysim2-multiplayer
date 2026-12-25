@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -52,6 +52,7 @@ pub mod msg {
     pub const INTEREST: u8 = 57;
     pub const PLAYER_AVATAR: u8 = 58;
     pub const PLAYER_LOOK: u8 = 59;
+    pub const MAP_CHECK: u8 = 60;
 }
 
 pub const NAMES: &[(u8, &str)] = &[
@@ -89,6 +90,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::INTEREST, "INTEREST"),
     (msg::PLAYER_AVATAR, "PLAYER_AVATAR"),
     (msg::PLAYER_LOOK, "PLAYER_LOOK"),
+    (msg::MAP_CHECK, "MAP_CHECK"),
 ];
 
 pub fn name(t: u8) -> String {
@@ -185,6 +187,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
             ("playerName", Str),
             ("mapName", Str),
             ("modVersion", Str),
+            // v18: fingerprint of the timetables of the player's map (mp-server: mapcheck.rs)
+            ("mapCheck", Str),
         ],
         msg::JOIN_ACCEPT => &[
             ("nonce", U32),
@@ -246,6 +250,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::AVATARS => &[("avatars", List(AVATAR_ITEM))],
         // the client sends playerId 0, the server passes it on with the sender's id
         msg::PLAYER_LOOK => &[("playerId", U16), ("character", Str)],
+        // v18: the loaded map's track (mp-server: mapcheck.rs)
+        msg::MAP_CHECK => &[("segments", Str), ("length", Fix), ("signals", Str)],
         msg::TRAIN_REMOVE => &[("trainId", U16), ("reason", U8)],
         msg::WORLD_CLOCK => &[("day", U32), ("minute", Fix), ("timescale", Fix), ("weather", U8)],
         msg::TRAIN_STATES => &[("serverTime", U32), ("trains", List(STATE))],

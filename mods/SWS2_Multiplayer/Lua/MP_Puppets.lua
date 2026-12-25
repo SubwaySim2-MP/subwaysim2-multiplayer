@@ -14,8 +14,11 @@
 --   * about 5 times a second it looks up the path from the train's front to the
 --     server's front (RailwaySystem.getDistanceBetweenSegments) and sets the switches
 --     along it, so the train takes the server's route
---   * it follows with the server's speed plus a correction for the gap and never drives
---     past the server's position (limitDeltaWay)
+--   * it follows with the speed the server's train had where the puppet is now, plus a
+--     correction for the gap, and never drives past the server's position (limitDeltaWay)
+--   * it makes the server's stops even when it has fallen behind: it runs to where the
+--     server's train stood, opens its doors there for at least 8 s and only then follows
+--     on, wherever the server's train is by then (the "due" stop)
 --   * it never drives faster than the game allows where it is: the lowest of the
 --     train's own speed limits (track under the whole train, signs, the signal passed
 --     last, the vehicle), as the game's AI and the player keep to them. A red signal's 0
@@ -29,8 +32,9 @@
 -- get off. On "doors closing" (TRAIN_DEPART) it gives the closing warning, closes the
 -- doors and holds until they are shut, then sets every car's passenger count to the
 -- server's load (cars without a body keep only the number; cars with one get passengers
--- seated). The server owns the numbers; the people shown are local. A train another
--- player drives shows that player's doors instead (MP_Doors: sides and single doors).
+-- seated). The server owns the numbers; the people shown are local. Whoever is still on
+-- board when a service run leaves is taken off: these never carry passengers. A train
+-- another player drives shows that player's doors instead (MP_Doors: sides and single doors).
 --
 -- Destination displays and announcements: the multiplayer mode registers the same
 -- timetables the server runs, so the server names each train's trip by the game's
@@ -52,12 +56,20 @@ MP_Puppets = MP_Puppets or {};
 
 local MANAGE_INTERVAL	= 0.25;		-- s between spawn/remove checks
 local PATH_INTERVAL		= 0.2;		-- s between path lookups per train
-local HOP_LIMIT			= 12;		-- segments to search for the server's position
-local MAX_FOLLOW		= 400;		-- m: further ahead, respawn at the server's position
+local HOP_LIMIT			= 24;		-- segments to search for the server's position
+local MAX_FOLLOW		= 800;		-- m: further ahead, respawn at the server's position
 local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove past it)
 local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap
 local MAX_CORRECTION	= 3.0;		-- m/s, slower than the server (catching a train that is behind us)
 local MAX_CATCH_UP		= 1.0;		-- m/s, faster than the server: stays within the signals' limits
+local CATCH_UP_FLOOR	= 5.0;		-- m/s: not slower than this while clearly behind, also where the server's train stood
+local BEHIND			= 5.0;		-- m: clearly behind the server's train
+local HISTORY_MAX		= 600;		-- speeds of the server's train kept per puppet (5 per second)
+local HISTORY_JUMP		= 150.0;	-- m between two states: the server's train was moved
+local DUE_STAND			= 8.0;		-- s the doors are open at a stop at least (TrainAIController)
+local LEFT_BEHIND		= 20.0;		-- m from the server's position: it stands at another stop
+local DUE_RANGE			= 1.0;		-- m: the server's train still stands where it stopped
+local EMPTY_INTERVAL	= 2.0;		-- s between looks for passengers on a service run
 local NEW_TRIP_WAIT		= 2.0;		-- s after a new trip until a change of ends must have begun
 local WALK_SPEED		= 1.3888888888888888;	-- m/s: the driver walks to the other cab (TrainAIController)
 local ACCEL_MAX			= 1.0;		-- m/s2: the server drives with 0.7, a little more to catch up
@@ -112,6 +124,9 @@ function MP_PuppetController.new(trainId, composition)
 	self.doorPhase			= "closed";	-- closed, open, closing
 	self.doorTimer			= 0;
 	self.cabChangeAt		= nil;		-- time the driver reaches the other cab after a reversal
+	self.way				= 0;		-- m the server's train has covered since we follow it
+	self.history			= {};		-- its speeds: { way, speed }, oldest first
+	self.due				= {};		-- the server's stops the puppet still has to make, the next one first (updateDue)
 	-- read by the game like a TrainAIController's (AnnouncementData.getAIStop for the
 	-- vehicles' station announcements, TaskRideAsPassenger, TaskWaitForDeparture)
 	self.timetable			= nil;
@@ -247,6 +262,130 @@ function MP_PuppetController:setAcceleration(acceleration, dt)
 	self.lastAcceleration = self.lastAcceleration + (acceleration - self.lastAcceleration) * coeff;
 end;
 
+--- Keeps the speeds the server's train had along its way, for a puppet behind it.
+function MP_PuppetController:recordServer(state)
+	if state.updatedAt == self.recordedAt then
+		return;
+	end;
+	self.recordedAt = state.updatedAt;
+	local last = self.recorded;
+	self.recorded = { segment = state.segment, distance = state.distance };
+	local covered = 0;
+	if last ~= nil and last.segment == state.segment and state.distance >= last.distance - 0.5 then
+		covered = math.max(state.distance - last.distance, 0);
+	elseif last ~= nil then
+		local connected, length = RailwaySystem.getDistanceBetweenSegments(last.segment, last.distance, state.segment, state.distance, HOP_LIMIT);
+		covered = connected and length or nil;
+	end;
+	if covered == nil or covered > HISTORY_JUMP then
+		-- it changed ends (its front is where its tail was), or was moved
+		local segment, distance = RailwaySystem.flipSegment(state.segment, state.distance);
+		local near = false;
+		if segment ~= nil then
+			local connected, length = RailwaySystem.getDistanceBetweenSegments(segment, distance, last.segment, last.distance, HOP_LIMIT);
+			near = connected and length <= (self.trainComposition:getLength() or 0) + HISTORY_JUMP;
+		end;
+		if not near then
+			self.due = {};
+		end;
+		self.history, covered = {}, 0;
+	end;
+	self.way = self.way + covered;
+	local history = self.history;
+	local newest = history[#history];
+	if newest ~= nil and self.way - newest.way < 0.05 then
+		newest.speed = math.max(state.speed or 0, 0);		-- standing
+	else
+		table.insert(history, { way = self.way, speed = math.max(state.speed or 0, 0) });
+		if #history > HISTORY_MAX then
+			table.remove(history, 1);
+		end;
+	end;
+end;
+
+--- m/s: the speed the server's train had `behind` metres before where it is now; nil when
+--- that isn't known.
+function MP_PuppetController:getServerSpeedAt(behind)
+	local history = self.history;
+	local way = self.way - behind;
+	while #history > 2 and history[2].way < way - 50 do
+		table.remove(history, 1);		-- passed
+	end;
+	for i = #history, 1, -1 do
+		local a, b = history[i], history[i + 1];
+		if a.way <= way then
+			if b == nil then
+				return a.speed;
+			end;
+			return a.speed + (b.speed - a.speed) * (way - a.way) / math.max(b.way - a.way, 0.01);
+		end;
+	end;
+	return nil;
+end;
+
+--- The state the puppet follows: the server's train, or, while the puppet has not made the
+--- server's last stop yet and that train is gone from there, the train as it stood there. So
+--- a puppet that comes in late stops as well, instead of running through behind the server's.
+function MP_PuppetController:updateDue(state)
+	if state.driverId ~= nil then
+		self.due = {};		-- a player drives: follow, whatever they do
+		return state;
+	end;
+	-- it stands at a stop with its doors open
+	if state.doors == "open" and (state.speed or 0) < 0.05 and state.atStop ~= nil then
+		local key = string.format("%s/%s/%s", tostring(state.tripDay), tostring(state.tripKey), tostring(state.atStop));
+		if key ~= self.dueKey then
+			self.dueKey = key;
+			local due = {};
+			for name, value in pairs(state) do
+				due[name] = value;
+			end;
+			due.speed	= 0;
+			due.since	= now();
+			due.way		= self.way;
+			local last = self.due[#self.due];
+			if last ~= nil and self.way - last.way < DUE_RANGE then
+				self.due[#self.due] = due;		-- the next trip starts where it stands
+			else
+				table.insert(self.due, due);
+			end;
+		end;
+	end;
+	local due = self.due[1];
+	if due ~= nil and state.doors ~= "open" and due.stood == nil then
+		due.stood = now() - due.since;		-- as long as the server's doors were open is enough
+	end;
+	if due ~= nil and self.doorPhase == "open" and now() - (self.openedAt or 0) >= math.min(due.stood or DUE_STAND, DUE_STAND) then
+		table.remove(self.due, 1);		-- made it
+		due = self.due[1];
+	end;
+	if due == nil then
+		return state;
+	end;
+	if state.doors == "open" and state.segment == due.segment and math.abs(state.distance - due.distance) < DUE_RANGE then
+		due.load = state.load;
+		return state;		-- the server's train is still there
+	end;
+	if self.way - due.way > MAX_FOLLOW then
+		self.due = {};		-- too far behind: let it go
+		return state;
+	end;
+	return due;
+end;
+
+--- A service run carries no passengers: whoever is still seated once its doors are shut goes.
+function MP_PuppetController:keepEmpty(dt)
+	self.emptyTimer = (self.emptyTimer or 0) - dt;
+	if self.emptyTimer > 0 then
+		return;
+	end;
+	self.emptyTimer = EMPTY_INTERVAL;
+	if self.timetable == nil or not self.timetable.isServiceRun or self.doorPhase ~= "closed" then
+		return;
+	end;
+	MP_Puppets.clearPassengers(self.trainComposition);
+end;
+
 function MP_PuppetController:drive(dt)
 	local composition = self.trainComposition;
 	local state = MP_World.trains[self.trainId];
@@ -254,6 +393,9 @@ function MP_PuppetController:drive(dt)
 		composition:setCurrentSpeed(0);
 		return;
 	end;
+	self:recordServer(state);
+	local server = state;
+	state = self:updateDue(state);
 
 	self.pathTimer = self.pathTimer - dt;
 	if self.pathTimer <= 0 or state.updatedAt ~= self.lastStateAt then
@@ -272,6 +414,7 @@ function MP_PuppetController:drive(dt)
 	self:updateStopInfo(state);
 	self:updateCargo(state);
 	self:updateParked(state);
+	self:keepEmpty(dt);
 
 	if self:updateDoors(state, dt) then
 		composition:setCurrentSpeed(0);		-- doors still closing
@@ -285,10 +428,17 @@ function MP_PuppetController:drive(dt)
 	local serverSpeed	= math.max(state.speed or 0, 0);
 	self:updateCab(serverSpeed);
 	local target		= self.gap + serverSpeed * math.max(now() - state.updatedAt, 0);
+	-- a puppet behind drives as the server's train did there, not as it does now: that one
+	-- may be braking for a stop, or standing, far ahead
+	local there			= serverSpeed;
+	if target > BEHIND then
+		there = self:getServerSpeedAt(self.gap + self.way - (state == server and self.way or state.way)) or serverSpeed;
+	end;
+	local pace			= target > BEHIND and math.max(there, CATCH_UP_FLOOR) or there;
 	-- the server keeps to the signals' limits; catching up adds only a little on top
 	-- (more only to close up to a train that is (almost) standing)
 	local catchUp		= serverSpeed < 2 and MAX_CORRECTION or MAX_CATCH_UP;
-	local speed			= serverSpeed + math.max(-MAX_CORRECTION, math.min(catchUp, GAIN * target));
+	local speed			= pace + math.max(-MAX_CORRECTION, math.min(catchUp, GAIN * target));
 	-- brake for the server's position as the game's AI brakes for a stop: when the server's
 	-- train stops, so does the puppet, smoothly
 	speed = math.min(speed, math.sqrt(serverSpeed * serverSpeed + 2 * BRAKE * math.max(target - 0.3, 0)));
@@ -304,7 +454,7 @@ function MP_PuppetController:drive(dt)
 	local limit = self:getLocalSpeedLimit();
 	if limit ~= nil then
 		speed = math.min(speed, limit);
-		self:checkLimit(serverSpeed, limit, dt);
+		self:checkLimit(there, limit, dt);
 	end;
 
 	self:setAcceleration((speed - self.lastSpeed) / maxDt, dt);
@@ -333,8 +483,8 @@ function MP_PuppetController:getLocalSpeedLimit()
 	return lowest ~= nil and lowest / 3.6 or nil;
 end;
 
---- Logs (once per train and limit) when the server's train runs clearly faster than the
---- game allows here: the server's and the game's limits disagree.
+--- Logs (once per train and limit) when the server's train ran clearly faster here than the
+--- game allows: the server's and the game's limits disagree.
 function MP_PuppetController:checkLimit(serverSpeed, limit, dt)
 	if serverSpeed <= limit + LIMIT_WARN_OVER then
 		self.overLimitTime = 0;
@@ -619,10 +769,10 @@ local function seatPassengers(vehicle, count)
 	if vehicle.seats == nil or count <= 0 or g_passengerStationManager == nil then
 		return;
 	end;
-	local taken = vehicle.passengersBySeat or {};
+	local taken, reserved = vehicle.passengersBySeat or {}, vehicle.reservedSeats or {};
 	local free = {};
 	for _, seat in ipairs(vehicle.seats) do
-		if taken[seat] == nil then
+		if taken[seat] == nil and reserved[seat] == nil then		-- reserved: somebody is on the way to it
 			table.insert(free, seat);
 		end;
 	end;
@@ -647,9 +797,33 @@ local function seatPassengers(vehicle, count)
 	end;
 end;
 
+--- Takes everybody off a train at once (DoorManager.despawnAllPassengers), also those still
+--- looking for a seat.
+function MP_Puppets.clearPassengers(composition)
+	composition:foreachVehicle(function(vehicle)
+		if (vehicle.passengerCount or 0) > 0 and vehicle.isVirtual then
+			vehicle:boardPassengersVirtual(-vehicle.passengerCount);
+		elseif not vehicle.isVirtual then
+			local onBoard = {};
+			for _, seats in ipairs({ vehicle.passengersBySeat or {}, vehicle.reservedSeats or {} }) do
+				for _, passenger in pairs(seats) do
+					onBoard[passenger] = true;
+				end;
+			end;
+			for passenger in pairs(onBoard) do
+				passenger:returnAgent();
+			end;
+		end;
+	end);
+end;
+
 --- Sets the passenger count of every car to the server's load.
 function MP_PuppetController:applyLoad(load)
 	if load == nil then
+		return;
+	end;
+	if self.timetable ~= nil and self.timetable.isServiceRun then
+		MP_Puppets.clearPassengers(self.trainComposition);
 		return;
 	end;
 	self.trainComposition:foreachVehicle(function(vehicle)
@@ -672,7 +846,9 @@ function MP_PuppetController:updateDoors(state, dt)
 	if state.driverId ~= nil and state.doorMirror ~= nil then
 		return self:mirrorDoors(state, dt);
 	end;
-	if state.doors == "open" then
+	-- open at the stop before this one: these doors close first
+	local leftBehind = self.doorPhase ~= "closed" and math.abs(self.gap) > LEFT_BEHIND;
+	if state.doors == "open" and not leftBehind then
 		if self.doorPhase == "closing" then
 			self.doorPhase = "closed";		-- they were still closing: open them again
 			self.doorTimer = 0;
@@ -684,6 +860,7 @@ function MP_PuppetController:updateDoors(state, dt)
 			self.doorTimer = self.doorTimer + dt;
 			if self:unlockDoors(state) or self.doorTimer > DOOR_UNLOCK_GIVE_UP then
 				self.doorPhase	= "open";
+				self.openedAt	= now();
 				self.doorTimer	= 0;
 				MP_Puppets.stats.doorsOpened = MP_Puppets.stats.doorsOpened + 1;
 			end;

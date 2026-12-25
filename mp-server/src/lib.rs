@@ -13,6 +13,7 @@ pub mod config;
 pub mod dates;
 pub mod gamedata;
 pub mod json;
+pub mod mapcheck;
 pub mod mapdata;
 pub mod maps;
 pub mod server;

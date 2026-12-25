@@ -31,7 +31,7 @@
 --   t<end><n>, c<end><n>		tail lights, cab lights: dim value, 0 off
 --   x<n>					other exterior lights: dim value, 0 off
 --   il						passenger light switch (EInteriorLightState)
---   horn					1 while it sounds
+--   horn					1 while it sounds; sent and set at once, not on the intervals
 --   d<n>					cab door: its step (doorStateIndex)
 --   pis					destination display: num = EDestinationDisplayData, text = line \n text
 --   k<end><n>:i:<name>		cab interactable: switch position, button down (1/0), lever value
@@ -61,6 +61,8 @@ MP_Vehicle.GAUGE_STEP			= 0.01;		-- of the scale: smaller moves are not sent
 MP_Vehicle.APPLY_INTERVAL		= 0.2;		-- s between applying to puppets
 MP_Vehicle.INTEREST_INTERVAL	= 0.5;		-- s between interest checks
 MP_Vehicle.CAB_DISTANCE			= 40;		-- m from a car's middle: its cabs are seen
+MP_Vehicle.HORN_MIN				= 0.25;		-- s a horn is heard at least
+MP_Vehicle.HORN_LATE			= 2.0;		-- s after which a horn that is over is not sounded any more
 MP_Vehicle.CHUNK_BYTES			= 900;		-- entries per message at most this big
 MP_Vehicle.EVENT_TIMEOUT		= 5.0;		-- s an event waits for the puppet
 MP_Vehicle.MAX_TEXT				= 1000;
@@ -114,8 +116,23 @@ local function component(vehicle, class)
 	if class == nil or vehicle.getComponent == nil then
 		return nil;
 	end;
+	-- getComponent only finds the very class; most vehicles have their own ones derived from
+	-- the game's (HK_AudioComponent, Berlin_PIS)
 	local ok, c = pcall(vehicle.getComponent, vehicle, class);
+	if (not ok or c == nil) and vehicle.getComponentOfType ~= nil then
+		ok, c = pcall(vehicle.getComponentOfType, vehicle, class);
+	end;
 	return ok and c or nil;
+end;
+
+--- A car's horn and the component that sounds it.
+local function hornOf(vehicle)
+	local audio = component(vehicle, AudioManager);
+	return audio ~= nil and audio.audioHorn ~= nil and audio.audioHorn[1] or nil, audio;
+end;
+
+local function hornSounds(horn)
+	return horn.isActive == true and not horn.wasReleased;
 end;
 
 local function hasBody(vehicle)
@@ -265,12 +282,9 @@ local function walkExterior(car, visit)
 			function(v) if v > 0 then lm:setInteriorLightState(v); end; end);
 	end;
 
-	local audio = component(vehicle, AudioManager);
-	local horn = audio ~= nil and audio.audioHorn ~= nil and audio.audioHorn[1] or nil;
+	local horn = hornOf(vehicle);
 	if horn ~= nil then
-		visit("horn",
-			function() return (horn.isActive and not horn.wasReleased) and 1 or 0; end,
-			function(v) audio:setHornState(v > 0); end);
+		visit("horn", function() return hornSounds(horn) and 1 or 0; end, nil, "horn");		-- set by applyHorns
 	end;
 
 	local doorManager = component(vehicle, DoorManager);
@@ -432,6 +446,32 @@ function MP_Vehicle.capture(driving, withGauges)
 	return changes;
 end;
 
+--- Every frame: the horn of the train the player drives goes out the moment it starts or
+--- stops, however short it is.
+function MP_Vehicle.watchHorn(driving, send)
+	local sent = driving.vehicleSent;
+	if sent == nil then
+		return;		-- the first report sends everything
+	end;
+	local entries = {};
+	for i, car in ipairs(MP_Vehicle.cars(driving.composition, 1)) do
+		local horn = hornOf(car.vehicle);
+		if horn ~= nil then
+			local num = hornSounds(horn) and 1 or 0;
+			local old = sent[MP_Vehicle.LEVEL_EXTERIOR][i .. "|horn"];
+			if num ~= (old ~= nil and old.num or 0) then
+				sent[MP_Vehicle.LEVEL_EXTERIOR][i .. "|horn"] = { num = num, text = "" };
+				table.insert(entries, { car = i, key = "horn", num = num, text = "" });
+			end;
+		end;
+	end;
+	if #entries > 0 then
+		send({ trainId = driving.trainId, level = MP_Vehicle.LEVEL_EXTERIOR, entries = entries });
+		MP_Vehicle.stats.sent = MP_Vehicle.stats.sent + 1;
+		MP_Vehicle.stats.entriesSent = MP_Vehicle.stats.entriesSent + #entries;
+	end;
+end;
+
 --- Sends what changed on the train the player drives (MP_Takeover's `driving`).
 --- send(data) sends one PLAYER_VEHICLE reliably.
 function MP_Vehicle.report(driving, send)
@@ -559,6 +599,45 @@ function MP_Vehicle.receive(train, data, myId)
 			mirror[level][e.car] = car;
 		end;
 		car[e.key] = { num = e.num, text = e.text or "" };
+		if e.key == "horn" then
+			train.horns = train.horns or {};
+			local horn = train.horns[e.car] or { heard = true };
+			train.horns[e.car] = horn;
+			horn.on = e.num > 0;
+			if horn.on then
+				horn.heard, horn.receivedAt = false, now();
+			end;
+		end;
+	end;
+end;
+
+--- Every frame: sounds the horns of a train another player drives as that player does. One
+--- that was over before this frame is still heard for HORN_MIN.
+function MP_Vehicle.applyHorns(controller, train, f)
+	local cars = MP_Vehicle.cars(controller.trainComposition, f);
+	local time = now();
+	for i, state in pairs(train.horns) do
+		local car = cars[i];
+		local horn, audio = nil, nil;
+		if car ~= nil and hasBody(car.vehicle) then
+			horn, audio = hornOf(car.vehicle);
+		end;
+		if horn ~= nil then
+			if not state.heard and not state.on and time - state.receivedAt > MP_Vehicle.HORN_LATE then
+				state.heard = true;		-- long over
+			end;
+			local want = state.on or not state.heard or time - (state.startedAt or -1000) < MP_Vehicle.HORN_MIN;
+			if want ~= hornSounds(horn) then
+				audio:setHornState(want);
+				MP_Vehicle.stats.applied = MP_Vehicle.stats.applied + 1;
+				if want then
+					state.startedAt = time;
+				end;
+			end;
+			if want then
+				state.heard = true;
+			end;
+		end;
 	end;
 end;
 
@@ -600,7 +679,7 @@ function MP_Vehicle.apply(controller, train, f)
 				if want ~= nil and hasBody(car.vehicle) then
 					MP_Vehicle.walk(car, level, function(key, get, set, kind)
 						local w = want[key];
-						if w == nil then
+						if w == nil or kind == "horn" then
 							return;
 						end;
 						local ok, num, text = pcall(get);
@@ -633,8 +712,8 @@ function MP_Vehicle.restore(controller)
 		if lm ~= nil then
 			pcall(lm._updateHeadTailLights, lm, true);
 		end;
-		local audio = component(vehicle, AudioManager);
-		if audio ~= nil and audio.audioHorn ~= nil and audio.audioHorn[1] ~= nil and not audio.audioHorn[1].wasReleased then
+		local horn, audio = hornOf(vehicle);
+		if horn ~= nil and hornSounds(horn) then
 			pcall(audio.setHornState, audio, false);
 		end;
 		for _, cab in ipairs(vehicle.cabs or {}) do
@@ -702,6 +781,9 @@ function MP_Vehicle:updateInterest(connection)
 	for id, level in pairs(levels) do
 		local train = MP_World.trains[id];
 		if train ~= nil and train.vehicleMirror ~= nil then
+			if level == 0 then
+				train.horns = nil;
+			end;
 			for l = level + 1, 2 do
 				if l >= 1 then
 					train.vehicleMirror[l] = {};
@@ -741,6 +823,25 @@ function MP_Vehicle:applyAll()
 	end;
 end;
 
+--- The horns of the trains other players drive (every frame).
+function MP_Vehicle:applyAllHorns()
+	local me = myPlayerId();
+	for id, train in pairs(MP_World.trains) do
+		local puppet = train.horns ~= nil and train.driverId ~= nil and train.driverId ~= me and MP_Puppets.puppets[id] or nil;
+		if puppet ~= nil and not puppet.driven and puppet.controller ~= nil and not puppet.composition.killPending then
+			local f = MP_Doors.frameFor(puppet.controller, train);
+			if f ~= nil then
+				local ok, err = pcall(self.applyHorns, puppet.controller, train, f);
+				if not ok and not train.vehicleWarned then
+					train.vehicleWarned = true;
+					log("Train %d: cannot sound the horn: %s", id, tostring(err));
+				end;
+				puppet.controller.vehicleMirrored = true;
+			end;
+		end;
+	end;
+end;
+
 function MP_Vehicle:updateNoPause(dt)
 	if MP_Session == nil or MP_Session.state ~= "connected" or MP_Session.server == nil
 		or not MP_Puppets.isActive() then
@@ -756,6 +857,7 @@ function MP_Vehicle:updateNoPause(dt)
 			log("Error checking what can be seen: %s", tostring(err));
 		end;
 	end;
+	self:applyAllHorns();
 	self.applyTimer = (self.applyTimer or 0) - dt;
 	if self.applyTimer <= 0 then
 		self.applyTimer = self.APPLY_INTERVAL;

@@ -454,6 +454,14 @@ function MP_GameMode.showServerInfo(freePlay)
 	freePlay:_showPopup(MP_GameMode.getServerInfoText(), { "$ui_Generic_OK" });
 end;
 
+--- Shows a text in the multiplayer scenario in the game's dialogue box (one OK button).
+function MP_GameMode.showText(text)
+	local freePlay = MP_GameMode.isMultiplayerScenario(g_scenario) and g_scenario.freePlay or nil;
+	if freePlay ~= nil and freePlay._showPopup ~= nil then
+		pcall(freePlay._showPopup, freePlay, text, { "$ui_Generic_OK" });
+	end;
+end;
+
 ---------------------------------------------------------------------------------------
 -- pause menu: leave the server, reconnect
 

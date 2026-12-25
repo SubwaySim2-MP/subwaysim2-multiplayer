@@ -45,6 +45,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
+use crate::mapcheck::{MapCheck, Verdict};
 use crate::web;
 use crate::world::traffic::State;
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
@@ -134,6 +135,8 @@ pub struct Config {
     pub web_map: bool,
     /// players with an older mod are turned down
     pub min_mod_version: String,
+    /// for a mod's map: what the players' map must be like
+    pub map_check: Option<MapCheck>,
 }
 
 /// Login state of a WebSocket connection (servers with a password).
@@ -461,6 +464,14 @@ impl Server {
             );
             return;
         }
+        match self.cfg.map_check.as_ref().map(|c| c.check_join(&sanitize(data.str("mapCheck"), 64))) {
+            Some(Verdict::Reject(reason)) => {
+                reject(self, reason);
+                return;
+            }
+            Some(Verdict::Warn(text)) => log(format!("Join from {}: {text}", self.describe(addr))),
+            _ => {}
+        }
         if self.peers.contains_key(&addr) {
             self.remove_peer(addr, "reconnecting", true);
         }
@@ -553,6 +564,23 @@ impl Server {
                 if let Some(w) = self.world.as_mut() {
                     let out = w.player_interest(pid, &data);
                     self.send_world(out);
+                }
+            }
+            msg::MAP_CHECK => {
+                let nonce = peer.nonce;
+                let Some(check) = &self.cfg.map_check else { return };
+                let segments = sanitize(data.str("segments"), 64);
+                match check.check_track(&segments, data.num("length"), &sanitize(data.str("signals"), 64)) {
+                    Verdict::Ok => {}
+                    Verdict::Warn(text) => log(format!("{pname}: {text}")),
+                    Verdict::Reject(reason) => {
+                        log(format!("{pname} has another track: {segments}, {:.1} m", data.num("length")));
+                        // the player's channel goes with the player: not reliable, so three times
+                        for _ in 0..3 {
+                            self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
+                        }
+                        self.remove_peer(addr, "removed: the map mod is not the server's", false);
+                    }
                 }
             }
             msg::PLAYER_LOOK => {
@@ -760,6 +788,7 @@ impl Server {
             "maxPlayers": self.cfg.max_players,
             "playerNames": players.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             "password": self.cfg.password.is_some(),
+            "mapMod": self.cfg.map_check.as_ref().map(|c| c.mod_name.as_str()),
         });
         if let Some(w) = &self.world {
             let t = &w.traffic;

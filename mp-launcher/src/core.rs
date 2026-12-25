@@ -41,13 +41,22 @@ pub fn mod_dir(game_dir: &Path) -> PathBuf {
     game_dir.join("Mods").join(MOD_NAME)
 }
 
-/// Is `file` a pak of the mod? `SWS2_Multiplayer.pak`, `SWS2_Multiplayer_v1.pak`,
+/// Is `file` a pak of the mod `name`? For ours: `SWS2_Multiplayer.pak`, `SWS2_Multiplayer_v1.pak`,
 /// `SWS2_Multiplayer-Windows.pak`; not `SWS2_MultiplayerServerExport_v1.pak` (another mod)
 /// and not `SWS2_Multiplayer_v1.pak.disabled`.
-fn is_mod_pak(file: &str) -> bool {
-    let Some(rest) = file.strip_prefix(MOD_NAME) else { return false };
+fn is_pak_of(name: &str, file: &str) -> bool {
+    let Some(rest) = file.strip_prefix(name) else { return false };
     let Some(rest) = rest.strip_suffix(".pak").or_else(|| rest.strip_suffix(".PAK")) else { return false };
     rest.is_empty() || rest.starts_with('_') || rest.starts_with('-')
+}
+
+/// Is the mod `name` in `My Games/SubwaySim 2/Mods`, as a pak or a folder?
+pub fn has_mod(game_dir: &Path, name: &str) -> bool {
+    let mods = game_dir.join("Mods");
+    mods.join(name).join("mod.lua").is_file()
+        || std::fs::read_dir(mods).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|e| e.path().is_file() && is_pak_of(name, &e.file_name().to_string_lossy()))
+        })
 }
 
 /// The mod's release pak in `My Games/SubwaySim 2/Mods`, where the game loads mod paks from.
@@ -56,7 +65,7 @@ pub fn installed_pak(game_dir: &Path) -> Option<PathBuf> {
         .ok()?
         .filter_map(Result::ok)
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter(|e| is_mod_pak(&e.file_name().to_string_lossy()))
+        .filter(|e| is_pak_of(MOD_NAME, &e.file_name().to_string_lossy()))
         .map(|e| e.path())
         .collect();
     paks.sort();
@@ -102,6 +111,8 @@ pub struct ServerInfo {
     pub driven_trains: Option<usize>,
     /// players must log in (mp_proto::auth)
     pub password: bool,
+    /// the mod the server's map is from (None: a map of the game)
+    pub map_mod: Option<String>,
 }
 
 /// One JSON request over a fresh WebSocket connection. Returns the answer and the time
@@ -389,6 +400,14 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         }
     }
 
+    // only a hint: the pak may have another name. The game and the server check the mod itself.
+    if let Some(name) = info.map_mod.as_deref().filter(|n| !n.is_empty() && !has_mod(&opts.game_dir, n)) {
+        say(Report::Log(format!(
+            "Warning: this server's map needs the mod {name}, and there is no {name}_v1.pak in {}.",
+            opts.game_dir.join("Mods").display()
+        )));
+    }
+
     say(Report::Step("Starting the relay".into()));
     let cfg = RelayConfig {
         server: opts.url.clone(),
@@ -460,12 +479,12 @@ mod tests {
 
     #[test]
     fn mod_paks() {
-        assert!(is_mod_pak("SWS2_Multiplayer_v1.pak"));
-        assert!(is_mod_pak("SWS2_Multiplayer.pak"));
-        assert!(is_mod_pak("SWS2_Multiplayer-Windows.pak"));
-        assert!(!is_mod_pak("SWS2_MultiplayerServerExport_v1.pak"));
-        assert!(!is_mod_pak("SWS2_Multiplayer_v1.pak.disabled"));
-        assert!(!is_mod_pak("SWS2_Multiplayer"));
+        assert!(is_pak_of(MOD_NAME, "SWS2_Multiplayer_v1.pak"));
+        assert!(is_pak_of(MOD_NAME, "SWS2_Multiplayer.pak"));
+        assert!(is_pak_of(MOD_NAME, "SWS2_Multiplayer-Windows.pak"));
+        assert!(!is_pak_of(MOD_NAME, "SWS2_MultiplayerServerExport_v1.pak"));
+        assert!(!is_pak_of(MOD_NAME, "SWS2_Multiplayer_v1.pak.disabled"));
+        assert!(!is_pak_of(MOD_NAME, "SWS2_Multiplayer"));
 
         let game = std::env::temp_dir().join(format!("mp_launcher_paks_{}", std::process::id()));
         let mods = game.join("Mods");
@@ -477,6 +496,14 @@ mod tests {
         assert_eq!(installed_pak(&game), None);
         std::fs::write(mods.join("SWS2_Multiplayer_v1.pak"), b"").unwrap();
         assert_eq!(installed_pak(&game), Some(mods.join("SWS2_Multiplayer_v1.pak")));
+
+        // the mod of a server's map: a pak, or a folder with its mod.lua
+        assert!(has_mod(&game, "Other") && !has_mod(&game, "Oth") && !has_mod(&game, "Loose"));
+        std::fs::create_dir_all(mods.join("Loose")).unwrap();
+        assert!(!has_mod(&game, "Loose"), "an empty folder is no mod");
+        std::fs::write(mods.join("Loose").join("mod.lua"), b"").unwrap();
+        assert!(has_mod(&game, "Loose"));
+        assert!(!has_mod(&game.join("nowhere"), "Other"));
         let _ = std::fs::remove_dir_all(&game);
     }
 }

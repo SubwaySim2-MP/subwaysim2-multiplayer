@@ -54,6 +54,11 @@ local function connection()
 	return MP_Session.server ~= nil and MP_Session.server.connection or nil;
 end;
 
+--- What MP_Vehicle has to tell about the train: lights, cabs, horn, announcements.
+local function sendVehicle(data)
+	MP_Net:sendReliable(connection(), MP_Msg.PLAYER_VEHICLE, data);
+end;
+
 function MP_Takeover.myPlayerId()
 	return MP_Session.server ~= nil and MP_Session.server.playerId or nil;
 end;
@@ -523,9 +528,7 @@ function MP_Takeover:report()
 		log("Error reporting the train's doors: %s", tostring(err));
 	end;
 	-- lights, cabs, announcements (MP_Vehicle): the server passes them on to who sees them
-	ok, err = pcall(MP_Vehicle.report, driving, function(data)
-		MP_Net:sendReliable(connection(), MP_Msg.PLAYER_VEHICLE, data);
-	end);
+	ok, err = pcall(MP_Vehicle.report, driving, sendVehicle);
 	if not ok and not driving.vehicleWarned then
 		driving.vehicleWarned = true;
 		log("Error reporting the train's lights and cabs: %s", tostring(err));
@@ -573,6 +576,12 @@ function MP_Takeover:updateNoPause(dt)
 			return;
 		end;
 		self:updatePlayerStop();
+	end;
+
+	local ok, err = pcall(MP_Vehicle.watchHorn, driving, sendVehicle);
+	if not ok and not driving.vehicleWarned then
+		driving.vehicleWarned = true;
+		log("Error reporting the train's horn: %s", tostring(err));
 	end;
 
 	driving.reportTimer = driving.reportTimer - dt;

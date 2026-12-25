@@ -424,12 +424,12 @@ def main():
 
     print("== a train that appeared in platform direction 2: its rear leads, as in the game")
     L.execute("MP_World.trains[5].rearLeads = true")
-    server.update({"x": 900.0, "o": 1, "v": 0.0})
+    server.update({"x": 1400.0, "o": 1, "v": 0.0})
     send()
     run(2)
     c = g.puppet()
     reversed_before = g.MP_Puppets.stats.reversed
-    check(c.o == -1 and c.activeDirection == -1 and abs(c.x + 60 - 900) < 0.5,
+    check(c.o == -1 and c.activeDirection == -1 and abs(c.x + 60 - 1400) < 0.5,
           "created the other way round, its rear at the server's front")
     check(L.eval("puppet().aiController.direction") == -1, "the controller drives it rear first")
     run(10, accel_to=8.0)
@@ -439,16 +439,16 @@ def main():
     L.execute("MP_World.trains[5].rearLeads = false; MP_Puppets.stats.respawned = 0")
 
     print("== jump: the server's train is far away")
-    server.update({"x": 1900.0, "o": 1, "v": 0.0})
+    server.update({"x": 300.0, "o": 1, "v": 0.0})
     send()
     run(2)
     c = g.puppet()
-    check(g.MP_Puppets.stats.respawned == 1 and c is not None and abs(c.x - 1900) < 0.01, "respawned at the new position")
+    check(g.MP_Puppets.stats.respawned == 1 and c is not None and abs(c.x - 300) < 0.01, "respawned at the new position")
 
     print("== the game's speed limits cap the puppet")
     L.execute("puppet().speedLimits = { [1] = 999, [5] = 1.8, [6] = 0 }")    # 1.8 km/h; 999 and 0 don't count
     top = 0.0
-    for _ in range(80):
+    for _ in range(160):
         run(0.1, accel_to=5.0)
         top = max(top, abs(g.puppet().currentSpeed))
     check(top <= 0.5 + 1e-6, f"never faster than the game allows ({top * 3.6:.2f} km/h)")
@@ -601,8 +601,8 @@ def main():
     check(L.eval("menuTitles()") == "Hand Over Service" and L.eval("menuAction('Hand Over Service').isAvailable") is False
           and L.eval("text(menuAction('Hand Over Service').unavailableText)") == "You are not driving any service.",
           "as in the sandbox without a service: Hand Over Service locked")
-    L.execute('MP_World.trains[5].driverId = nil')
-    run(6, accel_to=5.0)
+    L.execute('MP_World.trains[5].driverId = nil; MP_World.trains[5].doors = "closed"')
+    run(12, accel_to=5.0)
     check(abs(g.puppet().x - server["x"]) < 3 and g.MP_Puppets.stats.respawned == respawned0, "and drives with it, no respawn")
     server["v"] = 0.0
     run(5)
@@ -696,6 +696,71 @@ def main():
     check(L.eval("#cargo == 1 and cargo[1] == 'SleepersAll'"), "a train that appears under way has the cargo of the last stop with one")
     L.execute("MP_World.trains[8] = nil; EInteriorLightState = nil; CargoManager = nil; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
     run(0.5)
+
+    print("== a puppet that has fallen behind makes its stop all the same")
+    L.execute('''MP_World.trains[5].tripKey = "Zo:0450_MB:0470"; MP_World.trains[5].stopIndex = 4; MP_World.trains[5].atStop = 4
+      MP_World.trains[5].doors = "closed"; MP_World.trains[5].departed = true; MP_World.trains[5].load = 40''')
+    server.update({"x": 300.0, "o": 1, "v": 0.0})
+    send()
+    run(3)
+
+    def dwell(stop, load):
+        L.execute('MP_World.trains[5].doors = "open"; MP_World.trains[5].stopIndex = %d; MP_World.trains[5].atStop = %d; '
+                  'MP_World.trains[5].departed = false; MP_World.trains[5].load = %d' % (stop, stop, load))
+
+    def leave(load):
+        L.execute('MP_World.trains[5].doors = "closing"; MP_World.trains[5].departed = true; MP_World.trains[5].load = %d; '
+                  'for _, v in ipairs(puppet().vehicles) do v.dm.closeCalls = 0 end' % load)
+
+    # the server's train gets 220 m ahead; then it runs into its stop at 700 m
+    run(20, accel_to=16.0)
+    g.puppet().x = server["x"] - 220
+    while server["v"] > 0 or server["x"] < 600:
+        run(0.25, accel_to=16.0 if server["x"] < 700 - 16 * 16 / 1.6 else 0.0)
+    stop = server["x"]
+    opened, respawned = g.MP_Puppets.stats.doorsOpened, g.MP_Puppets.stats.respawned
+    dwell(5, 30)
+    lag = stop - g.puppet().x
+    check(lag > 60, f"it is {lag:.0f} m behind when the server's train stands")
+    run(1)
+    check(g.puppet().currentSpeed > 8, f"and does not crawl in ({g.puppet().currentSpeed * 3.6:.0f} km/h)")
+    # the server's train leaves before the puppet is there
+    leave(55)
+    stood, x_stood, t = 0.0, None, 0.0
+    while t < 45:
+        run(0.25, accel_to=14.0)
+        t += 0.25
+        c = g.puppet()
+        if L.eval("puppet().aiController.doorPhase") == "open":
+            stood, x_stood = stood + 0.25, c.x
+            if stood == 0.25:
+                check(L.eval("puppet().pis") == 5 or L.eval("puppet().aiController.currentStopIndex") == 5, "displays and AI data are at that stop")
+    check(x_stood is not None and abs(x_stood - stop) < 0.5 and g.MP_Puppets.stats.doorsOpened == opened + 1,
+          f"stood at the server's stop ({x_stood} for {stop:.1f}) with its doors open")
+    check(0.5 < stood < 9, f"at least as long as the server's train, at most 8 s ({stood:.2f} s)")
+    check(g.puppet().x > stop + 100 and g.MP_Puppets.stats.respawned == respawned and L.eval("puppet().vehicles[1].passengerCount") == 44,
+          "then it goes on behind the server's train, with the load of the departure")
+    while server["v"] > 0:
+        run(0.25, accel_to=0.0)
+    run(40)
+    check(abs(g.puppet().x - server["x"]) < 0.5 and L.eval("#puppet().aiController.due") == 0, "and has caught up at the next stand")
+
+    print("== a service run has nobody on board")
+    L.execute('''seated = {}; returned = 0
+      for _, v in ipairs(puppet().vehicles) do
+        v.isVirtual = false; v.passengersBySeat, v.reservedSeats = {}, {}
+        for i = 1, 3 do
+          local agent = {}
+          agent.returnAgent = function() returned = returned + 1; v.passengersBySeat[i] = nil; v.reservedSeats[i] = nil end
+          if i < 3 then v.passengersBySeat[i] = agent else v.reservedSeats[i] = agent end
+        end
+      end''')
+    run(5)
+    check(L.eval("returned") == 0, "passengers stay on a normal service")
+    L.execute("puppet().timetable.isServiceRun = true")
+    run(3)
+    check(L.eval("returned") == 6, "all leave a service run, also those on the way to a seat")
+    L.execute("puppet().timetable.isServiceRun = nil; for _, v in ipairs(puppet().vehicles) do v.isVirtual = true end")
 
     print("== train removed on the server")
     server["gone"] = True

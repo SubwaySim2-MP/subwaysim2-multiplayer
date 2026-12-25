@@ -55,10 +55,14 @@ sounds = 0
 GameplayStatics = { playSound2D = function() sounds = sounds + 1 end }
 
 -- the game's classes (Essentials/Class.lua): instances look methods up in the class
-function Class(name)
+function Class(name, parent)
   local c = {}
   c._mt = { __index = c }
-  c.inheritsFrom = function(self, other) return getmetatable(self) == other._mt end
+  -- of instances and of classes
+  c.inheritsFrom = function(self, other)
+    return self == other or getmetatable(self) == other._mt or parent ~= nil and (parent == other or parent:inheritsFrom(other))
+  end
+  if parent ~= nil then setmetatable(c, { __index = parent }) end
   return c
 end
 function new(class, t) return setmetatable(t or {}, class._mt) end
@@ -84,6 +88,9 @@ function AudioManager:setHornState(on)
   if on then h.isActive = true; h.wasReleased = false else h.wasReleased = true end
 end
 
+-- as in the game: the vehicles have their own classes derived from the game's
+HK_AudioComponent = Class("HK_AudioComponent", AudioManager)
+
 DoorManager = Class("DoorManager")
 CabDoor = Class("VehicleCabDoor")
 function CabDoor:evaluateInteraction()
@@ -95,6 +102,8 @@ end
 PIS = Class("PIS")
 function PIS:setDestination(d, line, text) self.destinationData = { d, line or "", text or "" } end
 function PIS:enqueueAnnouncement(a, skipQueue) table.insert(self.played, { paths = table.concat(a.audioPaths, "|"), skipBell = a.skipBell, skipQueue = skipQueue }) end
+
+Berlin_PIS = Class("Berlin_PIS", PIS)
 
 InteractableSwitch = Class("InteractableSwitch")
 function InteractableSwitch:setPosition(p, noPlayer, noCallback) self.positionCurrent = p; self.quiet = noPlayer and noCallback end
@@ -109,6 +118,9 @@ Module = Class("Module")
 Vehicle = {}
 Vehicle.__index = Vehicle
 function Vehicle:getComponent(class) return self.components[class] end
+function Vehicle:getComponentOfType(class)
+  for key, c in pairs(self.components) do if key == class or key:inheritsFrom(class) then return c end end
+end
 function Vehicle:getOrientation() return self.orientation end
 function Vehicle:getTrainComposition() return self.composition end
 function Vehicle:isCameraWithin(d) return cameraAt ~= nil and math.abs(cameraAt - self.center) <= d end
@@ -144,10 +156,10 @@ function makeComposition(dir, shift, mirrored)
       interiorCabLights = { { direction = 1, isOn = false, dimValue = 0 }, { direction = -1, isOn = false, dimValue = 0 } },
       exteriorLights = { { isOn = false, dimValue = 0 } } })
     v.components[LightManager] = lm
-    v.components[AudioManager] = new(AudioManager, { audioHorn = { { isActive = false, wasReleased = false } } })
+    v.components[HK_AudioComponent] = new(HK_AudioComponent, { audioHorn = { { isActive = false, wasReleased = false } } })
     v.components[DoorManager] = new(DoorManager, { cabDoors = {
       new(CabDoor, { doorStateIndex = 1, cabAnimSequences = { {}, {}, {} } }) } })
-    v.components[PIS] = new(PIS, { vehicle = v, played = {}, destinationData = { 1, "U1", "Uhlandstr." } })
+    v.components[Berlin_PIS] = new(Berlin_PIS, { vehicle = v, played = {}, destinationData = { 1, "U1", "Uhlandstr." } })
     v.cabs = { makeCab(1), makeCab(-1) }
     table.insert(c.vehicles, v)
   end
@@ -185,10 +197,10 @@ function physical(c, withCabs)
     for _, t in ipairs(lm.interiorCabLights) do add("%d c%s=%s", p, wend(t.direction), light(t)) end
     add("%d x=%s", p, light(lm.exteriorLights[1]))
     add("%d il=%d", p, lm.interiorLightState)
-    local horn = v.components[AudioManager].audioHorn[1]
+    local horn = v.components[HK_AudioComponent].audioHorn[1]
     add("%d horn=%s", p, tostring(horn.isActive and not horn.wasReleased))
     add("%d door=%d", p, v.components[DoorManager].cabDoors[1].doorStateIndex)
-    local d = v.components[PIS].destinationData
+    local d = v.components[Berlin_PIS].destinationData
     add("%d pis=%d/%s/%s", p, d[1], d[2], d[3])
     if withCabs then
       for _, cab in ipairs(v.cabs) do
@@ -306,6 +318,7 @@ def main():
                                                              "entries": to_py(d.entries)}))
         got = to_player9()
         g.MP_Vehicle.applyAll(g.MP_Vehicle)
+        g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
         return got
 
     def same(text, cabs):
@@ -338,7 +351,7 @@ def main():
       lm:_setLight(lm.interiorCabLights[1], true, 1)
       car(A, 3).components[LightManager]:_setLight(car(A, 3).components[LightManager].tailLights[2], true, 1)
       for _, v in ipairs(A.vehicles) do v.components[LightManager].interiorLightState = 2 end
-      for _, v in ipairs(A.vehicles) do v.components[PIS]:setDestination(5, "S9", "Sonderzug") end
+      for _, v in ipairs(A.vehicles) do v.components[Berlin_PIS]:setDestination(5, "S9", "Sonderzug") end
       car(A, 2).components[LightManager]:_setLight(car(A, 2).components[LightManager].exteriorLights[1], true, 0.3)
     ''')
     step()
@@ -364,7 +377,7 @@ def main():
       cab.interactables.throttle.valueCurrent = 0.65
       cab.agSpeed._valueLast = 0.42
       cab.modules[1].gauges[1]._valueLast = 0.8
-      car(A, 1).components[AudioManager]:setHornState(true)
+      car(A, 1).components[HK_AudioComponent]:setHornState(true)
       car(A, 1).components[DoorManager].cabDoors[1]:evaluateInteraction()
     ''')
     s0 = g.sounds
@@ -386,20 +399,60 @@ def main():
     got = step(0.25)
     got = got + step(0.3)
     check(len(got) == 1 and got[0]["entries"][0]["key"].endswith(":g:agSpeed"), "a gauge that moved: sent, alone")
-    lua.execute("car(A, 1).components[AudioManager]:setHornState(false)")
+    lua.execute("car(A, 1).components[HK_AudioComponent]:setHornState(false)")
     step()
     same("horn off", True)
 
-    print("== announcements")
-    lua.execute('car(A, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Bell", "/Game/A/Next" }, skipBell = true })')
-    check(len(g.car(g.A, 1).components[g.PIS].played) == 1, "the driver hears it")
-    lua.execute('car(B, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')
-    check(len(g.car(g.B, 1).components[g.PIS].played) == 0, "the puppet's own announcement stays silent")
+    print("== a short press of the horn, between two reports")
+    lua.execute('''hornLog = {}
+      local audio = car(B, 1).components[HK_AudioComponent]
+      audio.setHornState = function(self, on) table.insert(hornLog, { on = on, at = clock }); return AudioManager.setHornState(self, on) end
+      function frame() MP_Vehicle.watchHorn(driving, function(d) table.insert(sent, d) end) end''')
+
+    def frames(n, state=None):
+        for _ in range(n):
+            g.clock += 1 / 60
+            if state is not None:
+                lua.execute(f"car(A, 1).components[HK_AudioComponent]:setHornState({state})")
+            before = len(g.sent)
+            g.frame()
+            for i in range(before + 1, len(g.sent) + 1):
+                d = g.sent[i]
+                w.player_vehicle(5, wire(P.Msg.PLAYER_VEHICLE, {"trainId": d.trainId, "level": d.level, "entries": to_py(d.entries)}))
+
+    frames(3, "true")
+    frames(3, "false")
+    got = to_player9()          # both arrive in the same frame
+    check([(e["key"], e["num"]) for m in got for e in m["entries"]] == [("horn", 1), ("horn", 0)], "start and end are sent at once")
+    for _ in range(40):
+        frames(1, "false")
+        g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
+    horn_log = [(h.on, h.at) for h in g.hornLog.values()]
+    check([h[0] for h in horn_log] == [True, False] and 0.24 < horn_log[1][1] - horn_log[0][1] < 0.3,
+          "the others hear it all the same, for a moment")
+    lua.execute("hornLog = {}")
+    frames(60, "true")
+    to_player9()
+    g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
+    g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
+    check([h.on for h in g.hornLog.values()] == [True], "held: started once")
+    lua.execute("car(B, 1).components[HK_AudioComponent].setHornState = nil")
+    frames(1, "false")
+    to_player9()
+    g.MP_Vehicle.applyAllHorns(g.MP_Vehicle)
     step()
-    played = g.car(g.B, 1).components[g.PIS].played
+    same("horn off again", True)
+
+    print("== announcements")
+    lua.execute('car(A, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Bell", "/Game/A/Next" }, skipBell = true })')
+    check(len(g.car(g.A, 1).components[g.Berlin_PIS].played) == 1, "the driver hears it")
+    lua.execute('car(B, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')
+    check(len(g.car(g.B, 1).components[g.Berlin_PIS].played) == 0, "the puppet's own announcement stays silent")
+    step()
+    played = g.car(g.B, 1).components[g.Berlin_PIS].played
     check(len(played) == 1 and played[1].paths == "/Game/A/Bell|/Game/A/Next" and played[1].skipBell,
           "the driver's announcement plays on the same car of the puppet")
-    lua.execute('car(A, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "Shared/Sounds/MicRecording" } })')
+    lua.execute('car(A, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "Shared/Sounds/MicRecording" } })')
     check(len(g.driving.vehicleEvents or []) == 0, "microphone recordings are not sent")
 
     print("== further away: no cabs")
@@ -425,8 +478,8 @@ def main():
     check(sw.agSpeed.mpMirror is None, "gauges show the puppet's own values again")
     sw.agSpeed.updateGauge(sw.agSpeed, 10, 0.1)
     check(abs(sw.agSpeed._valueLast - 0.1) < 1e-6, "the puppet's gauge update works as before")
-    lua.execute('car(B, 1).components[PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')
-    check(len(g.car(g.B, 1).components[g.PIS].played) == 2, "its own announcements play again")
+    lua.execute('car(B, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')
+    check(len(g.car(g.B, 1).components[g.Berlin_PIS].played) == 2, "its own announcements play again")
 
     print()
     print("RESULT: " + ("ALL PASS" if not fails else f"{len(fails)} FAILED: " + "; ".join(fails)))

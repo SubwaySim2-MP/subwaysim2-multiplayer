@@ -54,6 +54,7 @@ MP_Msg = {
 	PLAYER_VEHICLE	= 56,	-- client -> server, on change: lights, cabs, announcements of the train the player drives
 	INTEREST		= 57,	-- client -> server, on change: how much of each player's train can be seen here
 	PLAYER_LOOK		= 59,	-- both directions: a player's character (client: playerId 0; server: whose)
+	MAP_CHECK		= 60,	-- client -> server, once when a mod's map has loaded: its track
 
 	-- unreliable, frequent
 	WORLD_CLOCK		= 40,	-- server -> clients, 1 Hz: date, time of day, time scale, weather preset
@@ -68,7 +69,8 @@ MP_Protocol.SCHEMA = {
 	-- game finds out that the versions differ
 	[MP_Msg.DISCOVER]		= { {"nonce", "u32"}, {"version", "u16"} },
 	[MP_Msg.SERVER_INFO]	= { {"nonce", "u32"}, {"version", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"players", "u8"}, {"maxPlayers", "u8"} },
-	[MP_Msg.JOIN_REQUEST]	= { {"nonce", "u32"}, {"version", "u16"}, {"playerName", "str"}, {"mapName", "str"}, {"modVersion", "str"} },
+	[MP_Msg.JOIN_REQUEST]	= { {"nonce", "u32"}, {"version", "u16"}, {"playerName", "str"}, {"mapName", "str"}, {"modVersion", "str"},
+								{"mapCheck", "str"} },	-- fingerprint of the own map's timetables (MP_MapCheck)
 	[MP_Msg.JOIN_ACCEPT]	= { {"nonce", "u32"}, {"playerId", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"worldTime", "u32"} },
 	[MP_Msg.JOIN_REJECT]	= { {"nonce", "u32"}, {"reason", "str"} },
 	[MP_Msg.PING]			= { {"seq", "u16"}, {"clientTime", "u32"}, {"rtt", "u16"} },
@@ -120,6 +122,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.AVATARS]		= { {"avatars", "list", { {"id", "u16"}, {"seq", "u16"}, {"state", "u8"}, {"x", "fix"}, {"y", "fix"}, {"z", "fix"}, {"yaw", "fix"}, {"speed", "fix"},
 								{"trainId", "u16"}, {"car", "u8"}, {"segment", "u16"}, {"distance", "fix"},
 								{"lx", "fix"}, {"ly", "fix"}, {"lz", "fix"}, {"lyaw", "fix"} } } },
+	-- the loaded map's track (MP_MapCheck)
+	[MP_Msg.MAP_CHECK]		= { {"segments", "str"}, {"length", "fix"}, {"signals", "str"} },
 	[MP_Msg.PLAYER_LOOK]	= { {"playerId", "u16"}, {"character", "str"} },
 	[MP_Msg.TRAIN_REMOVE]	= { {"trainId", "u16"}, {"reason", "u8"} },
 	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"} },

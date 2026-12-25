@@ -201,6 +201,7 @@ function MP_World:onReliableMessage(msgType, data)
 				train.doorMirror = nil;		-- the new driver's doors come with its own numbers
 				train.vehicleMirror = nil;	-- as do its lights and cabs (MP_Vehicle)
 				train.vehicleEvents = nil;
+				train.horns = nil;
 			end;
 			train.driverId = driverId;
 		end;

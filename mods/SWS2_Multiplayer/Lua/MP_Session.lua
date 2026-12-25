@@ -152,6 +152,10 @@ function MP_Session:onMessage(connection, msgType, data)
 	elseif msgType == MP_Msg.JOIN_REJECT then
 		if self.state == "joining" and fromServer and data.nonce == self.server.nonce then
 			self:stop("join rejected (" .. data.reason .. ")");
+		elseif self.state == "connected" and fromServer and data.nonce == self.server.nonce then
+			-- turned down later: the map has loaded and is not the server's (MP_MapCheck)
+			self:stop(data.reason);
+			MP_GameMode.showText("Multiplayer\n\n" .. data.reason .. ".");
 		end;
 
 	elseif msgType == MP_Msg.PONG then
@@ -203,11 +207,13 @@ function MP_Session.protocolMismatchText(serverVersion)
 end;
 
 function MP_Session:beginJoin(connection, info)
+	local mapCheck = MP_MapCheck.forJoin(info.mapName);		-- may take a moment: before the clock starts
 	self.state	= "joining";
 	self.server	= {
 		connection	= connection,
 		nonce		= makeNonce(),
 		serverName	= info.serverName,
+		mapCheck	= mapCheck,
 		joinStart	= MP_Net.now(),
 		lastRecv	= MP_Net.now(),
 		rtt			= 0,
@@ -266,6 +272,7 @@ function MP_Session:update(dt)
 				playerName	= MP_Session.getPlayerName(),
 				mapName		= MP_Session.getMapName(),
 				modVersion	= MP_Config.MOD_VERSION,
+				mapCheck	= self.server.mapCheck,
 			});
 		end;
 

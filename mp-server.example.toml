@@ -30,6 +30,12 @@ web_map = false
 # use it. The server has a minimum of its own; this can only raise it.
 # min_mod_version = "0.9.1"
 
+# On a mod's map, players need the same version of that mod as the one the map was exported
+# with: the server compares the timetables when they join and the track once their map has
+# loaded, and tells those who have another one. After an update of the mod, export the map
+# again. false lets everybody in and only writes the differences to the log.
+# check_map_mod = true
+
 # Repaints: for a train composition the timetables ask for, the compositions the server
 # spawns instead, with weights. In SubwaySim 2 a repaint is its own train composition
 # (a repaint mod's trainComposition). Names are content names as the game knows them;

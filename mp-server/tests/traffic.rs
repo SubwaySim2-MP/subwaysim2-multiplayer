@@ -182,6 +182,59 @@ fn take_over() {
     assert!(tr.trains[&t2].driver.is_none(), "handed back when the player leaves");
 }
 
+/// The signal out of a stop is clear when a train is due to leave, as in the game, which sets
+/// routes over the next stops: also for a train that comes in late, and for a player's train
+/// (until 0.9.2 the server only set that route once the departure time was over).
+#[test]
+fn signals_out_of_a_stop_are_clear_in_time() {
+    // long enough on the smaller map for the player to change ends
+    for (name, minutes) in [("Berlin", 25), ("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 100)] {
+        let Some(mut tr) = traffic(name, "2026-12-23", 15.0 * 60.0) else {
+            println!("SKIP: no data of {name}");
+            continue;
+        };
+        for _ in 0..(3 * 60 * 2) {
+            step(&mut tr, 0.5);
+        }
+        let ready = |t: &&mp_server::world::traffic::Train| t.state == State::Dwell && t.trip().is_some_and(|trip| !trip.hidden && !trip.is_service_run && trip.real.len() > t.stop_index + 8);
+        let mut driver: Option<Driver> = None;
+        // (player, late) -> (stops, signal clear when due)
+        let mut seen: std::collections::BTreeMap<(bool, bool), (u32, u32)> = Default::default();
+        let mut due: std::collections::HashSet<u16> = Default::default();
+        for _ in 0..(minutes * 60 * 2) {
+            if driver.is_none() {
+                if let Some(id) = tr.trains.values().find(ready).map(|t| t.id) {
+                    assert!(tr.take_over(id, 7).0);
+                    driver = Some(Driver { id, v: 0.0, doors: tr.trains[&id].doors == Doors::Open, door_timer: 0.0 });
+                }
+            }
+            // before the step: what stands and is due with it
+            let next = tr.clock.minutes + 0.5 / 60.0;
+            for t in tr.trains.values() {
+                let last = t.trip().is_none_or(|trip| t.stop_index + 1 >= trip.real.len());
+                if t.state != State::Dwell || last || t.turn_pending || t.parked {
+                    due.remove(&t.id);
+                } else if next >= t.depart_at.max(t.ready_at) && due.insert(t.id) {
+                    let e = seen.entry((t.driver.is_some(), t.depart_at < t.stopped_since.unwrap_or(next))).or_default();
+                    e.0 += 1;
+                    e.1 += t.signal_routes.iter().any(|r| r.odo > t.odo - 1.0 && r.clear_at <= next) as u32;
+                }
+            }
+            if let Some(d) = &mut driver {
+                d.step(&mut tr, 0.5);
+            }
+            step(&mut tr, 0.5);
+        }
+        println!("{name}: (player, late) -> (stops, clear when due) {seen:?}; {:?}", driver.as_ref().map(|d| &tr.trains[&d.id]).map(|t| (t.trip_index, t.describe(), t.odo, t.delay)));
+        let players: Vec<(u32, u32)> = seen.iter().filter(|x| x.0 .0).map(|x| *x.1).collect();
+        let (stops, clear) = players.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        assert!(stops >= 6 && clear as f64 >= 0.93 * stops as f64, "{name}: player's train, {clear} of {stops}");
+        let (stops, clear) = seen.iter().filter(|x| !x.0 .0).fold((0, 0), |a, b| (a.0 + b.1 .0, a.1 + b.1 .1));
+        assert!(stops > 100 && clear as f64 >= 0.93 * stops as f64, "{name}: AI trains, {clear} of {stops}");
+        assert!(tr.stats.player_spads == 0 && tr.stats.player_off_route == 0 && tr.check_overlaps().is_empty(), "{}", tr.stats);
+    }
+}
+
 /// 40 minutes of traffic per map: departures, routes, speed limits.
 #[test]
 fn departures_routes_speed_limits() {
@@ -316,6 +369,7 @@ fn doors_stay_open_between_trips() {
         for t in tr.trains.values().filter(|t| t.trip().is_some()) {
             if t.trip().unwrap().is_service_run {
                 assert!(t.doors != Doors::Open, "{}: train {} opens on a service run", tr.clock, t.id);
+                assert_eq!(t.load, 0.0, "{}: train {} has passengers on a service run", tr.clock, t.id);
             }
             if t.state != State::Dwell {
                 at_end.remove(&t.id);

@@ -31,6 +31,7 @@ use clap::Parser;
 
 use mp_server::config::FileConfig;
 use mp_server::gamedata::GameData;
+use mp_server::mapcheck::MapCheck;
 use mp_server::mapdata::MapData;
 use mp_server::server::{log, serve, Config};
 use mp_server::world::{fmt_g, weather_names, weather_preset, World};
@@ -260,6 +261,22 @@ async fn main_async(args: Args) -> Result<(), String> {
         log(format!("Repaints: {}", FileConfig::describe_repaints(&repaints)));
     }
 
+    let map_check = match (&map, &game) {
+        (Some(map), Some(game)) => MapCheck::new(&map_name, map, game, file.check_map_mod.unwrap_or(true)),
+        _ => None,
+    };
+    if let Some(c) = &map_check {
+        log(format!(
+            "Map mod {}: {} (timetables {}, track {}, {:.1} m, signals {})",
+            c.mod_name,
+            if c.enforce { "players need the same version" } else { "other versions may join (check_map_mod = false)" },
+            c.timetables,
+            c.segments,
+            c.track_length,
+            c.signals
+        ));
+    }
+
     let world = match (map, game) {
         (Some(map), Some(mut game)) if !args.no_traffic => {
             let (day, minute) = start_time(&args)?;
@@ -295,6 +312,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         password: file.password(),
         web_map: args.web_map || file.web_map,
         min_mod_version: file.min_mod_version()?,
+        map_check,
     };
     if cfg.password.is_some() && cfg.ws_port == 0 {
         log("The server has a password but no WebSocket port (--ws-port 0): only a game on this PC can join.");

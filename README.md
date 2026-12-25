@@ -97,6 +97,12 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
   server needs (`MIN_MOD_VERSION` in `mp-proto/src/version.rs`), can't join; the game's main
   menu says why. `min_mod_version = "0.9.1"` asks for a newer mod, for example after you
   handed out a new pak.
+- **Map mods:** on a mod's map, players need the same version of that mod as the one the map
+  was exported with. The game sends a fingerprint of the map's timetables when it joins and
+  of the track once the map has loaded (`Lua/MP_MapCheck.lua`); the server compares them with
+  its own data (`mp-server/src/mapcheck.rs`) and turns down who has another version, with
+  the reason. Differing signals only show up in the server's log. After an update of the
+  mod, export the map again. `check_map_mod = false` lets everybody in and only logs.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:
@@ -198,6 +204,8 @@ counts.
   it at a build elsewhere (e.g. while a running program locks `target/`).
 - `python tests/test_livemap.py [-v] [--release]` (as above): the live map's page, login and
   answers.
+- `python tests/test_mapcheck.py [-v] [--release]` (as `test_server.py`, but without game data):
+  players with the server's map mod, another version of it and none.
 - `python tests/test_mapexport.py` (lupa): the export mod's real scripts on a fake
   network; the Rust server loads the result.
 
