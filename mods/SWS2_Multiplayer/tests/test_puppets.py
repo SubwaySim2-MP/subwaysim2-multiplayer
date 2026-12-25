@@ -500,17 +500,24 @@ def main():
           "denied: message, out of the seat, nothing taken over")
     L.execute('cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()')
     L.execute('MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })')
-    check(L.eval("getmetatable(puppet().aiController) == TrainAIController") and L.eval("puppet().isAIControlled") is True
-          and L.eval("puppet().aiController.timetable.id") == "26-12-16_MB:0480_Zo:0500"
-          and L.eval("puppet().aiController.currentStopIndex") == max(L.eval("MP_World.trains[5].stopIndex") or 1, 1)
-          and L.eval("puppet().aiController.takeover") is True and L.eval("#freePlay.services") == 0,
-          "granted: the game's AI drives it here, departing from the stop (no player service)")
-    check(L.eval("lastMessage()") == "You have taken over U2 (26-12-16_MB:0480_Zo:0500). The AI drives it until you take control."
-          and L.eval("MP_Takeover.getMode()") == "ai", "the player is told the AI drives until they take control")
+    stop = max(L.eval("MP_World.trains[5].stopIndex") or 1, 1)
+    check(L.eval("MP_Takeover.getMode()") == "player" and L.eval("puppet().aiController") is None and L.eval("#freePlay.services") == 1
+          and L.eval("freePlay.services[1].timetable.id") == "26-12-16_MB:0480_Zo:0500"
+          and L.eval("freePlay.services[1].stopIndex") == stop and L.eval("freePlay.services[1].wasAI") is False,
+          "granted: the player drives at once, from the stop it stands at, AI already off (the cab stays on)")
+    check(L.eval("lastMessage()") == "You have taken over U2 (26-12-16_MB:0480_Zo:0500).", "and is told so, in the sandbox's words")
     check(L.eval("rawget(puppet(), 'onPassedStopSignal')") is None and L.eval("MP_Puppets.puppets[5].driven") is True,
           "the puppet lets go; the game's handlers for a player train apply")
     check(L.eval("MP_Takeover.isDriving(5)") is True and L.eval("MP_Takeover.canTakeOver(5)") is False, "the train is ours")
     L.execute('MP_World.trains[5].driverId = 3')
+
+    print("== let the AI drive")
+    L.execute("sent = {}; handled = MP_Takeover:onGameHandOver(freePlay, puppet())")
+    check(L.eval("handled") is True and L.eval("MP_Takeover.getMode()") == "ai" and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0
+          and L.eval("getmetatable(puppet().aiController) == TrainAIController")
+          and L.eval("puppet().aiController.timetable.id") == "26-12-16_MB:0480_Zo:0500" and L.eval("puppet().aiController.currentStopIndex") == stop,
+          "the game's hand-over to the AI: the local AI drives on, the train stays ours")
+    check(L.eval("trips[puppet()]") is None and L.eval("freePlay.service") is None, "player tasks and the local trip are gone")
 
     print("== the local AI may not remove the train")
     L.execute("puppet().aiController.timetable.runAIService = true")
@@ -557,21 +564,14 @@ def main():
     check(L.eval("freePlay.question") == "Do you want to take over U2 (26-12-16_MB:0480_Zo:0500)?",
           "sitting down in the cab asks as the sandbox does for an AI train")
     L.execute("puppet().aiController.currentStopIndex = 4; freePlay.yes()")
-    check(L.eval("#freePlay.services") == 1 and L.eval("freePlay.services[1].stopIndex") == 4
-          and L.eval("freePlay.services[1].timetable.id") == "26-12-16_MB:0480_Zo:0500" and L.eval("freePlay.services[1].wasAI") is False,
+    check(L.eval("#freePlay.services") == 2 and L.eval("freePlay.services[2].stopIndex") == 4
+          and L.eval("freePlay.services[2].timetable.id") == "26-12-16_MB:0480_Zo:0500" and L.eval("freePlay.services[2].wasAI") is False,
           "the game's take-over from the AI's stop, AI already off (the cab stays on)")
     check(L.eval("MP_Takeover.getMode()") == "player" and L.eval("puppet().aiController") is None
           and L.eval("lastMessage()") == "You have taken over U2 (26-12-16_MB:0480_Zo:0500).", "the player drives")
     check(L.eval("menuTitles()") == "Hand Over Service,Release Train", "menu: the sandbox's Hand Over Service, Release Train")
 
-    print("== let the AI drive")
-    L.execute("sent = {}; handled = MP_Takeover:onGameHandOver(freePlay, puppet())")
-    check(L.eval("handled") is True and L.eval("MP_Takeover.getMode()") == "ai" and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0
-          and L.eval("getmetatable(puppet().aiController) == TrainAIController") and L.eval("puppet().aiController.currentStopIndex") == 4,
-          "the game's hand-over to the AI: the local AI drives on, the train stays ours")
-    check(L.eval("trips[puppet()]") is None and L.eval("freePlay.service") is None, "player tasks and the local trip are gone")
-    L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes()")
-    check(L.eval("MP_Takeover.getMode()") == "player", "control taken again")
+    print("== hand over and take control again")
     L.execute("menuAction('Hand Over Service').run(freePlay)")
     check(L.eval("freePlay.question") == "Do you want to hand over U2 (26-12-16_MB:0480_Zo:0500) to the AI?", "the sandbox's question")
     L.execute("freePlay.yes()")
@@ -597,7 +597,7 @@ def main():
           and L.eval("getmetatable(puppet().aiController) == MP_PuppetController"), "the server takes the train back")
     L.execute("g_scenario.currentTask = nil; MP_World.trains[5].doors = 'open'; MP_World.trains[5].driverId = nil; "
               "MP_Takeover:prompt(freePlay, cab); freePlay.yes(); MP_Takeover:onReply({ trainId = 5, ok = 1 })")
-    check(L.eval("MP_Takeover.getMode()") == "ai", "and can be taken over again")
+    check(L.eval("MP_Takeover.getMode()") == "player", "and can be taken over again")
 
     print("== release")
     server["gone"] = False
@@ -623,7 +623,8 @@ def main():
     print("== end of the timetable: the next service")
     L.execute('MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()')
     L.execute('MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })')
-    check(L.eval("MP_Takeover.getMode()") == "ai", "taken over again")
+    check(L.eval("MP_Takeover.getMode()") == "player", "taken over again")
+    L.execute("menuAction('Hand Over Service').run(freePlay); freePlay.yes()")
     L.execute('''second = setmetatable({ id = "second", runAIService = true }, TT); third = setmetatable({ id = "third" }, TT)
       depot = setmetatable({ id = "depot", parks = true }, TT); second.followup = third; third.followup = depot
       puppet().timetable.followup = second; puppet().unassignWarned = nil
@@ -658,6 +659,18 @@ def main():
           and L.eval("getmetatable(puppet().aiController) == MP_PuppetController"),
           "the server takes it back (the game would have removed it)")
     L.execute('MP_World.trains[5].doors = "closed"')
+    run(3)
+
+    print("== the game refuses the service")
+    L.execute('''startService = freePlay.startService
+      function freePlay:startService(composition) self.service = { composition = composition }; return false, "no way" end
+      MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })
+      freePlay.startService = startService''')
+    check(L.eval("MP_Takeover.getMode()") == "ai" and L.eval("getmetatable(puppet().aiController) == TrainAIController")
+          and L.eval("puppet().aiController.takeover") is True and L.eval("freePlay.service") is None
+          and "The AI drives it until you take control" in L.eval("lastMessage()"), "the local AI drives it, the player is told")
+    L.execute("MP_Takeover:handBack('test'); MP_World.trains[5].doors = 'closed'")
     run(3)
 
     print("== no states from the server")

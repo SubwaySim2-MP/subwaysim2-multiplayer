@@ -9,13 +9,14 @@
 -- and sits down; the game asks whether to take over the service
 -- (SSB_FreePlayController:promptAITakeover, replaced for server trains). On "yes" the
 -- server is asked (TAKEOVER_REQUEST); when it grants it, the train is this client's:
+--   * mode "player": the player drives (SSB_FreePlayController:startService: player tasks
+--     for the timetable, displays), with the game's physics. This is where every take-over
+--     starts. The server still sets the signals (MP_Signals)
 --   * mode "ai": the game's own AI drives it here (TrainAIController with the train's
 --     timetable, as after the sandbox's hand-over to the AI): it waits for the
---     departure time, closes the doors and drives by the signals, which the server
---     still sets (MP_Signals). This is where every take-over starts
---   * mode "player": the player drives (SSB_FreePlayController:startService: player tasks
---     for the timetable, displays), with the game's physics. Menu action "Take control",
---     while the train stands (the game's take-over leaves the cab active)
+--     departure time, closes the doors and drives by the signals. Back to "player" with
+--     the menu action "Take control" or by sitting down in the cab, while the train stands
+--     (the game's take-over leaves the cab active)
 -- "Hand Over Service" (the sandbox's own menu tile and question, also its prompt after
 -- leaving the cab for long) goes back to mode "ai". At the end of the timetable the train
 -- goes on with its next service, in the same mode, as long as there is one (nextService).
@@ -214,7 +215,7 @@ function MP_Takeover:onReply(data)
 	end;
 end;
 
---- The server granted the take-over: the train is ours, the local AI drives it.
+--- The server granted the take-over: the train is ours and the player drives it.
 function MP_Takeover:startDriving(pending)
 	local trainId = pending.trainId;
 	local puppet = MP_Puppets.puppets[trainId];
@@ -232,10 +233,34 @@ function MP_Takeover:startDriving(pending)
 	MP_Puppets:release(trainId);		-- the puppet controller lets go
 	self.driving = { trainId = trainId, composition = composition, freePlay = pending.freePlay,
 		service = train.service, reportTimer = 0 };
-	self:startLocalAI(timetable, stopIndex, true);
+	log("Took over train %d (%s)", trainId, tostring(train.service));
+	if not self:startPlayer(pending.freePlay, timetable, stopIndex) then
+		self:startLocalAI(timetable, stopIndex, true);
+		pending.freePlay:showMessage(T("$MP_Takeover_AIDrives", serviceName(self.driving)));
+	end;
+end;
 
-	pending.freePlay:showMessage(T("$MP_Takeover_AIDrives", serviceName(self.driving)));
-	log("Took over train %d (%s): the local AI drives", trainId, tostring(train.service));
+--- The player drives our train: the sandbox's own take-over, from the stop stopIndex.
+---@return boolean started (if not, nothing drives the train)
+function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
+	local driving = self.driving;
+	local composition = driving.composition;
+	-- AI off first: the game's take-over then keeps the cab as it is (it shuts down the
+	-- active cab of a train it takes from the AI)
+	composition:setIsAIControlled(false);
+	driving.ai = nil;
+	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
+	if not ok or not started then
+		log("Train %d: taking control failed: %s", driving.trainId, tostring(ok and reason or started));
+		pcall(freePlay._clearPlayerTasks, freePlay);
+		pcall(freePlay._clearService, freePlay);
+		return false;
+	end;
+	driving.mode = "player";
+	driving.playerTimetable, driving.playerStop = timetable, stopIndex;
+	freePlay:showMessage("$SSB_FreePlay_ServiceTakenOver", serviceName(driving));
+	log("Train %d: the player has control", driving.trainId);
+	return true;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -409,22 +434,11 @@ function MP_Takeover:takeControl(freePlay)
 		return false;
 	end;
 
-	-- AI off first: the game's take-over then keeps the cab as it is (it shuts down the
-	-- active cab of a train it takes from the AI)
-	composition:setIsAIControlled(false);
-	driving.ai = nil;
-	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
-	if not ok or not started then
-		reason = ok and reason or started;
-		log("Train %d: taking control failed: %s", driving.trainId, tostring(reason));
+	if not self:startPlayer(freePlay, timetable, stopIndex) then
 		freePlay:showMessage("$SSB_FreePlay_TimetableAssignmentFailed");
 		self:startLocalAI(timetable, stopIndex, doorsOpen(composition));
 		return false;
 	end;
-	driving.mode = "player";
-	driving.playerTimetable, driving.playerStop = timetable, stopIndex;
-	freePlay:showMessage("$SSB_FreePlay_ServiceTakenOver", serviceName(driving));
-	log("Train %d: the player has control", driving.trainId);
 	return true;
 end;
 

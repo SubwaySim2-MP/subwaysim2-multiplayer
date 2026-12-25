@@ -16,12 +16,12 @@ nothing unless the launcher started the game: no network, no keys, no changes to
 (`Lua/MP_Gate.lua`). Single-player is untouched, also with the mod installed.
 
 In the game you start on foot at a station. To take over a train, sit down in its cab
-while it stands at a platform with open doors and confirm, as in the sandbox. The game's
-AI then keeps driving it for you until you take control: **Take Control** in the sandbox
-menu, or sit down in its cab again (while the train stands). The sandbox's **Hand Over
-Service** gives it back to the AI, and **Release Train** gives it back to the server. In
-the pause menu, **Leave Server** closes the game and **Reconnect** joins the same server
-again.
+while it stands at a platform with open doors and confirm, as in the sandbox. You drive it
+from then on, also its next services, as long as it has one. The sandbox's **Hand Over
+Service** lets the game's AI drive it for you, until you take control again: **Take
+Control** in the sandbox menu, or sit down in its cab (while the train stands). **Release
+Train** gives it back to the server. In the pause menu, **Leave Server** closes the game
+and **Reconnect** joins the same server again.
 
 Other players appear as their career driver character (the one picked in the game's
 career profile) with their name above them, within 500 m of you. In a train they ride
