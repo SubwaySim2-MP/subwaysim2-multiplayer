@@ -22,6 +22,9 @@
 -- goes on with its next service, in the same mode, as long as there is one (nextService).
 -- A player who stands for long although the signal lets the train go gets a warning, then
 -- the local AI drives (PLAYER_IDLE from the server, `idle_takeover` in its config).
+-- A player who passes a red signal gets their train put back before it while the screen is
+-- dark (onPassedRed). The game calls it passed only without a substitute signal, an order
+-- to drive on sight or the like.
 -- "Release Train" (menu), the end of the last service, leaving the session or the train
 -- going away give it back to the server; the puppet follows the server again where the
 -- train is.
@@ -44,6 +47,10 @@ MP_Takeover = MP_Takeover or {};
 
 local REPORT_INTERVAL	= 0.1;		-- s between position reports
 local REQUEST_TIMEOUT	= 5.0;		-- s waiting for the server's answer
+local RED_DISTANCE		= 10.0;		-- m before the red signal a train that passed it is put back (the server allows 50)
+local FADE_OUT			= 0.5;		-- s until the screen is dark
+local DARK				= 1.5;		-- s it stays dark
+local FADE_IN			= 1.0;		-- s until it is back
 
 MP_Takeover.stats = MP_Takeover.stats or { requested = 0, granted = 0, denied = 0, handedBack = 0 };
 
@@ -251,6 +258,7 @@ function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
 	-- active cab of a train it takes from the AI)
 	composition:setIsAIControlled(false);
 	driving.ai = nil;
+	self:watchRedSignals(composition);
 	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
 	if not ok or not started then
 		log("Train %d: taking control failed: %s", driving.trainId, tostring(ok and reason or started));
@@ -350,6 +358,88 @@ end;
 function MP_Takeover:onLocalServiceEnded(composition)
 	if MP_Takeover.isDrivingComposition(composition) and self.driving.mode == "ai" then
 		self.driving.serviceEnded = true;
+	end;
+end;
+
+---------------------------------------------------------------------------------------
+-- red signals
+
+--- Ours besides the game's own handler (statistics, the message; it would end a scenario).
+function MP_Takeover:watchRedSignals(composition)
+	composition.onPassedStopSignal = nil;		-- the class's
+	local onPassedStopSignal = composition.onPassedStopSignal;
+	composition.onPassedStopSignal = function(c, signal, ...)
+		if onPassedStopSignal ~= nil then
+			onPassedStopSignal(c, signal, ...);
+		end;
+		if SettingsManager ~= nil and SettingsManager.getIsRedSignalAllowed ~= nil and SettingsManager.getIsRedSignalAllowed() then
+			return;		-- the game's developer setting
+		end;
+		self:onPassedRed(c);
+	end;
+end;
+
+local function fade(value, duration)
+	pcall(function()
+		g_scenario:setScreenFade(value, duration, true);
+	end);
+end;
+
+--- The player's train has just passed a red signal with its front: it stops, the screen
+--- goes dark. updatePutBack does the rest.
+function MP_Takeover:onPassedRed(composition)
+	local driving = self.driving;
+	if not MP_Takeover.isDrivingComposition(composition) or driving.mode ~= "player" or self.putBack ~= nil then
+		return;
+	end;
+	self.putBack = { driving = driving, since = now(), limit = driving.signalLimit };
+	composition:setCurrentSpeed(0);
+	fade(1, FADE_OUT);
+	log("Train %d passed a red signal: it is put back before it", driving.trainId);
+end;
+
+--- The train stands until the screen is back; in the dark it is put back. Also when the
+--- train isn't ours any more: the screen must not stay dark.
+---@return boolean busy no reports of the train's position now
+function MP_Takeover:updatePutBack()
+	local putBack = self.putBack;
+	if putBack == nil then
+		return false;
+	end;
+	local driving = putBack.driving;
+	local composition = driving.composition;
+	local ours = self.driving == driving and driving.mode == "player" and not composition.killPending;
+	local time = now() - putBack.since;
+	if ours then
+		composition:setCurrentSpeed(0);
+		if putBack.placed == nil and time > FADE_OUT then
+			local direction = composition:getActiveDirection() == -1 and -1 or 1;
+			local ok, placed = pcall(MP_Puppets.putBack, composition, direction, RED_DISTANCE);
+			putBack.placed = ok and placed;
+			if putBack.placed then
+				-- the signal's "stop" is no limit yet, the one before it counts again
+				if SpeedLimitType ~= nil and putBack.limit ~= nil then
+					composition:setSpeedLimit(SpeedLimitType.Signal, putBack.limit);
+				end;
+			else
+				log("Train %d: cannot be put back: %s", driving.trainId, tostring(placed));
+			end;
+		end;
+	end;
+	if not ours or time > FADE_OUT + DARK then
+		self.putBack = nil;
+		fade(0, FADE_IN);
+		if ours and putBack.placed then
+			driving.freePlay:showMessage(T("$MP_Takeover_PutBack"));
+		end;
+	end;
+	return ours and putBack.placed == nil;
+end;
+
+--- The speed limit from the last signal, to have it back after passing a red one.
+local function rememberSignalLimit(driving)
+	if SpeedLimitType ~= nil and driving.composition.getSpeedLimit ~= nil then
+		driving.signalLimit = driving.composition:getSpeedLimit(SpeedLimitType.Signal);
 	end;
 end;
 
@@ -613,13 +703,14 @@ function MP_Takeover:report()
 		return;
 	end;
 	local doors = composition.allDoorsClosed ~= nil and not composition:allDoorsClosed();
-	MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, {
+	driving.lastReport = {
 		trainId		= driving.trainId,
 		segment		= segment,
 		distance	= distance,
 		speed		= composition:getCurrentSpeed(true),
 		doors		= doors and 1 or 0,
-	});
+	};
+	MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, driving.lastReport);
 	-- which doors: sides unlocked, single doors open (others see them on their puppets)
 	local ok, err = pcall(MP_Doors.report, driving, function(data)
 		MP_Net:send(connection(), MP_Msg.PLAYER_DOORS, data);
@@ -645,6 +736,7 @@ function MP_Takeover:updateNoPause(dt)
 
 	local driving = self.driving;
 	if driving == nil then
+		self:updatePutBack();		-- given back meanwhile
 		return;
 	end;
 	if MP_Session.state ~= "connected" or not MP_Puppets.isActive() then
@@ -690,6 +782,7 @@ function MP_Takeover:updateNoPause(dt)
 		self:updatePlayerStop();
 	end;
 
+	local passedRed = self:updatePutBack();
 	local ok, err = pcall(MP_Vehicle.watchHorn, driving, sendVehicle);
 	if not ok and not driving.vehicleWarned then
 		driving.vehicleWarned = true;
@@ -699,6 +792,17 @@ function MP_Takeover:updateNoPause(dt)
 	driving.reportTimer = driving.reportTimer - dt;
 	if driving.reportTimer <= 0 then
 		driving.reportTimer = REPORT_INTERVAL;
+		if passedRed then
+			-- for the others it stands where it last was before the signal
+			if driving.lastReport ~= nil then
+				driving.lastReport.speed = 0;
+				MP_Net:send(connection(), MP_Msg.PLAYER_TRAIN, driving.lastReport);
+			end;
+			return;
+		end;
+		if self.putBack == nil then
+			rememberSignalLimit(driving);
+		end;
 		local ok, err = pcall(self.report, self);
 		if not ok and not driving.warned then
 			driving.warned = true;

@@ -39,13 +39,29 @@ RailwaySystem = {
     return false
   end,
   walkOnSegment = function(s, d, by) return s, d + by end,
+  getPathByLength = function(s, d, by) return { s }, d + by, d, noTrack and 5 or 0 end,
   setSwitchesForPathSegments = function(segments) switchCalls = switchCalls + 1; return true end,
 }
 CCUtils = { flipSegments = function(t) local r = {} for i = #t, 1, -1 do r[#r + 1] = RailwaySystem.flipSegment(t[i], 0) end return r end }
 
 -- composition: x = position of its true front along segment 1, o = 1 if it faces along segment 1
 Composition = {}
-Composition.__index = Composition
+-- the game's position of a train: the front of its first car, whichever end leads
+Composition.__index = function(c, key)
+  if key == "virtualSegment" then return c.o == 1 and 1 or 2 end
+  if key == "virtualDistance" then return c.o == 1 and c.x or TRACK - c.x end
+  if key == "virtualLength" then return c.length end
+  return Composition[key]
+end
+function Composition:initVirtualTrain(seg, dist, bogie)
+  assert(bogie, "the position is the first bogie's")
+  self.x = seg == 1 and dist or TRACK - dist
+end
+function Composition:_onTrainEndChanged() self.signalsReset = (self.signalsReset or 0) + 1 end
+function Composition:updateLocation() self.located = self.x end
+function Composition:onPassedStopSignal(signal) self.passedRed = signal end
+function Composition:getSpeedLimit(limitType) return self.speedLimits ~= nil and self.speedLimits[limitType] or 999 end
+function Composition:setSpeedLimit(limitType, limit) self.speedLimits[limitType] = limit end
 compositions = {}
 function Composition:getTrainFront() if self.o == 1 then return 1, self.x end return 2, TRACK - self.x end
 function Composition:getTrainRear()
@@ -506,7 +522,8 @@ def main():
           and L.eval("freePlay.services[1].stopIndex") == stop and L.eval("freePlay.services[1].wasAI") is False,
           "granted: the player drives at once, from the stop it stands at, AI already off (the cab stays on)")
     check(L.eval("lastMessage()") == "You have taken over U2 (26-12-16_MB:0480_Zo:0500).", "and is told so, in the sandbox's words")
-    check(L.eval("rawget(puppet(), 'onPassedStopSignal')") is None and L.eval("MP_Puppets.puppets[5].driven") is True,
+    L.execute("puppet():onPassedStopSignal('S1'); passed = puppet().passedRed; MP_Takeover.putBack = nil")
+    check(L.eval("passed") == "S1" and L.eval("MP_Puppets.puppets[5].driven") is True,
           "the puppet lets go; the game's handlers for a player train apply")
     check(L.eval("MP_Takeover.isDriving(5)") is True and L.eval("MP_Takeover.canTakeOver(5)") is False, "the train is ours")
     L.execute('MP_World.trains[5].driverId = 3')
@@ -686,6 +703,78 @@ def main():
           "still away at the end of the service: the server gets the train back, whatever comes next")
     L.execute("MP_World.trains[5].doors = 'closed'; puppet().timetable.followup = nil")
     run(3)
+
+    print("== a red signal passed")
+    server["gone"] = True
+    L.execute('''SpeedLimitType = { Signal = 1 }; puppet().speedLimits = { [1] = 50 }; fades = {}
+      g_scenario.setScreenFade = function(s, value, duration, permanent) table.insert(fades, value) end
+      MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); sent = {}''')
+
+    def play(seconds, speed=None):
+        for _ in range(round(seconds / dt)):
+            g.clock = g.clock + dt
+            L.execute("MP_Puppets:updateNoPause(%f)" % dt)
+            c = g.puppet()
+            if speed is not None:
+                c.currentSpeed = speed
+            c.step(c, dt)
+            L.execute("MP_Takeover:updateNoPause(%f)" % dt)
+
+    def reports():
+        r = L.eval("sentOf(MP_Msg.PLAYER_TRAIN)")
+        return [r[i].data for i in range(1, len(r) + 1)]
+
+    play(1, 10.0)
+    before = reports()[-1]
+    signal = g.puppet().x
+    L.execute("sent = {}; puppet().speedLimits[1] = 0; puppet():onPassedStopSignal('S2'); puppet():onPassedStopSignal('S2')")
+    check(g.puppet().currentSpeed == 0 and L.eval("table.concat(fades, ',')") == "1" and g.puppet().passedRed == "S2",
+          "the train stops, the screen goes dark; the game's own handler runs too")
+    play(0.4, 0.05)
+    r = reports()
+    check(len(r) >= 3 and all(x.distance == before.distance and x.speed == 0 for x in r) and before.distance <= signal,
+          "the others see it stand before the signal")
+    play(0.3)
+    check(abs(g.puppet().x - (signal - 10)) < 0.1 and g.puppet().located == g.puppet().x and g.puppet().signalsReset is not None
+          and L.eval("table.concat(fades, ',')") == "1", "put back 10 m before the signal while it is dark")
+    check(L.eval("puppet().speedLimits[1]") == 50, "with the speed limit it had before the signal")
+    play(1.5)
+    check(L.eval("table.concat(fades, ',')") == "1,0" and L.eval("MP_Takeover.putBack") is None
+          and L.eval("lastMessage()") == "You passed a red signal. Your train is back in front of it.", "then the screen is back, the player is told")
+    check(abs(reports()[-1].distance - (signal - 10)) < 0.1 and L.eval("MP_Takeover.getMode()") == "player", "reported from there, the player still drives")
+    x = g.puppet().x
+    play(1, 5.0)
+    check(abs(g.puppet().x - x - 5) < 0.2, "and can drive on")
+    L.execute("fades = {}; noTrack = true; puppet():onPassedStopSignal('S2')")
+    x = g.puppet().x
+    play(3)
+    check(g.puppet().x == x and L.eval("table.concat(fades, ',')") == "1,0", "no room behind it: it stays, the screen comes back")
+    L.execute("noTrack = nil; fades = {}; puppet():onPassedStopSignal('S2'); MP_Takeover:handBack('test')")
+    play(0.1)
+    check(L.eval("table.concat(fades, ',')") == "1,0", "given back meanwhile: the screen doesn't stay dark")
+    L.execute("SettingsManager = { getIsRedSignalAllowed = function() return true end }; fades = {}")
+    L.execute('''MP_World.trains[5].driverId = nil; MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); puppet():onPassedStopSignal('S2')''')
+    check(L.eval("#fades") == 0, "not with the game's setting that allows it")
+    L.execute("SettingsManager, SpeedLimitType = nil, nil; puppet().speedLimits = nil; MP_Takeover:handBack('test'); MP_World.trains[5].doors = 'closed'")
+    server["gone"] = False
+    server["x"], server["v"] = g.puppet().x, 0.0
+    run(3)
+
+    print("== another player's train is put back")
+    spawned = g.MP_Puppets.stats.respawned
+    server["x"] -= 12
+    run(1)
+    check(abs(g.puppet().x - server["x"]) > 10, "a train of the server's: our puppet waits")
+    L.execute("MP_World.trains[5].driverId = 9")
+    run(1)
+    check(abs(g.puppet().x - server["x"]) < 0.1 and g.MP_Puppets.stats.putBack == 1 and g.MP_Puppets.stats.respawned == spawned,
+          "a player's: put back too, no respawn")
+    run(8, accel_to=8.0)
+    check(abs(g.puppet().x - server["x"]) < 3, "and follows it again")
+    run(12, accel_to=0.0)
+    L.execute("MP_World.trains[5].driverId = nil")
 
     print("== the game refuses the service")
     L.execute('''startService = freePlay.startService

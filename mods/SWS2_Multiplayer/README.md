@@ -20,7 +20,8 @@ while it stands at a platform with open doors and confirm, as in the sandbox. Yo
 from then on, also its next services, as long as it has one. The sandbox's **Hand Over
 Service** lets the game's AI drive it for you, until you take control again: **Take
 Control** in the sandbox menu, or sit down in its cab (while the train stands). **Release
-Train** gives it back to the server. In the pause menu, **Leave Server** closes the game
+Train** gives it back to the server. Pass a red signal and the screen goes dark for a
+moment: your train is back in front of it. In the pause menu, **Leave Server** closes the game
 and **Reconnect** joins the same server again.
 
 Other players appear as their career driver character (the one picked in the game's

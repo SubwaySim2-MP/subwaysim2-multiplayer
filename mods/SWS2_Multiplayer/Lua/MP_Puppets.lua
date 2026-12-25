@@ -59,6 +59,7 @@ local PATH_INTERVAL		= 0.2;		-- s between path lookups per train
 local HOP_LIMIT			= 24;		-- segments to search for the server's position
 local MAX_FOLLOW		= 800;		-- m: further ahead, respawn at the server's position
 local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove past it)
+local PUT_BACK			= 5.0;		-- m the train of a player stands behind ours: it was put back
 local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap
 local MAX_CORRECTION	= 3.0;		-- m/s, slower than the server (catching a train that is behind us)
 local MAX_CATCH_UP		= 1.0;		-- m/s, faster than the server: stays within the signals' limits
@@ -198,6 +199,41 @@ function MP_PuppetController:lookUp(state)
 	self.gapAt	= now();
 end;
 
+--- Puts a train back along the track it came on, without driving there: no signals are
+--- passed on the way. direction: the way it was going (its active direction).
+---@return boolean done
+function MP_Puppets.putBack(composition, direction, metres)
+	local segment, distance = RailwaySystem.walkOnSegment(composition.virtualSegment, composition.virtualDistance, -direction * metres);
+	if segment == nil then
+		return false;
+	end;
+	local segments, _, _, missing = RailwaySystem.getPathByLength(segment, distance, -composition.virtualLength);
+	if segments == nil or #segments < 1 or (missing or 0) > 0.01 then
+		return false;		-- no track for the whole train
+	end;
+	composition:setCurrentSpeed(0);
+	composition:initVirtualTrain(segment, distance, true);
+	composition._intersectingRails = nil;		-- the rail joints under it (TrainComposition_BogieEvents)
+	composition:_onTrainEndChanged();			-- signals: looks from here on
+	composition:updateLocation(0);
+	return true;
+end;
+
+--- Another player's train was put back before a red signal (MP_Takeover): so is ours.
+---@return boolean done
+function MP_PuppetController:followBack(state)
+	if state.driverId == nil or (state.speed or 0) > 0.1 or self.gap > -PUT_BACK then
+		return false;
+	end;
+	if not MP_Puppets.putBack(self.trainComposition, self.direction, -self.gap) then
+		return false;
+	end;
+	self.gap, self.gapAt, self.lastSpeed = 0, now(), 0;
+	self.history = {};
+	MP_Puppets.stats.putBack = (MP_Puppets.stats.putBack or 0) + 1;
+	return true;
+end;
+
 --- The server's train reversed: change ends as the game's AI does at a turnaround
 --- (TrainAIController.updateDeactivateCab / updateWalkToOtherCab): the cab in front is
 --- switched off (its driver figure goes), the driver walks through the train, and the cab
@@ -275,7 +311,7 @@ function MP_PuppetController:recordServer(state)
 		covered = math.max(state.distance - last.distance, 0);
 	elseif last ~= nil then
 		local connected, length = RailwaySystem.getDistanceBetweenSegments(last.segment, last.distance, state.segment, state.distance, HOP_LIMIT);
-		covered = connected and length or nil;
+		covered = connected and length ~= nil and length >= 0 and length or nil;
 	end;
 	if covered == nil or covered > HISTORY_JUMP then
 		-- it changed ends (its front is where its tail was), or was moved
@@ -406,6 +442,7 @@ function MP_PuppetController:drive(dt)
 			composition:setCurrentSpeed(0);
 			return;
 		end;
+		self:followBack(state);
 	else
 		self.gap = self.gap - math.abs(self.lastSpeed) * dt;		-- driven since the lookup
 	end;

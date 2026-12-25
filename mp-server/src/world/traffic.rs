@@ -95,6 +95,9 @@ const WALK_SPEED: f64 = 1.3888888888888888; // m/s the driver walks to the other
 const SECTIONS_AHEAD: usize = 10; // a trip plans the way to one more stop while it has at most as many route sections (ControlCenterTrip.executeCurrentCommand)
 const PLAYER_LEFT: f64 = 15.0; // m behind the stop point a player's train has left the stop, whatever the timetable
 const PLAYER_PASSED: f64 = 60.0; // m behind the stop point a player's train that moves on has passed the stop
+const PLAYER_BACK: f64 = 3.0; // m: a player's train this far behind its front here has moved back
+const PLAYER_BACK_MAX: f64 = 50.0; // m: the furthest it can (the client puts it back 10 m before a red signal it passed)
+const PLAYER_BACK_SPEED: f64 = 3.0; // m/s: and no faster
 pub const IDLE_TAKEOVER: f64 = 180.0; // s (real time) a player's train may stand although it may go (idle_takeover)
 const IDLE_WARNING: f64 = 60.0; // s before that its driver is warned
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
@@ -400,6 +403,8 @@ pub struct Train {
     /// s (real time) it has been standing with a player although it may go
     idle: f64,
     player_doors: bool,
+    /// the signal at the end of its authority, once a player has passed it (odo)
+    passed_end: Option<f64>,
     pub parked: bool,
     /// could not appear because the same trip is on the way already
     twin: bool,
@@ -574,6 +579,8 @@ pub struct Stats {
     pub player_off_route: u64,
     pub player_jumps: u64,
     pub player_spads: u64,
+    /// player trains that moved back (put back before a red signal)
+    pub player_back: u64,
     pub signal_limits: u64,
     pub one_block_aspects: u64,
     /// signals that show another aspect than the one chosen when their route was set
@@ -589,7 +596,7 @@ impl std::fmt::Display for Stats {
             f,
             "spawned {}, finished {}, removed stuck {}, spawn skipped {}, same trip already running {}, spawn moved {}, stops passed {}, held by signal {}, unroutable {}, platform fallback {}, platform switches {}, trips done {}, \
              routes set {} (cancelled {}, unmatched {}, partial {}), signals passed {} (without route {}), \
-             taken over {}, handed back {}, idle players {}, player off route {}, jumps {}, SPADs {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, route waits {:?}",
+             taken over {}, handed back {}, idle players {}, player off route {}, jumps {}, SPADs {}, moved back {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, route waits {:?}",
             self.spawned,
             self.finished,
             self.removed_stuck,
@@ -614,6 +621,7 @@ impl std::fmt::Display for Stats {
             self.player_off_route,
             self.player_jumps,
             self.player_spads,
+            self.player_back,
             self.signal_limits,
             self.one_block_aspects,
             self.aspects_settled,
@@ -988,6 +996,7 @@ impl Traffic {
                 report_new: false,
                 player_still: 0.0,
                 idle: 0.0,
+                passed_end: None,
                 player_doors: false,
                 parked: false,
                 twin: false,
@@ -2914,7 +2923,7 @@ impl Traffic {
         for i in (0..n).rev() {
             keep += 1;
             total += if i == n - 1 { dist } else { self.router.length(train.trail[i]) };
-            if total >= train.length + 1.0 {
+            if total >= train.length + if train.driver.is_some() { PLAYER_BACK_MAX } else { 1.0 } {
                 break;
             }
         }
@@ -3671,6 +3680,7 @@ impl Traffic {
             train.report_new = false;
             train.player_still = 0.0;
             train.idle = 0.0;
+            train.passed_end = None;
             train.player_doors = train.doors == Doors::Open;
             self.stats.taken_over += 1;
             self.log.push(format!("Train {} ({}) taken over by player {}", train.id, train.describe(), player_id));
@@ -3737,11 +3747,61 @@ impl Traffic {
         None
     }
 
+    /// How far (segment, distance) lies behind the train's front on the track it came from,
+    /// or None.
+    fn distance_behind(&self, train: &Train, segment: SegId, distance: f64) -> Option<f64> {
+        let mut s = train.front.1;
+        for (i, &seg) in train.trail.iter().rev().enumerate() {
+            if i > 0 {
+                s += self.router.length(seg);
+            }
+            if seg == segment {
+                return Some(s - distance);
+            }
+            if s > PLAYER_BACK_MAX {
+                break;
+            }
+        }
+        None
+    }
+
+    /// The player's train stands d metres further back on the track it came from: its client
+    /// put it back before a signal it passed at red (or it rolled back).
+    fn move_back(&mut self, train: &mut Train, d: f64) {
+        let (mut dist, mut left) = (train.front.1, d);
+        while left > dist && train.trail.len() > 1 {
+            left -= dist;
+            train.trail.pop();
+            let seg = *train.trail.last().unwrap();
+            train.route.insert(0, seg);
+            train.ahead_seen += 1;
+            dist = self.router.length(seg);
+        }
+        let moved = d - (left - dist).max(0.0);
+        train.front = (train.route[0], (dist - left).max(0.0));
+        train.odo -= moved;
+        if let Some(t) = train.target.as_mut() {
+            *t += moved;
+        }
+        if let Some(end) = train.passed_end.take().filter(|&end| end > train.odo) {
+            // before the signal again: whatever it got behind it is void
+            self.cancel_routes(train, &mut |_, e| e.odo < end - 0.5);
+            train.reserved.retain(|p| p.3 <= end + 0.01);
+            train.locks.retain(|l| l.1 <= end + 0.01);
+            (train.eoa, train.eoa_is_signal) = (end, true);
+        }
+        self.stats.player_back += 1;
+    }
+
     fn update_player_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {
         if train.report_new {
             train.report_new = false;
             let r = train.report.unwrap();
+            let behind = self.distance_behind(train, r.segment, r.distance);
             match self.route_distance(train, r.segment, r.distance) {
+                _ if r.speed <= PLAYER_BACK_SPEED && behind.is_some_and(|d| (PLAYER_BACK..=PLAYER_BACK_MAX).contains(&d)) => {
+                    self.move_back(train, behind.unwrap());
+                }
                 None => {
                     if train.state == State::Running && r.speed > 0.5 {
                         self.stats.player_off_route += 1;
@@ -3782,6 +3842,7 @@ impl Traffic {
                     train.describe(),
                     -s_eoa
                 ));
+                train.passed_end = Some(train.eoa);
                 train.eoa = train.odo; // count once; authority goes on from here
             }
             self.plan_ahead(train);
@@ -4642,6 +4703,90 @@ mod tests {
             step(&mut tr);
         }
         assert!(tr.notices.is_empty(), "switched off");
+    }
+
+    /// A player who passed a red signal is put back before it by the client: the server's
+    /// train goes back too, still has no route there, and goes on once the signal clears.
+    #[test]
+    fn trains_put_back_before_a_red_signal() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.2);
+            tr.update(0.2);
+        };
+        for _ in 0..600 {
+            step(&mut tr);
+        }
+        let ids: Vec<u16> = tr.trains.values().filter(|t| t.state == State::Dwell && t.doors == Doors::Open && !t.is_hidden()).map(|t| t.id).collect();
+        for (id, player) in ids.into_iter().zip(1..) {
+            tr.take_over(id, player);
+        }
+        // they drive at 10 m/s, through red signals too, 2 m or 0.5 m past them; every third
+        // one stands in the way of the others for a while
+        let mut passed: HashMap<u16, f64> = HashMap::new(); // train -> odo of the signal
+        let (mut back, mut cleared) = (0, 0);
+        for round in 0..3500 {
+            let driven: Vec<u16> = tr.trains.values().filter(|t| t.driver.is_some()).map(|t| t.id).collect();
+            for id in driven {
+                let t = &tr.trains[&id];
+                let (player, room, odo) = (t.driver.unwrap(), t.eoa - t.odo, t.odo);
+                if let Some(&signal) = passed.get(&id) {
+                    if t.eoa > signal + 1.0 {
+                        assert!(t.signal_routes.iter().any(|e| (e.odo - signal).abs() < 1.0), "train {id}: a route from the signal it stands at");
+                        passed.remove(&id);
+                        cleared += 1;
+                    } else {
+                        tr.player_report(id, player, t.front.0, t.front.1, 0.0, false);
+                    }
+                    continue;
+                }
+                let over = if player % 2 == 0 { 2.0 } else { 0.5 };
+                if t.state != State::Running || (player % 3 == 0 && round < 2000) || t.target.is_some_and(|x| x < 12.0) {
+                    tr.player_report(id, player, t.front.0, t.front.1, 0.0, t.state == State::Dwell);
+                    continue;
+                }
+                let red = t.eoa_is_signal && room <= 2.0;
+                let Some(at) = tr.pos_at(t, if red { room + over } else { 2.0 }) else { continue };
+                let (signal, stop) = (odo + room, t.target.map(|x| odo + x));
+                tr.player_report(id, player, at.0, at.1, 10.0, false);
+                if !red {
+                    continue;
+                }
+                step(&mut tr);
+                // the client puts it back 10 m before the signal
+                let t = &tr.trains[&id];
+                let d = t.odo - (signal - 10.0);
+                let tail = tr.router.tail_of(t.front, &t.trail, t.length + d);
+                let (mut left, mut place) = (d, t.front);
+                for &(seg, lo, hi) in &tail {
+                    if left <= hi - lo {
+                        place = (seg, hi - left);
+                        break;
+                    }
+                    left -= hi - lo;
+                }
+                tr.player_report(id, player, place.0, place.1, 0.0, false);
+                step(&mut tr);
+                let Some(t) = tr.trains.get(&id) else { continue };
+                assert!((t.odo - (signal - 10.0)).abs() < 0.01, "train {id}: {} m before the signal", signal - t.odo);
+                assert_eq!(t.front.0, place.0);
+                assert!((t.front.1 - place.1).abs() < 0.01 && t.route[0] == t.front.0 && *t.trail.last().unwrap() == t.front.0);
+                assert!(t.passed_end.is_none());
+                let stop_now = t.target.map(|x| t.odo + x);
+                assert!(stop.zip(stop_now).is_some_and(|(a, b)| (a - b).abs() < 0.01), "train {id}: its stop is where it was");
+                let length: f64 = tr.router.tail_of(t.front, &t.trail, t.length).iter().map(|p| p.2 - p.1).sum();
+                assert!(length > t.length - 10.5, "train {id}: its track is taken, {length} m");
+                back += 1;
+                passed.insert(id, signal);
+            }
+            step(&mut tr);
+        }
+        println!("{back} put back, {cleared} went on, {} counted as passed", tr.stats.player_spads);
+        assert!(back > 5 && cleared > 3 && tr.stats.player_spads > 0, "{back} put back, {cleared} went on");
+        assert_eq!(tr.stats.player_back, back);
     }
 
     fn drive_as_the_game(mut tr: Traffic, minutes: usize) -> [usize; 5] {
