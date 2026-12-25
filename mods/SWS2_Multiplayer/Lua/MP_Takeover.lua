@@ -19,7 +19,8 @@
 --     (the game's take-over leaves the cab active)
 -- "Hand Over Service" (the sandbox's own menu tile and question, also its prompt after
 -- leaving the cab for long) goes back to mode "ai". At the end of the timetable the train
--- goes on with its next service, in the same mode, as long as there is one (nextService).
+-- goes on with its next service, in the same mode, as long as there is one (nextService); a
+-- player sees a summary first and may release the train instead (MP_Debriefing).
 -- A player who stands for long although the signal lets the train go gets a warning, then
 -- the local AI drives (PLAYER_IDLE from the server, `idle_takeover` in its config).
 -- A player who passes a red signal gets their train put back before it while the screen is
@@ -138,6 +139,8 @@ local function nameOf(timetable, fallback)
 	return fallback ~= nil and fallback ~= "" and fallback or "?";
 end;
 
+MP_Takeover.nameOf = nameOf;
+
 local function serviceName(driving)
 	return nameOf(driving.composition.timetable, driving.service);
 end;
@@ -245,6 +248,7 @@ function MP_Takeover:startDriving(pending)
 	MP_Puppets:release(trainId);		-- the puppet controller lets go
 	self.driving = { trainId = trainId, composition = composition, freePlay = pending.freePlay,
 		service = train.service, reportTimer = 0 };
+	MP_Debriefing.startRecord(pending.freePlay.scenario);
 	log("Took over train %d (%s)", trainId, tostring(train.service));
 	if not self:startPlayer(pending.freePlay, timetable, stopIndex) then
 		self:startLocalAI(timetable, stopIndex, true);
@@ -472,6 +476,7 @@ function MP_Takeover:continueWithAI()
 	alwaysRuns(timetable);
 	composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
 	composition:assignTimetable(timetable, timetable.isAssignable == true, 1, true);
+	MP_Debriefing.startRecord(driving.freePlay ~= nil and driving.freePlay.scenario or nil);
 	log("Train %d: goes on with its next service", driving.trainId);
 	return true;
 end;
@@ -494,7 +499,7 @@ function MP_Takeover:continueWithPlayer(freePlay)
 	scenario.tasks:setMainVehicle(vehicle, false);
 	scenario.tasks:setPreviousTimetable(completed);
 	scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(timetable,
-		MP_Takeover.nextService(timetable) ~= nil and 1 or 0, true, 1, false);
+		MP_Debriefing.followupCount(timetable), true, 1, false);
 	scenario.lastPlayerVehicle = vehicle;
 	freePlay.serviceTimetable, freePlay.serviceStopIndex = timetable, 1;
 	driving.playerTimetable, driving.playerStop = timetable, 1;

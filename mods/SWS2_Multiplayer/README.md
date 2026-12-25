@@ -17,7 +17,10 @@ nothing unless the launcher started the game: no network, no keys, no changes to
 
 In the game you start on foot at a station. To take over a train, sit down in its cab
 while it stands at a platform with open doors and confirm, as in the sandbox. You drive it
-from then on, also its next services, as long as it has one. The sandbox's **Hand Over
+from then on, also its next services, as long as it has one. At the end of each service the
+game's summary of your drive appears, and you choose whether to continue with the train's
+next service or give it back. With the game's setting **Uninterrupted Timetable
+Transitions** you go on without being asked. The sandbox's **Hand Over
 Service** lets the game's AI drive it for you, until you take control again: **Take
 Control** in the sandbox menu, or sit down in its cab (while the train stands). **Release
 Train** gives it back to the server. Pass a red signal and the screen goes dark for a

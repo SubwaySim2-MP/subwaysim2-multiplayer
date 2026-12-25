@@ -118,6 +118,13 @@ local function defineScenarioClass()
 		end;
 	end;
 
+	-- the end of the player's service: the summary, and whether to go on
+	function Scenario:onLastTaskCompleted()
+		if not MP_Debriefing:onTasksCompleted(self) then
+			SSB_ScenarioSandboxMode.onLastTaskCompleted(self);
+		end;
+	end;
+
 	-- the sandbox menu, with only what doesn't change the server's world (installSandboxMenu)
 	function Scenario:hasSandboxMenu()
 		return true;
@@ -256,7 +263,7 @@ function MP_GameMode.installTakeover(freePlay)
 	end;
 	if SSB_FreePlayController ~= nil then
 		SSB_FreePlayController._getFollowupCount = function(timetable)
-			return MP_Takeover.nextService(timetable) ~= nil and 1 or 0;
+			return MP_Debriefing.followupCount(timetable);		-- the summary comes after each drive
 		end;
 	end;
 	-- The player's service needs a local trip, but not the game's "login" route to the

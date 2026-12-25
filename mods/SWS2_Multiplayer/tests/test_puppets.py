@@ -495,8 +495,9 @@ def main():
     check(g.MP_Puppets.stats.respawned == respawns, "caught up without a respawn")
 
     print("== take-over")
-    with open(os.path.join(LUA_DIR, "MP_Takeover.lua"), encoding="utf-8") as f:
-        L.execute(f.read())
+    for script in ("MP_Takeover.lua", "MP_Debriefing.lua"):
+        with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
+            L.execute(f.read())
     send()
     run(0.5)
     L.execute('MP_World.trains[5].doors = "closed"; MP_World.trains[5].service = "U2 07:21 MB->Zo"')

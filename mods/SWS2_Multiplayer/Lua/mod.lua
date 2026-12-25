@@ -22,6 +22,7 @@ return {
 		"MP_Puppets.lua",
 		"MP_Signals.lua",
 		"MP_Takeover.lua",
+		"MP_Debriefing.lua",
 		"MP_Vehicle.lua",
 		"MP_Avatars.lua",
 		"MP_Debug.lua",
