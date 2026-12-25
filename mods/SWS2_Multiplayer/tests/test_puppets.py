@@ -115,6 +115,8 @@ function TT:getTimetablePIS() if self.isServiceRun then return nil end return { 
 function TT:getStopIndexPIS(i) return i end
 function TT:getNumStops() return 10 end
 function TT:getStop(i) return { index = i, station = { nameShort = "S" .. i } } end
+function TT:getUniqueFollowupTimetable() return self.followup end
+function TT:isParking() return self.parks == true end
 function TT:shouldRunForCurrentDensity() return false end     -- low density: the game's AI would remove it
 timetableList = {
   setmetatable({ id = "26-12-15_Zo:0450_MB:0470" }, TT),
@@ -238,6 +240,17 @@ function freePlay:getActiveService()
   if s == nil or s.composition:getIsAIControlled() then return nil end
   return s.composition, s.timetable, s.stopIndex
 end
+-- the scenario's player tasks (SSB_TaskStack)
+freePlay.scenario = { tasks = { calls = {} }, startTask = function(s, task) s.currentTask = task end }
+for _, name in ipairs({ "clear", "setMainVehicle", "setPreviousTimetable" }) do
+  freePlay.scenario.tasks[name] = function(t, value) t.calls[name] = value or true end
+end
+function freePlay.scenario.tasks:generateFromTimetable(tt, count, direction, stopIndex, dontAssign)
+  self.generated = { timetable = tt, count = count, stopIndex = stopIndex, dontAssign = dontAssign }
+  return count > 0 and tt:getUniqueFollowupTimetable() or tt
+end
+function freePlay.scenario.tasks:getTask() return { timetable = self.generated.timetable, stopIndex = self.generated.stopIndex } end
+function Composition:getFirstVehicle() return self.vehicles[1] end
 function freePlay:_clearPlayerTasks() self.cleared = (self.cleared or 0) + 1 end
 function freePlay:_clearService() self.service = nil end
 function freePlay:_getDriverCab() if cab.currentUser ~= nil then return cab end end
@@ -607,11 +620,37 @@ def main():
     server["v"] = 0.0
     run(5)
 
-    print("== end of the timetable")
+    print("== end of the timetable: the next service")
     L.execute('MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()')
     L.execute('MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })')
     check(L.eval("MP_Takeover.getMode()") == "ai", "taken over again")
-    L.execute("sent = {}; puppet().aiController.finished = true")
+    L.execute('''second = setmetatable({ id = "second", runAIService = true }, TT); third = setmetatable({ id = "third" }, TT)
+      depot = setmetatable({ id = "depot", parks = true }, TT); second.followup = third; third.followup = depot
+      puppet().timetable.followup = second; puppet().unassignWarned = nil
+      sent = {}; puppet().aiController.finished = true''')
+    c = g.puppet()
+    c.step(c, dt)
+    L.execute("puppet().aiController.finished = nil")
+    c.step(c, dt)
+    L.execute("MP_Takeover:updateNoPause(%f)" % dt)
+    c.step(c, dt)
+    check(L.eval("MP_Takeover.getMode()") == "ai" and L.eval("puppet().aiController.timetable.id") == "second"
+          and L.eval("puppet().timetable.id") == "second" and L.eval("puppet().aiController.currentStopIndex") == 1
+          and L.eval("puppet().unassignWarned") is not True and not c.killPending and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0,
+          "the AI goes on with it from its first stop, the train stays ours (whatever the density)")
+    check(L.eval("lastMessage()") == "Next service: U2 (second)", "and the player is told")
+    L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes()")
+    L.execute("freePlay.scenario.lastPlayerTimetable = second; continued = MP_Takeover:continueWithPlayer(freePlay)")
+    check(L.eval("continued") is True and L.eval("freePlay.scenario.tasks.generated.timetable.id") == "third"
+          and L.eval("freePlay.scenario.tasks.generated.dontAssign") is False and L.eval("freePlay.scenario.tasks.generated.count") == 0
+          and L.eval("freePlay.scenario.tasks.calls.setPreviousTimetable.id") == "second"
+          and L.eval("freePlay.scenario.currentTask.timetable.id") == "third" and L.eval("MP_Takeover.driving.playerTimetable.id") == "third",
+          "the player's tasks go on with the next service, which the train gets too")
+    check(L.eval("MP_Takeover:continueWithPlayer(freePlay)") is False, "a train that is parked next has no next service")
+    L.execute("menuAction('Hand Over Service').run(freePlay); freePlay.yes()")
+
+    print("== end of the last service")
+    L.execute("puppet().timetable = third; sent = {}; puppet().aiController.finished = true")
     c = g.puppet()
     c.step(c, dt)
     L.execute("MP_Takeover:updateNoPause(%f)" % dt)

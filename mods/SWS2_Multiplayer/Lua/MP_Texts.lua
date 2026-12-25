@@ -22,6 +22,7 @@ MP_Texts = MP_Texts or {};
 MP_Texts.en = {
 	-- take-over (MP_Takeover)
 	MP_Takeover_AIDrives		= "You have taken over %s. The AI drives it until you take control.",
+	MP_Takeover_NextService		= "Next service: %s",
 	MP_Takeover_DrivenByOther	= "Another player drives this train.",
 	MP_Takeover_OnlyAtPlatform	= "Trains can only be taken over at a platform with open doors.",
 	MP_Takeover_ReleaseFirst	= "You have already taken over another train. Release it first.",
@@ -45,6 +46,7 @@ MP_Texts.en = {
 
 MP_Texts.de = {
 	MP_Takeover_AIDrives		= "Fahrt %s übernommen. Die KI fährt, bis du die Steuerung übernimmst.",
+	MP_Takeover_NextService		= "Nächste Fahrt: %s",
 	MP_Takeover_DrivenByOther	= "Diesen Zug fährt ein anderer Spieler.",
 	MP_Takeover_OnlyAtPlatform	= "Züge können nur am Bahnsteig mit offenen Türen übernommen werden.",
 	MP_Takeover_ReleaseFirst	= "Du hast schon einen anderen Zug übernommen. Gib ihn zuerst frei.",

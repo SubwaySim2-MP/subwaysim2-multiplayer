@@ -17,9 +17,11 @@
 --     for the timetable, displays), with the game's physics. Menu action "Take control",
 --     while the train stands (the game's take-over leaves the cab active)
 -- "Hand Over Service" (the sandbox's own menu tile and question, also its prompt after
--- leaving the cab for long) goes back to mode "ai". "Release Train" (menu), the end of
--- the timetable, leaving the session or the train going away give it back to the
--- server; the puppet follows the server again where the train is.
+-- leaving the cab for long) goes back to mode "ai". At the end of the timetable the train
+-- goes on with its next service, in the same mode, as long as there is one (nextService).
+-- "Release Train" (menu), the end of the last service, leaving the session or the train
+-- going away give it back to the server; the puppet follows the server again where the
+-- train is.
 -- Questions and messages are the sandbox's own texts where it has one ("$SSB_FreePlay_"),
 -- with the sandbox's service name ("U2 (Pankow - Ruhleben)"); the rest are MP_Texts.
 -- In both modes the server sees a player's train: every 0.1 s the client reports the
@@ -239,16 +241,24 @@ end;
 ---------------------------------------------------------------------------------------
 -- local AI
 
---- The game's AI may not remove a train the server owns: traffic density doesn't apply
---- (the server runs it), and the end of its timetable hands it back to the server.
-function MP_Takeover:guard(ai, timetable)
-	local composition = ai.trainComposition;
+--- The server runs it, whatever traffic density is set here.
+local function alwaysRuns(timetable)
 	timetable.shouldRunForCurrentDensity = function()
 		return true;
 	end;
+end;
+
+--- The game's AI may not remove a train the server owns: traffic density doesn't apply,
+--- and at the end of its timetable the next service follows, or the server gets it back.
+function MP_Takeover:guard(ai, timetable)
+	local composition = ai.trainComposition;
+	alwaysRuns(timetable);
 
 	local update = ai.update;
 	ai.update = function(controller, dt)
+		if MP_Takeover.isDrivingComposition(composition) and MP_Takeover.driving.serviceEnded then
+			return;		-- updateNoPause decides what comes next
+		end;
 		composition.mpNoDestroy = true;
 		local ok, err = pcall(update, controller, dt);
 		composition.mpNoDestroy = nil;
@@ -308,12 +318,69 @@ local function destroyLocalTrip(composition)
 	end;
 end;
 
---- The local AI finished the train's timetable: the server takes it back (and plans what
---- the train does next). Handled in the next update, outside the AI's own.
+--- The local AI finished the train's timetable. Handled in the next update, outside the
+--- AI's own.
 function MP_Takeover:onLocalServiceEnded(composition)
 	if MP_Takeover.isDrivingComposition(composition) and self.driving.mode == "ai" then
 		self.driving.serviceEnded = true;
 	end;
+end;
+
+---------------------------------------------------------------------------------------
+-- the next service
+
+--- The service the train goes on with after this one, or nil. The server moves the train on
+--- to the same one by itself (it plans by the same follow-ups). Being parked is no service.
+function MP_Takeover.nextService(timetable)
+	local nextTimetable = timetable ~= nil and timetable:getUniqueFollowupTimetable() or nil;
+	if nextTimetable == nil or nextTimetable:isParking() then
+		return nil;
+	end;
+	return nextTimetable;
+end;
+
+--- The local AI goes on with the train's next service, as the game's AI does
+--- (TrainComposition:onTimetableCompleted).
+---@return boolean continued
+function MP_Takeover:continueWithAI()
+	local driving = self.driving;
+	local composition, ai = driving.composition, driving.ai;
+	local timetable = MP_Takeover.nextService(composition.timetable or ai.timetable);
+	if timetable == nil then
+		return false;
+	end;
+	alwaysRuns(timetable);
+	composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
+	composition:assignTimetable(timetable, timetable.isAssignable == true, 1, true);
+	log("Train %d: goes on with its next service", driving.trainId);
+	return true;
+end;
+
+--- The player goes on with the train's next service: SSB_FreePlayController:
+--- continueWithFollowupService, but the train gets the timetable too (displays,
+--- announcements). In the sandbox its local trip does that; here the trip has no orders.
+---@return boolean continued
+function MP_Takeover:continueWithPlayer(freePlay)
+	local driving = self.driving;
+	local composition, scenario = driving.composition, freePlay.scenario;
+	local completed = scenario.lastPlayerTimetable or freePlay.serviceTimetable;
+	local timetable = MP_Takeover.nextService(completed);
+	if driving.mode ~= "player" or timetable == nil or composition:getIsAIControlled() then
+		return false;
+	end;
+	local vehicle = composition:getFirstVehicle();
+	scenario.currentTask = nil;
+	scenario.tasks:clear();
+	scenario.tasks:setMainVehicle(vehicle, false);
+	scenario.tasks:setPreviousTimetable(completed);
+	scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(timetable,
+		MP_Takeover.nextService(timetable) ~= nil and 1 or 0, true, 1, false);
+	scenario.lastPlayerVehicle = vehicle;
+	freePlay.serviceTimetable, freePlay.serviceStopIndex = timetable, 1;
+	driving.playerTimetable, driving.playerStop = timetable, 1;
+	scenario:startTask(scenario.tasks:getTask());
+	log("Train %d: the player goes on with its next service", driving.trainId);
+	return true;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -558,6 +625,14 @@ function MP_Takeover:updateNoPause(dt)
 		return;
 	end;
 	if driving.serviceEnded then
+		local ok, continued = pcall(self.continueWithAI, self);
+		if ok and continued then
+			driving.serviceEnded = nil;
+			driving.freePlay:showMessage(T("$MP_Takeover_NextService", serviceName(driving)));
+			return;
+		elseif not ok then
+			log("Train %d: cannot go on with its next service: %s", driving.trainId, tostring(continued));
+		end;
 		self:handBack("end of the timetable");
 		pcall(driving.freePlay.showMessage, driving.freePlay, "$SSB_FreePlay_ServiceFinished");
 		return;

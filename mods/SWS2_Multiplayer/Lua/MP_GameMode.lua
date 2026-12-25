@@ -243,6 +243,20 @@ function MP_GameMode.installTakeover(freePlay)
 		end;
 		return handOverService(fp, composition, ...);
 	end;
+	-- the next service of the train (MP_Takeover:continueWithPlayer); a train that is parked
+	-- after its service has none
+	local continueWithFollowupService = freePlay.continueWithFollowupService;
+	freePlay.continueWithFollowupService = function(fp, ...)
+		if fp.serviceComposition ~= nil and MP_Takeover.isDrivingComposition(fp.serviceComposition) then
+			return MP_Takeover:continueWithPlayer(fp);
+		end;
+		return continueWithFollowupService(fp, ...);
+	end;
+	if SSB_FreePlayController ~= nil then
+		SSB_FreePlayController._getFollowupCount = function(timetable)
+			return MP_Takeover.nextService(timetable) ~= nil and 1 or 0;
+		end;
+	end;
 	-- The player's service needs a local trip, but not the game's "login" route to the
 	-- next signal: the server sets this train's routes (MP_Signals), and they would
 	-- conflict ("Can't set a route from the current location").
