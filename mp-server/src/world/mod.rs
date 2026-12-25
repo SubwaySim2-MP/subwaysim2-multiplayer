@@ -21,7 +21,7 @@ use crate::gamedata::GameData;
 use crate::mapdata::MapData;
 use clock::WorldClock;
 use relay::Relay;
-use traffic::{Doors, Traffic};
+use traffic::{Doors, State, Traffic};
 
 pub const TICK: f64 = 0.2; // s real time between simulation updates and state messages
 pub const MAX_SUBSTEP: f64 = 0.5; // s simulated per traffic step
@@ -236,7 +236,8 @@ impl World {
         let mut out = vec![Out::unreliable(msg::WORLD_CLOCK, self.clock_message())];
         for train in self.traffic.trains.values() {
             out.push(Out::reliable(msg::TRAIN_SPAWN, self.traffic.spawn_message(train)));
-            if train.doors == Doors::Open {
+            // it stands at its stop, also without doors (parked); closing: it is about to leave
+            if train.state == State::Dwell && train.doors != Doors::Closing {
                 out.push(Out::reliable(msg::TRAIN_STOP, self.traffic.stop_message(train)));
             }
             if let Some(driver) = train.driver {

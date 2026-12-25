@@ -1393,6 +1393,8 @@ impl Traffic {
             self.emit(msg::TRAIN_SPAWN, m);
             if train.boards_at_stop() {
                 self.open_doors(&mut train, false);
+            } else {
+                self.notify_stop(&train); // no doors, but it stands there: parked trains are dark
             }
             self.trains.insert(train.id, train);
             return Ok(());
@@ -4501,6 +4503,32 @@ mod tests {
             }
         }
         assert!(known.len() > 40 && parked > 0 && early > 0, "{} {parked} {early}", known.len());
+    }
+
+    /// Clients are told that a train stands at its stop also when it opens no doors there: a
+    /// parked train is dark and has no driver only then (MP_Puppets.updateParked).
+    #[test]
+    fn clients_know_which_trains_stand() {
+        let Some(mut tr) = berlin(1.5 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let mut told: HashMap<i64, i64> = HashMap::new(); // train -> stop it stands at
+        for _ in 0..(5 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            for (t, d) in tr.events.drain(..) {
+                if t == msg::TRAIN_STOP {
+                    told.insert(d.int("trainId"), d.int("stopIndex"));
+                }
+            }
+        }
+        let parked: Vec<&Train> = tr.trains.values().filter(|t| t.state == State::Dwell && t.trip().unwrap().is_parking).collect();
+        println!("{} trains parked at {}", parked.len(), tr.clock);
+        assert!(parked.len() > 3, "{}", parked.len());
+        for t in parked {
+            assert_eq!(told.get(&(t.id as i64)), Some(&tr.stop_message(t).int("stopIndex")), "{}", t.describe());
+        }
     }
 
     /// Closing the doors, changing ends, the next trip from the same platform and the place
