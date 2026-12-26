@@ -40,6 +40,12 @@ pub const CLEAR_UNTIL_HOPS: usize = 30;
 pub const ROUTE_SETTING_MAX_ETA: f64 = 4.0;
 /// m/s the game's ETA assumes (RouteSection.getETA: length / 12 / 60)
 pub const ETA_SPEED: f64 = 12.0;
+/// RouteSection._updateWaitTimer: a stop's waiting time counts once the train is slower (m/s) ...
+pub const WAIT_TIMER_SPEED: f64 = 3.333333333333333;
+/// ... and on the last part of its route section, of this share of the section's length
+pub const WAIT_TIMER_SHARE: f64 = 0.4;
+/// ... or this long (m), if that is less
+pub const WAIT_TIMER_LENGTH: f64 = 80.0;
 /// s: ControlCenter.routeSettingDelayMax (min 0)
 pub const ROUTE_SETTING_DELAY_MAX: f64 = 1.5;
 /// s: InterlockingManager.AUTO_BLOCK_ROUTING_TIME
@@ -70,6 +76,13 @@ pub struct Rule {
     pub reservation: Option<Reservation>,
     /// s (min, max): math.random(min, max) before the departure
     pub departure_delay: Option<(i64, i64)>,
+    /// not for trains with one of these destinations (excludeDestinations), in lower case
+    pub not_for: Vec<String>,
+}
+
+/// excludeDestinations of an interlocking route, as the game compares them.
+pub fn excluded_destinations(route: &Value) -> Vec<String> {
+    texts(route, "excludeDestinations").iter().map(|d| d.to_ascii_lowercase()).collect()
 }
 
 impl Rule {
@@ -157,6 +170,7 @@ impl Clearance {
                     .collect(),
                 reservation,
                 departure_delay: delay(obj_get(route, "departureSignalDelay")),
+                not_for: excluded_destinations(route),
             });
         }
         let sequential = data.interlocking_count > 0;
@@ -191,14 +205,20 @@ impl Clearance {
     /// The interlocking route of `signal` for a train's path (InterlockingManager.
     /// getRouteForSection: _findMatchingRoute, not an aspect check): the first one the
     /// train came for (`from`, the signals of its routes before) whose target lies on the
-    /// path ahead, after its vias. `path`: names of the signals and markers ahead.
-    pub fn rule(&self, signal: &str, came_from: &[String], path: &[&str]) -> Option<&Rule> {
+    /// path ahead, after its vias, and that isn't excluded for its destination. `path`: names of
+    /// the signals and markers ahead.
+    pub fn rule(&self, signal: &str, came_from: &[String], path: &[&str], destination: Option<&str>) -> Option<&Rule> {
         self.rules.get(signal)?.iter().find(|r| {
             if !r.from.is_empty() && !r.from.iter().any(|f| came_from.contains(f)) {
                 return false;
             }
-            r.leads_over(path)
+            r.leads_over(path) && !destination.is_some_and(|d| r.not_for.iter().any(|x| x == d))
         })
+    }
+
+    /// Does it depend on the train's destination which route of `signal` it gets?
+    pub fn asks_destination(&self, signal: &str) -> bool {
+        self.rules.get(signal).is_some_and(|rules| rules.iter().any(|r| !r.not_for.is_empty()))
     }
 
     /// Does any route of `signal` lead over this path (InterlockingManager._hasRouteForPath)?

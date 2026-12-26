@@ -51,6 +51,7 @@ fn loads_and_queries_the_export() {
     assert!(a.routes[1].target.as_deref() == Some("Sig_D") && a.routes[1].shunting, "route target and shunting flag");
     let lf = m.signal("Lf_1").unwrap();
     assert!(lf.speed_limit == Some(40.0) && lf.is_speed_sign(), "speed limit signal (type Sign)");
+    assert!(lf.immediate_limit && lf.supersedes_limits && !a.immediate_limit, "how its limit takes effect");
     let along: Vec<&str> = m.signals_by_segment[&1].iter().map(|&i| m.signals[i].id.as_str()).collect();
     assert_eq!(along, ["Sig_A", "Lf_1"], "signals sorted along the segment");
 

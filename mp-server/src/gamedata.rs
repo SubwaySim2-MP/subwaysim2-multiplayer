@@ -29,6 +29,8 @@ pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
 pub const FORMAT_LEGACY: &str = "UBahnSimBerlin_Multiplayer.gamedata";
 pub const FORMAT_VERSION: i64 = 1;
 pub const VIRTUAL_PLATFORM: &str = "99";
+/// InterlockingManager.DESTINATION_NOT_IN_SERVICE
+pub const NOT_IN_SERVICE: &str = "#notinservice";
 const DEFAULT_PASS_BY_SPEED: f64 = 20.0;
 /// SimpleInterlocking.DEFAULT_MAX_BLOCKS_AHEAD
 const DEFAULT_MAX_BLOCKS_AHEAD: i64 = 3;
@@ -101,6 +103,14 @@ pub struct Stop {
     pub wait_for_departure: bool,
     /// minutes ahead the routes on from here may be set (ControlCenterTrip: default 4)
     pub route_setting_max_eta: Option<f64>,
+    /// s a train waits here before the routes on are set
+    pub route_setting_wait_timer: Option<f64>,
+    /// the routes on from here are set only once the train is here (waitForDepartureApproval)
+    pub departure_approval: bool,
+    /// the route into the stop may be set with a train on its track: then it is on sight
+    pub allow_on_sight: bool,
+    /// a destination of its own that the trains show from here on (pisData)
+    pub custom_destination: Option<Box<CustomDestination>>,
     pub alt_platforms: Vec<String>,
     /// the way here, where the shortest one is not the regular one (ControlCenterTrip.
     /// runPathfindingWithVias)
@@ -115,12 +125,30 @@ pub struct Stop {
     pub off_map: bool,
 }
 
+/// pisData.customDestination and customDestinationText of a stop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomDestination {
+    /// only for trains that stop at this station
+    pub station: Option<String>,
+    /// else the station's name
+    pub text: Option<String>,
+}
+
+fn station_ref(v: Option<&Value>) -> Option<&str> {
+    match v {
+        Some(Value::Object(o)) => o.get("$station").and_then(|s| s.as_str()),
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
 impl Stop {
     fn parse(v: &Value) -> Stop {
-        let station = match obj_get(v, "station") {
-            Some(Value::Object(o)) => o.get("$station").and_then(|s| s.as_str()).unwrap_or(""),
-            Some(Value::String(s)) => s,
-            _ => "",
+        let station = station_ref(obj_get(v, "station")).unwrap_or("");
+        let pis = obj_get(v, "pisData");
+        let custom = CustomDestination {
+            station: pis.and_then(|p| station_ref(obj_get(p, "customDestination"))).map(str::to_string),
+            text: pis.and_then(|p| as_str(obj_get(p, "customDestinationText"))).map(str::to_string),
         };
         Stop {
             station: station.to_string(),
@@ -137,6 +165,10 @@ impl Stop {
             force_show_pis: truthy(obj_get(v, "forceShowPIS")),
             wait_for_departure: truthy(obj_get(v, "waitForDeparture")),
             route_setting_max_eta: as_f64(obj_get(v, "routeSettingMaxETA")),
+            route_setting_wait_timer: as_f64(obj_get(v, "routeSettingWaitTimer")),
+            departure_approval: obj_get(v, "waitForDepartureApproval").is_some_and(|a| !a.is_null()),
+            allow_on_sight: truthy(obj_get(v, "allowOnSight")),
+            custom_destination: (custom.station.is_some() || custom.text.is_some()).then(|| Box::new(custom)),
             alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
             via: arr(obj_get(v, "via")).iter().filter_map(Waypoint::parse).collect(),
             direction: as_i64(obj_get(v, "direction")).filter(|d| (1..=2).contains(d)).map(|d| d as usize),
@@ -196,6 +228,8 @@ pub struct Timetable {
     pub source_id: Option<i64>,
     pub followup_id: Option<i64>,
     pub last_stop_index: Option<i64>,
+    /// the train goes on with the next trip (continueToFollowup)
+    pub continues: bool,
     /// a course number the map gives the trip (Timetable.setServiceNumber)
     pub service_no: Option<i64>,
 }
@@ -237,6 +271,7 @@ impl Timetable {
             source_id: timetable_ref(obj_get(v, "sourceTimetable")),
             followup_id: timetable_ref(obj_get(v, "followupTimetable")),
             last_stop_index: as_i64(obj_get(v, "lastStopIndex")),
+            continues: obj_get(v, "continueToFollowup").is_none_or(|b| truthy(Some(b))),
             service_no: as_i64(obj_get(v, "serviceNo")),
         }
     }
@@ -269,6 +304,21 @@ impl Timetable {
         let last = self.last_index();
         let passenger = (0..=last).rev().find(|&k| self.stops.get(k).is_some_and(|s| s.open_doors || s.force_show_pis));
         self.real[i] >= passenger.unwrap_or(last)
+    }
+
+    /// Timetable.continueToFollowupWithPassengers(false): passengers for the next trip stay on.
+    fn keeps_passengers_for(&self, next: &Timetable) -> bool {
+        let last = self.last_index();
+        let (Some(stop), Some(first)) = (self.stops.get(last), next.stops.first()) else { return false };
+        let ends_with_passengers = stop.open_doors || stop.force_show_pis || !self.stops[..last].iter().any(|s| s.open_doors || s.force_show_pis);
+        if !self.continues || next.is_service_run || !ends_with_passengers {
+            return false;
+        }
+        let shares_tracks = stop.track_station != stop.station && first.track_station != first.station && stop.track_station == first.track_station;
+        if (stop.station == first.station || shares_tracks) && stop.platform != first.platform {
+            return false;
+        }
+        !stop.turn_around
     }
 
     /// Is the stop (index into `real`) the last one the game runs?
@@ -422,6 +472,10 @@ pub struct GameData {
     pub map_name: String,
     pub imported_at: String,
     pub station_names: HashSet<String>,
+    /// settings the server has no rule for (settings.rs), for the log
+    pub unknown_settings: Vec<String>,
+    /// short name -> nameFull
+    full_names: HashMap<String, String>,
     pub timetables: HashMap<i64, Arc<Timetable>>,
     pub schedule: Vec<i64>,
     /// Lua wday (Sunday = 1) -> trips of that day's plan, in order
@@ -571,8 +625,14 @@ impl GameData {
         let map_plugin = obj_get(v, "mapPlugin").and_then(|p| {
             Some((as_str(obj_get(p, "kind"))?.to_string(), as_str(obj_get(p, "name"))?.to_string()))
         });
+        let full_names = obj_get(v, "stations")
+            .and_then(|s| s.as_object())
+            .map(|m| m.iter().filter_map(|(k, s)| Some((k.clone(), as_str(obj_get(s, "nameFull"))?.to_string()))).collect())
+            .unwrap_or_default();
         Ok(GameData {
             source,
+            unknown_settings: crate::settings::unknown_settings(v),
+            full_names,
             map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
             imported_at: obj_get(v, "importedAt").map(value_text).unwrap_or_default(),
             station_names: obj_get(v, "stations")
@@ -620,6 +680,37 @@ impl GameData {
         let mut off: Vec<String> = off.into_iter().collect();
         off.sort();
         off
+    }
+
+    /// The destination a train shows before the stop `index` (into `stops`) of the first of these
+    /// trips, in lower case, as interlocking routes exclude them (InterlockingManager.
+    /// _getDestination, Timetable.getDestinationDisplayData).
+    pub fn destination(&self, trips: &[Arc<Timetable>], index: usize) -> Option<String> {
+        let trip = trips.first()?;
+        if trip.is_service_run {
+            return Some(NOT_IN_SERVICE.to_string());
+        }
+        let shows = |s: &Stop| s.open_doors || s.force_show_pis;
+        // also behind the stop where the trip ends early
+        let last = trip.stops.iter().rposition(shows).unwrap_or(trip.last_index());
+        // the stop before `index`, counted from 1 (0: none)
+        if last < index {
+            if let Some(next) = trips.get(1).filter(|n| trip.followup_id == Some(n.id) && trip.keeps_passengers_for(n)) {
+                if !next.stops.is_empty() {
+                    return self.destination(&trips[1..], 1);
+                }
+            }
+        }
+        let name = |station: &str| self.full_names.get(station).map_or(station, |n| n.as_str()).to_ascii_lowercase();
+        let calls_at = |station: &str| trip.stops[..=last].iter().any(|s| s.station == station && s.open_doors && s.stop_at_station);
+        for custom in trip.stops.get(index.saturating_sub(1)..=last).into_iter().flatten().filter_map(|s| s.custom_destination.as_ref()) {
+            match (&custom.station, &custom.text) {
+                (Some(station), text) if calls_at(station) => return Some(text.as_ref().map_or_else(|| name(station), |t| t.to_ascii_lowercase())),
+                (None, Some(text)) => return Some(text.to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+        trip.stops.get(last).map(|s| name(&s.station))
     }
 
     /// The day's trips as the game dispatches them, in order: the date's own plan when

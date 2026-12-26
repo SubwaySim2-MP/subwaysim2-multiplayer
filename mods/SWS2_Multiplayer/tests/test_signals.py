@@ -465,9 +465,36 @@ g_controlCenter = saved_cc""")
     check(ev("last().forceOnSight") is True, "the stop asks for it: so does the route section")
     ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", onSight = 0 }); step()')
     check(ev("last().forceOnSight") is None and ev("MP_World.routeCount") == 1, "no longer: a new route section without")
+    ex("function RouteSection:setAllowOnSight(on) self.allowOnSight = on end")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", onSight = 3 }); step()')
+    check(ev("last().forceOnSight and last().allowOnSight") is True, "3: also set with a train on its track")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", onSight = 0 }); step()')
+    check(ev("last().allowOnSight") is None and ev("MP_World.routeCount") == 1, "and no longer")
     ex("Signal_AspectType = { Clear = 1, Stop = 2, OnSight = 4, Override = 5 }")
     check([ev(f"MP_Signals.isForOnSight({{ aspects = {{ X = {{ aspect = {t} }} }} }}, 'X')") for t in (1, 2, 4, 5)] == [False, False, True, True],
           "an aspect lets a train run on sight by its type, whatever the map calls it")
+
+    print("== the signal shows what the server expects, or the log says so")
+    ex('''compared = {}; beforeCompare = MP_Net.log
+          MP_Net.log = function(text, ...) local s = string.format(text, ...); if s:find("the server expects", 1, true) then table.insert(compared, s) end end
+          function expect(aspect, speed) send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", aspectRoute = "a-1", onSight = 0,
+            shownAspect = aspect, shownSpeed = speed }) end
+          A.currentAspect, A.getSpeedLimit = "Hp2", function() return 40 end; expect("Hp1", 70); step(5)''')
+    check(ev("#compared") == 0 and not ev("MP_Signals.stats.differs"), "not before the route is shown")
+    ex("last().onRouteSetCalled = true; step(1)")
+    check(ev("#compared") == 0, "a moment later nothing yet")
+    ex("step(5)")
+    check(ev("#compared") == 1 and "shows Hp2 40 for train 5" in ev("compared[1]") and "the server expects Hp1 70" in ev("compared[1]"),
+          "then once: " + str(ev("compared[1]")))
+    ex('expect("Hp2", 40); step(5)')
+    check(ev("#compared") == 1 and ev("MP_Signals.stats.asExpected") == 1, "the server expects something else now: they agree")
+    ex('expect("Hp2", 25); step(5)')
+    check(ev("#compared") == 2 and "Hp2 25" in ev("compared[2]"), "the right aspect with another speed")
+    ex('expect("Hp2", 0); step(5); expect("", 0); step(5)')
+    check(ev("#compared") == 2 and ev("MP_Signals.stats.asExpected") == 2, "speed or aspect not known: not compared")
+    ex('last()._hasTrainEntered = true; expect("Hp1", 70); step(5)')
+    check(ev("#compared") == 2, "nor once the train has passed the signal")
+    ex("MP_Net.log = beforeCompare; last()._hasTrainEntered = false; last().onRouteSetCalled = nil; A.currentAspect, A.getSpeedLimit = nil, nil")
 
     print("== a signal back at stop although its route is set and its train not there yet")
     ex("""route5 = last(); route5.onRouteSetCalled = true; A.currentAspect = "H1"; told = 0

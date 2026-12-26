@@ -75,6 +75,7 @@ const PLAYER_STOP_STILL: f64 = 2.0; // s standing still before it counts
 const PLAYER_JUMP: f64 = 80.0; // m: a report further ahead than this per report is a jump
 const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed (see waits_for_timetable)
 const REVERSE_PENALTY: f64 = 2000.0; // m: prefer paths without reversing mid-trip
+const ON_SIGHT_GAP: f64 = 10.0; // m a train on sight stops behind the one on its track (own value: the game has none)
 const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point belongs to the stop
 const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
 const FROM_LOOKBACK: usize = 4; // InterlockingManager.FROM_LOOKBACK_SECTIONS
@@ -239,12 +240,26 @@ pub struct RouteEntry {
     pub speed: Option<f64>,
     /// self-block signal: (speed with free blocks, speed with one free block)
     pub self_block: Option<(Option<f64>, Option<f64>)>,
+    /// set with a train on its track (allowOnSight): the clients' game may set it too
+    pub allow_occupied: bool,
+    /// the aspect every game should show for it (for the clients' log), as far as the export tells
+    pub shown: Option<String>,
     /// the interlocking route its aspect comes from
     pub aspect: Option<Choice>,
     /// names of the signals of the train's routes before this one, the newest last
     came_from: Vec<String>,
     /// minutes when the aspect is chosen for good, just before the signal shows; None: it is
     choose_at: Option<f64>,
+}
+
+impl RouteEntry {
+    /// km/h that MainSignal.getSpeedLimit gives in every game, 999 without a limit; 0: not known.
+    fn shown_speed(&self) -> i64 {
+        match self.shown {
+            Some(_) => self.speed.map_or(999, |v| round_half_even(v) as i64),
+            None => 0,
+        }
+    }
 }
 
 /// A part of a train's route that the game keeps locked until the whole train has left it
@@ -389,10 +404,16 @@ pub struct Train {
     pub reserved: Vec<(SegId, f64, f64, f64)>,
     /// what its routes lock besides their track (crossings.rs): (lock, odo where the tail frees it)
     locks: Vec<(Lock, f64)>,
+    /// m/s, of the speed limit signs
     pub sign_limit: Option<f64>,
+    /// m/s, of the temporary ones, which the game keeps apart
+    pub temp_limit: Option<f64>,
+    /// m/s, of the main signals and signal boards
     pub signal_limit: Option<f64>,
     /// of the signs and signals the front has passed, for its first and last bogie
     pending_limits: Vec<LimitChange>,
+    /// odo of a sign that ended every other limit: the track's limit before it doesn't count any more
+    limits_from: Option<f64>,
     pub depart_at: f64,
     /// it left the last stop of its trip for a first stop elsewhere (out of a siding)
     exit: Option<Exit>,
@@ -415,6 +436,12 @@ pub struct Train {
     /// minutes of its next look for another platform, and for a detour
     replan_at: f64,
     detour_at: f64,
+    /// a stop it has passed without stopping, with the odo there, up to the next route signal
+    passed_stop: Option<(StopKey, f64)>,
+    /// the stop with a waiting time (routeSettingWaitTimer) it stands at or near, and since which minute
+    route_wait: Option<(StopKey, f64)>,
+    /// the routes being set are on sight: a train is on their track (allowOnSight)
+    on_sight_now: bool,
     /// minute since which only the signal keeps it at its stop
     signal_wait: Option<f64>,
     pub signal_routes: Vec<RouteEntry>,
@@ -607,10 +634,39 @@ struct Exit {
 struct LimitChange {
     /// of the train's front, when the bogie is there
     odo: f64,
-    /// the limit of the main signals, else that of the signs
-    signal: bool,
-    last_bogie: bool,
+    kind: LimitKind,
+    part: TrainPart,
+    /// a higher limit counts from the first bogie on, not from the last one
+    immediate: bool,
     limit: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrainPart {
+    /// a sign that ends every other limit
+    Front,
+    FirstBogie,
+    LastBogie,
+}
+
+/// The limits of a train that signs and signals set (SpeedLimitType): each kind only changes its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LimitKind {
+    /// main signals and the boards that belong to them
+    Signal,
+    Sign,
+    TempSign,
+}
+
+/// A speed limit sign or signal board on a segment.
+#[derive(Debug, Clone, Copy)]
+struct SignLimit {
+    distance: f64,
+    /// km/h
+    limit: f64,
+    kind: LimitKind,
+    immediate: bool,
+    supersedes: bool,
 }
 
 /// Is limit `new` higher than `current`? (None = no limit)
@@ -769,8 +825,7 @@ pub struct Traffic {
     physical: Option<Occupancy>,
     /// the trains under way when the world started have appeared
     started: bool,
-    /// (distance, km/h, changes the limit of the main signals)
-    sign_limits: HashMap<SegId, Vec<(f64, f64, bool)>>,
+    sign_limits: HashMap<SegId, Vec<SignLimit>>,
     pub off_map_stations: Vec<String>,
     /// (station, platform) where some timetable lets passengers on
     pub passenger_platforms: HashSet<(String, String)>,
@@ -794,7 +849,7 @@ impl Traffic {
     pub fn new(map: Arc<MapData>, data: Arc<GameData>, clock: WorldClock, density: i64, seed: u64, off_map: Vec<String>) -> Self {
         let mut block_signals: HashMap<SegId, Vec<f64>> = HashMap::new();
         let mut route_signals: HashMap<SegId, Vec<(f64, usize)>> = HashMap::new();
-        let mut sign_limits: HashMap<SegId, Vec<(f64, f64, bool)>> = HashMap::new();
+        let mut sign_limits: HashMap<SegId, Vec<SignLimit>> = HashMap::new();
         for (seg, sigs) in &map.signals_by_segment {
             let mut mains: Vec<f64> = sigs.iter().map(|&i| &map.signals[i]).filter(|s| !s.routes.is_empty()).map(|s| s.distance).collect();
             mains.sort_by(f64::total_cmp);
@@ -807,13 +862,23 @@ impl Traffic {
             if !withroutes.is_empty() {
                 route_signals.insert(*seg, withroutes);
             }
-            let mut signs: Vec<(f64, f64, bool)> = sigs
+            let mut signs: Vec<SignLimit> = sigs
                 .iter()
                 .map(|&i| &map.signals[i])
                 .filter(|s| s.is_speed_sign() || s.is_signal_board())
-                .map(|s| (s.distance, s.speed_limit.unwrap_or(0.0), s.is_signal_board()))
+                .map(|s| SignLimit {
+                    distance: s.distance,
+                    limit: s.speed_limit.unwrap_or(0.0),
+                    kind: match s.limit_type {
+                        _ if s.is_signal_board() => LimitKind::Signal,
+                        Some(3) => LimitKind::TempSign,
+                        _ => LimitKind::Sign,
+                    },
+                    immediate: s.immediate_limit,
+                    supersedes: s.supersedes_limits,
+                })
                 .collect();
-            signs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            signs.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.limit.total_cmp(&b.limit)));
             if !signs.is_empty() {
                 sign_limits.insert(*seg, signs);
             }
@@ -961,7 +1026,9 @@ impl Traffic {
             .with("target", &e.target)
             .with("speed", e.tt.map(|v| round_half_even(v) as i64).unwrap_or(0))
             .with("aspectRoute", e.aspect.as_ref().map(|c| c.route.as_str()).unwrap_or(""))
-            .with("onSight", e.on_sight as i64)
+            .with("onSight", e.on_sight as i64 | (e.allow_occupied as i64) << 1)
+            .with("shownAspect", e.shown.as_deref().unwrap_or(""))
+            .with("shownSpeed", e.shown_speed())
     }
 
     fn notify_stop(&mut self, train: &Train) {
@@ -1138,7 +1205,9 @@ impl Traffic {
             reserved: vec![],
             locks: vec![],
             sign_limit: None,
+            temp_limit: None,
             pending_limits: vec![],
+            limits_from: None,
             signal_limit: None,
             depart_at: 0.0,
             exit: None,
@@ -1156,6 +1225,9 @@ impl Traffic {
             platforms: vec![],
             replan_at: 0.0,
             detour_at: 0.0,
+            passed_stop: None,
+            route_wait: None,
+            on_sight_now: false,
             signal_wait: None,
             signal_routes: vec![],
             held: vec![],
@@ -1715,7 +1787,7 @@ impl Traffic {
     /// Extend the movement authority by one block if it is free.
     fn request_authority(&mut self, train: &mut Train, occupancy: &mut Occupancy) -> bool {
         let s_eoa = train.eoa - train.odo;
-        let (s_end, is_signal) = self.next_boundary(train, s_eoa.max(0.0));
+        let (mut s_end, mut is_signal) = self.next_boundary(train, s_eoa.max(0.0));
         if s_end <= s_eoa + 0.5 {
             train.blocked_by = None;
             train.waiting_for = None;
@@ -1730,18 +1802,34 @@ impl Traffic {
             train.waiting_for = Some("maxBlocksAhead");
             return false;
         }
-        let pieces = self.pieces_along(train, s_eoa.max(0.0), s_end);
-        let plain: Vec<Piece> = pieces.iter().map(|&(s, lo, hi, _)| (s, lo, hi)).collect();
+        let mut pieces = self.pieces_along(train, s_eoa.max(0.0), s_end);
+        let bare = |pieces: &[(SegId, f64, f64, f64)]| -> Vec<Piece> { pieces.iter().map(|&(s, lo, hi, _)| (s, lo, hi)).collect() };
+        let mut plain = bare(&pieces);
         let blocker = conflicts(&plain, occupancy, Some(train.id));
         train.blocked_by = blocker;
         if blocker.is_some() {
-            return false;
+            let Some(end) = self.on_sight_end(train, s_eoa.max(0.0), s_end) else { return false };
+            pieces = self.pieces_along(train, s_eoa.max(0.0), end);
+            plain = bare(&pieces);
+            if conflicts(&plain, occupancy, Some(train.id)).is_some() {
+                return false; // the track before that train is not free either
+            }
+            (s_end, is_signal) = (end, false);
         }
         let extra = self.block_locks(train, s_eoa.max(0.0), s_end);
         let extra_locks: Vec<Lock> = extra.iter().map(|l| l.0).collect();
         let (route_track, route_locks) = self.whole_routes(train, s_eoa.max(0.0), s_end);
         let conflict = self.lock_conflict(train.id, &plain, &extra_locks);
-        if let Some(other) = conflict.or_else(|| self.lock_conflict(train.id, &route_track, &route_locks)) {
+        let conflict = conflict.or_else(|| match blocker {
+            // on sight: the other train is on the track, but no route may be locked there
+            // (RouteSection.canSetRoute, ControlCenter.canLockRoute)
+            Some(other) => {
+                let whole: Vec<Piece> = route_track.iter().copied().chain(route_locks.iter().map(|l| l.0)).collect();
+                self.held_by_others(&whole, train.id, &[]).then_some(other)
+            }
+            None => self.lock_conflict(train.id, &route_track, &route_locks),
+        });
+        if let Some(other) = conflict {
             let why = if self.held_by_others(&plain, train.id, &[]) { "track locked" } else { "flank or crossing locked" };
             if train.waiting_for != Some(why) {
                 *self.stats.route_waits.entry(why).or_default() += 1;
@@ -1768,13 +1856,51 @@ impl Traffic {
         let odo = train.odo;
         train.locks.extend(extra.into_iter().map(|(lock, s)| (lock, odo + s)));
         let known = train.signal_routes.len();
+        train.on_sight_now = blocker.is_some();
         self.set_routes(train, s_eoa, s_end);
+        train.on_sight_now = false;
         if train.signal_routes.len() > known {
             self.upgrade_aspects(train, known, s_end);
         }
         train.eoa = train.odo + s_end;
         train.eoa_is_signal = is_signal;
         true
+    }
+
+    /// The block from s_from to s_to belongs to the last route into a stop with allowOnSight, and
+    /// a train is on it: how far this one may go, to ON_SIGHT_GAP behind that train. The game
+    /// leaves it to the driver to stop there; here the trains must not run into each other.
+    fn on_sight_end(&mut self, train: &Train, s_from: f64, s_to: f64) -> Option<f64> {
+        let points = train.stop_points();
+        let stop = points.iter().find(|p| p.s >= s_to - 0.01).filter(|p| train.stop_at(p.key).allow_on_sight)?;
+        if self.route_signals_between(train, s_to - 0.5, stop.s - SIGNAL_AT_STOP) > 0 {
+            return None;
+        }
+        self.physical_occupancy(train);
+        let physical = self.physical.as_ref().unwrap();
+        let mut body = f64::INFINITY;
+        let mut s = -train.front.1;
+        for &seg in &train.route {
+            let length = self.router.length(seg);
+            let (a, b) = (s_from.max(s), s_to.min(s + length));
+            if b > a {
+                let (cseg, from) = self.router.canonical(seg, a - s);
+                let (_, to) = self.router.canonical(seg, b - s);
+                for &(lo, hi, id) in physical.get(&cseg).into_iter().flatten() {
+                    if id != train.id && lo < from.max(to) - 0.01 && from.min(to) < hi - 0.01 {
+                        let near = if to >= from { (lo - from).max(0.0) } else { (from - hi).max(0.0) };
+                        body = body.min(a + near);
+                    }
+                }
+            }
+            s += length;
+            if s >= s_to {
+                break;
+            }
+        }
+        // the signals of these routes have to be before its end
+        let last = self.block_route_signals(train, s_from, s_to).last().map_or(s_from, |x| x.0.max(s_from));
+        Some(body - ON_SIGHT_GAP).filter(|end| end.is_finite() && *end > last + 1.0)
     }
 
     fn release_behind(&self, train: &mut Train) {
@@ -2252,12 +2378,32 @@ impl Traffic {
         // the route out of a stop
         let stop = self.stop_before(train, s_sig);
         let out_of_stop = stop.is_some_and(|(_, t)| self.route_signals_between(train, t + 0.5, s_sig - 0.5) == 0);
+        // the stop whose platform the train's section before the signal belongs to, also one it passes:
+        // only for the route out of it its settings count (RouteSection.setTimetableInfo)
+        let platform = self.section_stop(train, s_sig);
+        let there = |s: f64| s <= 0.0 && (train.state == State::Dwell || train.exit().is_some() || train.passed_stop.is_some());
+        let mut approved = false;
+        if let Some((key, s)) = platform.filter(|&(key, _)| train.stop_at(key).departure_approval) {
+            // given by the AI once it is at the stop (TrainAIController.updateWaitForDeparture)
+            if !there(s) {
+                return Some("waitForDepartureApproval");
+            }
+            approved = train.chain[key.trip].is_service_run && !train.stop_at(key).wait_for_departure;
+        }
         if !auto_block {
-            // the limit of the stop the section before the signal leads to
-            let leads_to = if out_of_stop { stop.map(|x| x.0) } else { train.stop_points().iter().find(|p| p.s >= s_sig - 0.5).map(|p| p.key) };
-            let max = leads_to.and_then(|key| train.stop_at(key).route_setting_max_eta).unwrap_or(clearance::ROUTE_SETTING_MAX_ETA);
-            if self.eta(train, s_sig) > max {
+            let max = platform.and_then(|(key, _)| train.stop_at(key).route_setting_max_eta).unwrap_or(clearance::ROUTE_SETTING_MAX_ETA);
+            // approved on a trip without passengers: it needn't wait for the timetable
+            let eta = if approved { s_sig.max(0.0) / clearance::ETA_SPEED / 60.0 } else { self.eta(train, s_sig) };
+            if eta > max {
                 return Some("ETA");
+            }
+        }
+        if let Some((key, seconds)) = platform.and_then(|(key, _)| Some((key, train.stop_at(key).route_setting_wait_timer?))) {
+            if train.route_wait.is_none_or(|w| w.0 != key) {
+                train.route_wait = self.waits_before(train, s_sig).then_some((key, now));
+            }
+            if train.route_wait.is_none_or(|w| (now - w.1) * 60.0 < seconds) {
+                return Some("routeSettingWaitTimer");
             }
         }
         let rule = self.rule_for(train, s_sig, sig);
@@ -2315,6 +2461,36 @@ impl Traffic {
         None
     }
 
+    /// The last stop before the signal at route distance s_sig, also one the train passes, if no
+    /// route signal is between them: (stop, its route distance, 0 or less where the train is there).
+    fn section_stop(&self, train: &Train, s_sig: f64) -> Option<(StopKey, f64)> {
+        let passed = train.passed_stop.map(|(key, odo)| (key, odo - train.odo));
+        let vias = train.vias.iter().map(|v| (v.0, v.1 - train.odo)).filter(|v| v.1 < s_sig - 0.5);
+        let stop = passed.into_iter().chain(vias).chain(self.stop_before(train, s_sig)).max_by(|a, b| a.1.total_cmp(&b.1))?;
+        (self.route_signals_between(train, stop.1.max(-0.5) + 0.5, s_sig - 0.5) == 0).then_some(stop)
+    }
+
+    /// Does the train stand or creep on the last metres before the signal at route distance s_sig
+    /// (RouteSection._updateWaitTimer)?
+    fn waits_before(&self, train: &Train, s_sig: f64) -> bool {
+        let start = train.signal_routes.iter().map(|e| e.odo - train.odo).filter(|&s| s < s_sig - 0.5).reduce(f64::max);
+        let section = start.map_or(f64::INFINITY, |s| s_sig - s);
+        train.speed < clearance::WAIT_TIMER_SPEED && s_sig <= (clearance::WAIT_TIMER_SHARE * section).min(clearance::WAIT_TIMER_LENGTH)
+    }
+
+    /// The destination of the train on its route from the signal at route distance s, if the
+    /// signal's interlocking routes ask for it: that of the stop the route leads to.
+    fn destination(&self, train: &Train, s: f64, sig: usize) -> Option<String> {
+        if !self.map.signals[sig].name.as_deref().is_some_and(|n| self.clearance.asks_destination(n)) {
+            return None;
+        }
+        let points = train.stop_points();
+        let vias = train.vias.iter().map(|v| (v.0, v.1 - train.odo));
+        let ahead = vias.chain(points.iter().map(|p| (p.key, p.s))).filter(|x| x.1 > s).min_by(|a, b| a.1.total_cmp(&b.1));
+        let key = ahead.map(|x| x.0).or(points.last().map(|p| p.key))?;
+        self.data.destination(&train.chain[key.trip..], train.chain[key.trip].real[key.real])
+    }
+
     /// The interlocking route of a signal for the train's path: signals and markers of the
     /// next sections (InterlockingManager._collectSignalsOnPath).
     fn rule_for(&self, train: &Train, s_sig: f64, sig: usize) -> Option<Rule> {
@@ -2325,7 +2501,7 @@ impl Traffic {
         let limit = *self.section_ends(train, s_sig, clearance::MATCH_LOOKAHEAD_SECTIONS).last()?;
         let along = self.signals_along(train, s_sig + 0.01, limit + 0.01);
         let path: Vec<&str> = along.iter().filter_map(|x| self.map.signals[x.1].name.as_deref()).collect();
-        self.clearance.rule(name, &train.recent_signals, &path).cloned()
+        self.clearance.rule(name, &train.recent_signals, &path, self.destination(train, s_sig, sig).as_deref()).cloned()
     }
 
     /// InterlockingManager._isPathFreeUntil: the train's path up to the marker, or the way
@@ -2644,7 +2820,8 @@ impl Traffic {
             return false;
         }
         let points = train.stop_points();
-        points.iter().find(|p| p.s > s).or(points.last()).is_some_and(|stop| train.chain[stop.key.trip].on_sight(stop.key.real))
+        train.on_sight_now
+            || points.iter().find(|p| p.s > s).or(points.last()).is_some_and(|stop| train.chain[stop.key.trip].on_sight(stop.key.real))
     }
 
     /// The stop a train makes after another one, also of its next trip.
@@ -2715,6 +2892,8 @@ impl Traffic {
                     clear_at: self.shown_at(train, sig),
                     tt: self.timetable_limit(train, sd),
                     on_sight: self.on_sight(train, sd, sig),
+                    allow_occupied: train.on_sight_now,
+                    shown: None,
                     speed: None,
                     self_block: None,
                     aspect: self.choose_aspect(train, sig, index, odo, s_to, &train.recent_signals),
@@ -2751,7 +2930,8 @@ impl Traffic {
         let physical = self.physical.as_ref().expect("physical_occupancy before");
         let authority = train.odo + s_end - odo;
         let own = self.route_pieces(sig, index);
-        self.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], came_from, authority, &|pieces| {
+        let destination = self.destination(train, odo - train.odo, sig);
+        self.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], came_from, destination.as_deref(), authority, &|pieces| {
             !taken(pieces, physical, train.id) && !self.held_by_others(pieces, train.id, &own)
         })
     }
@@ -2833,6 +3013,16 @@ impl Traffic {
         }
         entry.speed = speed;
         entry.self_block = if one != speed { Some((speed, one)) } else { None };
+        // a self-block signal goes with the free blocks each game sees, one at stop has no speed
+        let signal = &map.signals[sig];
+        let from_interlocking = aspect.is_some_and(|a| signal.route_speeds.as_ref().is_some_and(|p| p.interlocking_limit(a).is_some()));
+        entry.shown = if signal.auto_block && !from_interlocking {
+            None
+        } else {
+            let section = self.signal_speeds.signals_on_route(sig, entry.route);
+            let shown = self.signal_speeds.shown_aspect(signal, entry.route, &section, aspect, entry.on_sight);
+            shown.filter(|a| !signal.is_stop_aspect(a)).map(str::to_string)
+        };
     }
 
     /// Where the trains physically are (no reservations), with `extra` (the train being
@@ -2929,9 +3119,17 @@ impl Traffic {
 
     /// Lowest SpeedLimit channel value under the whole train (the game's TrackElement
     /// limit, SpeedProfile.getMinSpeedLimit over the train); none where the track has none.
+    /// Behind a sign that ends every other limit only the part of the train past it counts
+    /// (TrainComposition._getRangeAfterSupersedingSign).
     pub fn track_limit(&self, train: &Train) -> f64 {
         let mut lowest: Option<f64> = None;
+        let mut past = train.limits_from.map_or(f64::INFINITY, |odo| train.odo - odo);
         for (seg, lo, hi) in self.router.tail_of(train.front, &train.trail, train.length) {
+            if past <= 0.0 {
+                break;
+            }
+            let (lo, length) = (lo.max(hi - past), hi - lo);
+            past -= length;
             let Some(ch) = self.map.segments.get(&seg).and_then(|s| s.channels.get("SpeedLimit")) else { continue };
             let mut consider = |v: Option<f64>| {
                 if let Some(v) = v.filter(|v| *v > 0.0) {
@@ -2950,14 +3148,8 @@ impl Traffic {
 
     /// The limit the train is under now (for checks): vmax, track, sign and signal.
     pub fn current_limit(&self, train: &Train) -> f64 {
-        let mut l = train.vmax.min(self.track_limit(train));
-        if let Some(s) = train.sign_limit {
-            l = l.min(s);
-        }
-        if let Some(s) = train.signal_limit {
-            l = l.min(s);
-        }
-        l
+        let signs = [train.sign_limit, train.temp_limit, train.signal_limit];
+        signs.into_iter().flatten().fold(train.vmax.min(self.track_limit(train)), f64::min)
     }
 
     /// Speed the train may have now, from limits here and braking curves ahead.
@@ -3001,9 +3193,9 @@ impl Traffic {
                     }
                 }
             }
-            for &(d, v, _) in self.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if v < 999.0 && s + d > 0.0 {
-                    constraints.push((s + d - LIMIT_AHEAD, v * KMH));
+            for sign in self.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if sign.limit < 999.0 && s + sign.distance > 0.0 {
+                    constraints.push((s + sign.distance - LIMIT_AHEAD, sign.limit * KMH));
                 }
             }
             s += length;
@@ -3022,7 +3214,7 @@ impl Traffic {
             }
         }
         // the front is past the sign, the first bogie not yet
-        constraints.extend(train.pending_limits.iter().filter(|c| !c.last_bogie).filter_map(|c| Some((0.0, c.limit?))));
+        constraints.extend(train.pending_limits.iter().filter(|c| c.part == TrainPart::FirstBogie).filter_map(|c| Some((0.0, c.limit?))));
         for &(dist, v) in &constraints {
             let dist = dist.max(0.0);
             allowed = allowed.min((v * v + 2.0 * BRAKE * dist).sqrt());
@@ -3036,20 +3228,30 @@ impl Traffic {
 
     /// Speed limit signs, boards and main signals the front passed while moving from s_before to
     /// s_after (route distances). The game asks each of them twice (BaseSignal.onTrainHasPassed):
-    /// the first bogie takes a lower limit, the last bogie a higher one.
+    /// the first bogie takes a lower limit, the last bogie a higher one (the first one too, where
+    /// the sign or signal says so).
     fn pass_signs(&self, train: &mut Train, s_before: f64, s_after: f64) {
-        let mut passed: Vec<(f64, bool, Option<f64>)> = Vec::new(); // (odo of the sign, of a signal, limit)
+        let mut passed: Vec<LimitChange> = Vec::new(); // with the odo of the sign
         for e in &train.signal_routes {
             let rel = e.odo - train.odo;
             if s_before < rel && rel <= s_after {
-                passed.push((e.odo, true, e.speed.map(|v| v * KMH)));
+                let immediate = self.map.signal(&e.signal).is_some_and(|s| s.immediate_limit);
+                let limit = e.speed.map(|v| v * KMH);
+                passed.push(LimitChange { odo: e.odo, kind: LimitKind::Signal, part: TrainPart::FirstBogie, immediate, limit });
             }
         }
         let mut s = -train.front.1;
         for &seg in &train.route {
-            for &(d, v, signal) in self.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if s_before < s + d && s + d <= s_after {
-                    passed.push((train.odo + (s + d - s_before), signal, (v < 999.0).then_some(v * KMH)));
+            for sign in self.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let at = s + sign.distance;
+                if s_before < at && at <= s_after {
+                    let limit = (sign.limit < 999.0).then_some(sign.limit * KMH);
+                    let change =
+                        LimitChange { odo: train.odo + (at - s_before), kind: sign.kind, part: TrainPart::FirstBogie, immediate: sign.immediate, limit };
+                    if sign.supersedes {
+                        train.pending_limits.push(LimitChange { part: TrainPart::Front, ..change });
+                    }
+                    passed.push(change);
                 }
             }
             s += self.router.length(seg);
@@ -3057,9 +3259,9 @@ impl Traffic {
                 break;
             }
         }
-        for (odo, signal, limit) in passed {
-            train.pending_limits.push(LimitChange { odo: odo + END_TO_BOGIE, signal, last_bogie: false, limit });
-            train.pending_limits.push(LimitChange { odo: odo + train.length - END_TO_BOGIE, signal, last_bogie: true, limit });
+        for c in passed {
+            train.pending_limits.push(LimitChange { odo: c.odo + END_TO_BOGIE, ..c });
+            train.pending_limits.push(LimitChange { odo: c.odo + train.length - END_TO_BOGIE, part: TrainPart::LastBogie, ..c });
         }
     }
 
@@ -3122,6 +3324,10 @@ impl Traffic {
         }
         train.odo += ds;
         let (odo, passed) = (train.odo, train.vias.len());
+        train.passed_stop = train.vias.iter().rfind(|v| v.1 <= odo).copied().or(train.passed_stop);
+        if train.passed_stop.is_some_and(|(_, at)| train.signal_routes.iter().any(|e| at < e.odo && e.odo <= odo)) {
+            train.passed_stop = None;
+        }
         train.vias.retain(|v| v.1 > odo);
         self.stats.stops_passed += (passed - train.vias.len()) as u64;
         // keep the trail just long enough
@@ -3142,8 +3348,22 @@ impl Traffic {
         train.pending_limits = pending;
         due.sort_by(|a, b| a.odo.total_cmp(&b.odo));
         for c in due {
-            let current = if c.signal { &mut train.signal_limit } else { &mut train.sign_limit };
-            if if c.last_bogie { raises(*current, c.limit) } else { raises(c.limit, *current) } {
+            if c.part == TrainPart::Front {
+                // SpeedLimitSignal.applySupersedingLimit
+                (train.sign_limit, train.temp_limit, train.signal_limit) = (None, None, None);
+                train.limits_from = Some(c.odo);
+            }
+            let current = match c.kind {
+                LimitKind::Signal => &mut train.signal_limit,
+                LimitKind::Sign => &mut train.sign_limit,
+                LimitKind::TempSign => &mut train.temp_limit,
+            };
+            let takes = match c.part {
+                TrainPart::Front => true,
+                TrainPart::FirstBogie => c.immediate || raises(c.limit, *current),
+                TrainPart::LastBogie => !c.immediate && raises(*current, c.limit),
+            };
+            if takes {
                 *current = c.limit;
             }
         }
@@ -3168,12 +3388,14 @@ impl Traffic {
         train.ahead_end = false;
         train.ahead_seen = 0;
         train.vias.clear();
+        train.passed_stop = None;
         train.reserved.clear();
         train.locks.clear();
         train.eoa = train.odo;
         // the limits stay, as in the game (TrainComposition.speedLimits): out of a terminus the
         // train keeps to the limit it came in with until a sign or signal on its way raises it
         train.pending_limits.clear();
+        train.limits_from = None;
     }
 
     /// Is the platform track a train would stand on at pos used by another train?
@@ -3428,6 +3650,9 @@ impl Traffic {
             let signal = self.signals_along(train, 0.0, f64::MAX).into_iter().find(|x| x.2 && self.ends_section(x.1))?;
             Some(Exit { stop, departure, signal_odo: train.odo + signal.0 })
         });
+        if train.state != State::Dwell {
+            train.passed_stop = left.map(|stop| (stop, train.odo));
+        }
     }
 
     /// `depart` without the rule for the siding.
@@ -5079,7 +5304,7 @@ mod tests {
             let path = path.min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
             tr.switches.set_path(&path.1);
             for free in [true, false] {
-                let choice = tr.signal_speeds.choose(&tr.router, &tr.switches, sig, &[], 0.0, &|_| free).unwrap();
+                let choice = tr.signal_speeds.choose(&tr.router, &tr.switches, sig, &[], None, 0.0, &|_| free).unwrap();
                 assert_eq!((choice.route.as_str(), choice.aspect.as_deref()), (route, Some("Hp4")), "{signal} to {track}, free: {free}");
             }
         }

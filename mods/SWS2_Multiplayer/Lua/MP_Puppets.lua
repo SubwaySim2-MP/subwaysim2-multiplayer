@@ -107,6 +107,10 @@ local TIMETABLE_RETRY	= 5.0;		-- s until a trip that wasn't found is looked up a
 local INDEX_REBUILD		= 30.0;		-- s between rebuilds of the timetable index
 local LIMIT_WARN_OVER	= 5 / 3.6;	-- m/s the server may drive above the game's limit before it is logged
 local LIMIT_WARN_TIME	= 3.0;		-- s it has to last
+local PLACE_AFTER		= 5.0;		-- s a train stands at its stop until its place is compared with the server's
+local PLACE_LATE		= 30.0;		-- s it may take to get there after the server's train
+local PLACE_GAP			= 3.0;		-- m it may be off
+local PLACE_LOG_MAX		= 100;		-- lines about places and respawns per game
 
 MP_Puppets.puppets	= MP_Puppets.puppets or {};		-- trainId -> puppet
 MP_Puppets.retryAt	= MP_Puppets.retryAt or {};		-- trainId -> time
@@ -119,6 +123,21 @@ end;
 
 local function log(text, ...)
 	MP_Net.log("[Puppets] " .. text, ...);
+end;
+
+--- "9 (U8 14:32 HMS->PB)": a server train for the log.
+local function trainName(trainId)
+	local train = MP_World.trains[trainId];
+	return train ~= nil and train.service ~= nil and string.format("%s (%s)", tostring(trainId), tostring(train.service)) or tostring(trainId);
+end;
+
+--- Logs that a train is not where the server has it, at most PLACE_LOG_MAX times.
+local function logPlace(text, ...)
+	local count = (MP_Puppets.stats.placeLines or 0) + 1;
+	MP_Puppets.stats.placeLines = count;
+	if count <= PLACE_LOG_MAX then
+		log(text .. (count == PLACE_LOG_MAX and " (no more such lines)" or ""), ...);
+	end;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -168,22 +187,71 @@ function MP_PuppetController:getLeadingEnd(direction)
 	return leadingEnd(self.trainComposition, direction);
 end;
 
+--- Way along the track, as the switches are set now: metres and segments, nil if there is none
+--- of at most `range` metres. The game's search finds none between two places that are the same.
+local function wayTo(segment, distance, toSegment, toDistance, range)
+	if segment == toSegment and toDistance >= distance and toDistance - distance <= range then
+		return toDistance - distance, { segment };
+	end;
+	local connected, length, segments = RailwaySystem.getDistanceBetweenSegments(segment, distance, toSegment, toDistance, HOP_LIMIT);
+	if connected and length ~= nil and length <= range then
+		return length, segments;
+	end;
+	return nil;
+end;
+
+--- The same, but at a switch on a track without signals (OperationMode Independent: Berlin's M10
+--- terminus, some of Hamburg's sidings) either way counts: the server sends no routes there, so
+--- nobody has set it for its train. Other switches count as they are set.
+local function wayWithoutSignals(segment, distance, toSegment, toDistance, range)
+	if RailwaySystem.getNextSegments == nil or CCUtils.getOperationMode == nil or CCT_OperationMode == nil then
+		return nil;
+	end;
+	local best, bestPath = nil, nil;
+	local path = {};
+	-- walked: metres to the start of the segment
+	local function walk(id, walked)
+		table.insert(path, id);
+		if #path > 1 and id == toSegment then
+			local length = walked + toDistance;
+			if length <= (best or range) then
+				best, bestPath = length, {};
+				for n, passed in ipairs(path) do
+					bestPath[n] = passed;
+				end;
+			end;
+		elseif #path <= HOP_LIMIT then
+			local segmentLength = RailwaySystem.getSegmentLength(id) or 0;
+			if walked + segmentLength <= (best or range) then
+				local nextSegments = RailwaySystem.getNextSegments(id) or {};
+				if #nextSegments > 1 and CCUtils.getOperationMode(id, segmentLength) ~= CCT_OperationMode.Independent then
+					nextSegments = { RailwaySystem.getNextSegment(id) };
+				end;
+				for _, nextSegment in ipairs(nextSegments) do
+					walk(nextSegment, walked + segmentLength);
+				end;
+			end;
+		end;
+		table.remove(path);
+	end;
+	walk(segment, -distance);
+	return best, bestPath;
+end;
+
 --- Gap from a leading end to the server's front along the track: positive when the
 --- server is ahead, negative when it is a little behind (we drove past it). Also the path
 --- to it, for the switches. nil when it is not near on this heading.
-local function gapTo(segment, distance, state)
+---@param search function wayTo or wayWithoutSignals
+local function gapTo(segment, distance, state, search)
 	if segment == nil then
 		return nil;
 	end;
-	local connected, length, segments = RailwaySystem.getDistanceBetweenSegments(segment, distance, state.segment, state.distance, HOP_LIMIT);
-	if connected and length ~= nil and length <= MAX_FOLLOW then
+	local length, segments = search(segment, distance, state.segment, state.distance, MAX_FOLLOW);
+	if length ~= nil then
 		return length, segments;
 	end;
-	connected, length = RailwaySystem.getDistanceBetweenSegments(state.segment, state.distance, segment, distance, HOP_LIMIT);
-	if connected and length ~= nil and length <= MAX_BEHIND then
-		return -length, nil;
-	end;
-	return nil;
+	length = search(state.segment, state.distance, segment, distance, MAX_BEHIND);
+	return length ~= nil and -length or nil, nil;
 end;
 
 local function setSwitches(segments)
@@ -218,16 +286,24 @@ end;
 --- switches on the way. Marks the puppet for a respawn when it can't be found.
 function MP_PuppetController:lookUp(state)
 	local best, bestDirection, bestPath = nil, nil, nil;
-	for _, direction in ipairs({ self.direction, -self.direction }) do
-		local segment, distance = self:getLeadingEnd(direction);
-		local gap, path = gapTo(segment, distance, state);
-		if gap ~= nil and (best == nil or math.abs(gap) < math.abs(best)) then
-			best, bestDirection, bestPath = gap, direction, path;
+	for _, search in ipairs({ wayTo, wayWithoutSignals }) do
+		for _, direction in ipairs({ self.direction, -self.direction }) do
+			local segment, distance = self:getLeadingEnd(direction);
+			local gap, path = gapTo(segment, distance, state, search);
+			if gap ~= nil and (best == nil or math.abs(gap) < math.abs(best)) then
+				best, bestDirection, bestPath = gap, direction, path;
+			end;
+		end;
+		if best ~= nil then
+			break;
 		end;
 	end;
 
 	if best == nil then
 		self.needsRespawn = true;
+		local segment, distance = self:getLeadingEnd(self.direction);
+		self.respawnReason = string.format("no way of at most %d m from segment %s, %.0f m, to the server's segment %s, %.0f m",
+			MAX_FOLLOW, tostring(segment), distance or 0, tostring(state.segment), state.distance or 0);
 		return;
 	end;
 
@@ -388,6 +464,7 @@ function MP_PuppetController:update(dt)
 		log("Error driving train %d: %s", self.trainId, tostring(err));
 		self.trainComposition:setCurrentSpeed(0);
 		self.needsRespawn = true;
+		self.respawnReason = "an error while driving it";
 	end;
 end;
 
@@ -410,8 +487,8 @@ function MP_PuppetController:recordServer(state)
 	if last ~= nil and last.segment == state.segment and state.distance >= last.distance - 0.5 then
 		covered = math.max(state.distance - last.distance, 0);
 	elseif last ~= nil then
-		local connected, length = RailwaySystem.getDistanceBetweenSegments(last.segment, last.distance, state.segment, state.distance, HOP_LIMIT);
-		covered = connected and length ~= nil and length >= 0 and length or nil;
+		covered = wayTo(last.segment, last.distance, state.segment, state.distance, MAX_FOLLOW)
+			or wayWithoutSignals(last.segment, last.distance, state.segment, state.distance, MAX_FOLLOW);
 	end;
 	if covered == nil or covered > HISTORY_JUMP then
 		-- it changed ends (its front is where its tail was), or was moved
@@ -542,6 +619,7 @@ function MP_PuppetController:drive(dt)
 
 	self:updateTimetable(state, dt);
 	self:updateStopInfo(state);
+	self:checkPlace(state);
 	self:updateCargo(state);
 	self:updateParked(state);
 	self:keepEmpty(dt);
@@ -798,6 +876,44 @@ end;
 --- Is the train standing at the stop the server names?
 function MP_PuppetController:standsAtStop(state)
 	return not state.departed and state.atStop ~= nil and state.atStop == state.stopIndex and math.abs(self.lastSpeed) < 0.1;
+end;
+
+--- Once per stop: does the train stand where the server has it, at the platform its timetable names
+--- (with the server's changes, MP_World:writePlatforms)? If not, that goes to the log.
+function MP_PuppetController:checkPlace(state)
+	local index = state.atStop;
+	local key = string.format("%s/%s/%s", tostring(state.tripDay), tostring(state.tripKey), tostring(index));
+	if state.departed or index == nil or index ~= state.stopIndex or (state.speed or 0) > 0.1 or self.timetable == nil or state.driverId ~= nil then
+		self.standsKey = nil;
+		return;
+	end;
+	if self.standsKey ~= key then
+		self.standsKey, self.standsSince = key, now();
+	end;
+	local arrives = math.abs(self.lastSpeed) > 0.1 or math.abs(self.gap) > PLACE_GAP;
+	if self.placeChecked == key or now() - self.standsSince < (arrives and PLACE_LATE or PLACE_AFTER) then
+		return;
+	end;
+	self.placeChecked = key;
+	local stats = MP_Puppets.stats;
+	local stop = self.timetable:getStop(index);
+	local station = stop ~= nil and stop.station or nil;
+	if station == nil or station.isAtPlatform == nil or tostring(stop.platform) == "99" then		-- 99: a stop off the map
+		return;
+	end;
+	stats.placesChecked = (stats.placesChecked or 0) + 1;
+	local place = string.format("%s/%s", tostring(station.nameShort), tostring(stop.platform));
+	local ok, isThere = pcall(station.isAtPlatform, station, self.trainComposition, stop.platform, 0.05);
+	if math.abs(self.gap) > PLACE_GAP then
+		stats.wrongPlace = (stats.wrongPlace or 0) + 1;
+		logPlace("Train %s is %.1f m %s the server's place at stop %s, %s", trainName(self.trainId), math.abs(self.gap),
+			self.gap > 0 and "before" or "behind", tostring(index), place);
+	elseif not ok or not isThere then
+		stats.wrongPlatform = (stats.wrongPlatform or 0) + 1;
+		local segment, distance = self:getLeadingEnd(self.direction);
+		logPlace("Train %s stands at stop %s, %s, but not at that platform here: segment %s, %.0f m%s", trainName(self.trainId), tostring(index), place,
+			tostring(segment), distance or 0, ok and "" or " (" .. tostring(isThere) .. ")");
+	end;
 end;
 
 --- Works trains are loaded and unloaded at the stops whose timetable says so, as the game's
@@ -1115,6 +1231,7 @@ local function overrideHandlers(composition, controller)
 	end;
 	composition.onDerailed = function()
 		controller.needsRespawn = true;
+		controller.respawnReason = "it derailed here";
 	end;
 end;
 
@@ -1130,10 +1247,11 @@ function MP_Puppets.create(controlCenter, train, contentName)
 	-- the server's front
 	local tailSegment, tailDistance = RailwaySystem.walkOnSegment(train.segment, train.distance, -(train.length or 0));
 	if tailSegment ~= nil then
-		local connected, _, segments = RailwaySystem.getDistanceBetweenSegments(tailSegment, tailDistance, train.segment, train.distance, HOP_LIMIT);
-		if connected then
-			setSwitches(segments);
+		local way, segments = wayTo(tailSegment, tailDistance, train.segment, train.distance, MAX_FOLLOW);
+		if way == nil then
+			way, segments = wayWithoutSignals(tailSegment, tailDistance, train.segment, train.distance, MAX_FOLLOW);
 		end;
+		setSwitches(segments);
 	end;
 	return (controlCenter:_spawn_spawnTrainCompositionInternal(contentName, train.segment, train.distance, nil, 2));
 end;
@@ -1255,6 +1373,8 @@ function MP_Puppets:manage()
 		elseif train == nil then
 			self:remove(id);
 		elseif puppet.composition.killPending or puppet.controller.needsRespawn then
+			logPlace("Train %s is set down anew where the server has it: %s", trainName(id),
+				puppet.controller ~= nil and puppet.controller.respawnReason or "the game took it off the track");
 			self:remove(id);
 			self.stats.respawned = self.stats.respawned + 1;
 		end;
@@ -1337,8 +1457,9 @@ function MP_Puppets:getStatusText()
 		end;
 	end;
 	local s = self.stats;
-	return string.format("puppets %d (%d with bodies), spawned %d, failed %d, respawned %d, reversed %d, doors opened %d, trips assigned %d, not found %d",
-		count, visible, s.spawned, s.failed, s.respawned, s.reversed, s.doorsOpened, s.tripsAssigned, s.tripsMissing);
+	return string.format("puppets %d (%d with bodies), spawned %d, failed %d, respawned %d, reversed %d, doors opened %d, trips assigned %d, not found %d; stops checked %d, not at the platform %d, off by more than %d m %d",
+		count, visible, s.spawned, s.failed, s.respawned, s.reversed, s.doorsOpened, s.tripsAssigned, s.tripsMissing,
+		s.placesChecked or 0, s.wrongPlatform or 0, PLACE_GAP, s.wrongPlace or 0);
 end;
 
 MP_Gate.addListener(MP_Puppets);

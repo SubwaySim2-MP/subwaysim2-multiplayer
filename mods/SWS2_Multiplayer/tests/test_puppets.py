@@ -29,18 +29,18 @@ MP_GameMode = { isMultiplayerScenario = function() return true end }
 g_scenario = { isLoading = false, hasGameStarted = true }
 
 TRACK = 2000
-switchCalls = 0
 RailwaySystem = {
   isRailwaySystemPresent = function() return true end,
   getSegmentLength = function(s) if s == 1 or s == 2 then return TRACK end end,
   flipSegment = function(s, d) return (s == 1) and 2 or 1, TRACK - d end,
   getDistanceBetweenSegments = function(a, da, b, db, hops)
-    if a == b and db >= da - 1e-9 then return true, db - da, { a, a } end
+    -- as in the game: no way between two places that are the same
+    if a == b and db > da then return true, db - da, { a, a } end
     return false
   end,
   walkOnSegment = function(s, d, by) return s, d + by end,
   getPathByLength = function(s, d, by) return { s }, d + by, d, noTrack and 5 or 0 end,
-  setSwitchesForPathSegments = function(segments) switchCalls = switchCalls + 1; return true end,
+  setSwitchesForPathSegments = function(segments) return true end,
 }
 CCUtils = { flipSegments = function(t) local r = {} for i = #t, 1, -1 do r[#r + 1] = RailwaySystem.flipSegment(t[i], 0) end return r end }
 
@@ -282,6 +282,45 @@ function cab:setCurrentUser(u) self.currentUser = u end
 function lastMessage() return freePlay.messages[#freePlay.messages] end
 '''
 
+# the switch behind the turning track of Berlin's M10 terminus: 1156 -> 1158 -> 1160 or 1164.
+# The game's search only follows the switch as it is set.
+TERMINUS = r'''
+plainTrack, plainMode, plainModes = RailwaySystem, CCUtils.getOperationMode, CCT_OperationMode
+CCT_OperationMode = { SignalGuided = 1, Independent = 2 }
+CCUtils.getOperationMode = function() return terminusMode end
+local lengths = { [1156] = 34.5, [1158] = 3, [1160] = 29.1, [1164] = 29.3 }
+local nexts = { [1156] = { 1158 }, [1158] = { 1160, 1164 }, [1160] = {}, [1164] = {} }
+RailwaySystem = setmetatable({
+  getSegmentLength = function(s) return lengths[s] end,
+  getNextSegments = function(s) return nexts[s] or {} end,
+  getNextSegment = function(s) if s == 1158 then return switch end return (nexts[s] or {})[1] end,
+  flipSegment = function(s, d) return -s, (lengths[s] or 0) - d end,
+  walkOnSegment = function(s, d, by) return 1156, 34.5 + 3 + d + by end,
+  getDistanceBetweenSegments = function(a, da, b, db)
+    local walked, path = -da, { a }
+    if a == b then return db > da, db - da, path end
+    while a ~= nil and lengths[a] ~= nil do
+      walked = walked + lengths[a]
+      a = RailwaySystem.getNextSegment(a)
+      path[#path + 1] = a
+      if a == b then return true, walked + db, path end
+    end
+    return false
+  end,
+  setSwitchesForPathSegments = function(path)
+    switchCalls = (switchCalls or 0) + 1
+    for i = 1, #path - 1 do if path[i] == 1158 then switch = path[i + 1] end end
+    return true
+  end,
+}, { __index = plainTrack })
+function terminus(segment, distance)
+  local follower = setmetatable({ direction = 1 }, getmetatable(MP_Puppets.puppets[5].controller))
+  follower.getLeadingEnd = function(self, direction) if direction == 1 then return segment, distance end return -segment, 0 end
+  return follower
+end
+function terminusBack() RailwaySystem, CCUtils.getOperationMode, CCT_OperationMode = plainTrack, plainMode, plainModes end
+'''
+
 fails = []
 
 
@@ -382,7 +421,6 @@ def main():
     print(f"   server at {server['x']:.1f} m, puppet {c.x:.1f} m, speed {c.currentSpeed:.1f} m/s")
     check(abs(c.x - server["x"]) < 3.0, "follows within 3 m at speed")
     check(worst_ahead < 0.5, f"never ahead of the server's position by more than 0.5 m ({worst_ahead:.2f})")
-    check(g.switchCalls > 0, "switches set along the path")
     check(accel["max"] <= 1.01 and accel["min"] >= -1.31,
           f"smooth: acceleration {accel['max']:.2f}, braking {-accel['min']:.2f} m/s2 at most")
     la = L.eval("puppet().aiController.lastAcceleration")
@@ -535,6 +573,35 @@ def main():
     run(2)
     c = g.puppet()
     check(g.MP_Puppets.stats.respawned == 1 and c is not None and abs(c.x - 300) < 0.01, "respawned at the new position")
+
+    print("== a train standing exactly where the server has it")
+    respawns = g.MP_Puppets.stats.respawned
+    server["x"] = g.puppet().x
+    for _ in range(5):
+        run(1)
+        g.puppet().x = server["x"]
+    check(g.MP_Puppets.stats.respawned == respawns, "stays, no respawn")
+
+    print("== a switch on a track without signals (M10 terminus): nobody but the client sets it")
+    L.execute(TERMINUS)
+    for mode, found in ((2, True), (1, False)):
+        g.terminusMode = mode
+        L.execute("switch = 1164; follower = terminus(1156, 30); follower:lookUp({ segment = 1160, distance = 5 })")
+        gap, respawn, switch = L.eval("follower.gap"), L.eval("follower.needsRespawn"), g.switch
+        if found:
+            check(not respawn and abs(gap - (4.5 + 3 + 5)) < 1e-6 and switch == 1160, f"follows the server's train over it ({gap:.1f} m, switch to {switch})")
+        else:
+            check(respawn is True and switch == 1164, "on a track with signals the switch stays as the server's routes set it")
+    L.execute("switch, switchCalls = 1160, 0; follower = terminus(1156, 30); follower:lookUp({ segment = 1160, distance = 5 })")
+    check(not L.eval("follower.needsRespawn") and g.switchCalls == 2, "switches set along the path, both ways")
+    g.terminusMode = 2
+    L.execute("switch = 1160; follower = terminus(1156, 30); follower:lookUp({ segment = 1164, distance = 5 })")
+    check(not L.eval("follower.needsRespawn") and g.switch == 1164, "the other way round too")
+    L.execute("""switch, placed = 1164, nil
+      MP_Puppets.create({ _spawn_spawnTrainCompositionInternal = function(cc, name, segment, distance) placed = switch end },
+        { rearLeads = true, segment = 1160, distance = 10, length = 30 }, "M10")""")
+    check(g.placed == 1160, f"a train that appears on it gets the switch to its front first ({g.placed})")
+    L.execute("terminusBack()")
 
     print("== the game's speed limits cap the puppet")
     L.execute("puppet().speedLimits = { [1] = 999, [5] = 1.8, [6] = 0 }")    # 1.8 km/h; 999 and 0 don't count
@@ -959,6 +1026,47 @@ def main():
     parked(1)
     check(L.eval("#cargo == 1 and cargo[1] == 'SleepersAll'"), "a train that appears under way has the cargo of the last stop with one")
     L.execute("MP_World.trains[8] = nil; EInteriorLightState = nil; CargoManager = nil; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
+    run(0.5)
+
+    print("== a train at its stop: at the platform, where the server has it")
+    L.execute('''atPlatform = true; platformStation = { nameShort = "HMS", isAtPlatform = function(_, c, platform) askedPlatform = platform; return atPlatform end }
+      placeTT = setmetatable({ id = "26-12-16_Place", getStop = function(_, i) return { index = i, station = platformStation, platform = i == 7 and 99 or 3 } end },
+        getmetatable(before))
+      table.insert(timetableList, placeTT); MP_Puppets.timetableIndex = nil
+      places, logBefore = {}, MP_Net.log
+      MP_Net.log = function(text, ...) local s = string.format(text, ...)
+        if s:find("platform here", 1, true) or s:find("server's place", 1, true) or s:find("down anew", 1, true) then table.insert(places, s) end end
+      MP_World.trains[9] = { id = 9, line = "U8", service = "U8 14:32", composition = "Hamburg_AL1x1", hidden = false, load = 0, doors = "closed", tripKey = "Place",
+        tripDay = 20803, stopIndex = 4, atStop = 4, departed = false, segment = 1, distance = 1200, speed = 0, updatedAt = clock }''')
+
+    def stand(seconds, moves=True):
+        for _ in range(int(seconds / dt)):
+            g.clock = g.clock + dt
+            L.execute("MP_World.trains[9].updatedAt = clock; MP_Puppets:updateNoPause(%f)" % dt)
+            L.execute("local p = MP_Puppets.puppets[9]; if p then local x = p.composition.x; p.composition:step(%f); if %s then p.composition.x = x end end"
+                      % (dt, "false" if moves else "true"))
+
+    stand(8)
+    check(L.eval("#places") == 0 and L.eval("askedPlatform") == 3 and L.eval("MP_Puppets.stats.placesChecked") == 1, "it is there: checked once, nothing to say")
+    L.execute("atPlatform = false; MP_World.trains[9].stopIndex, MP_World.trains[9].atStop = 5, 5")
+    stand(3)
+    check(L.eval("#places") == 0, "not before it has stood a while")
+    stand(20)
+    check(L.eval("#places") == 1 and "stop 5, HMS/3, but not at that platform" in L.eval("places[1]"), "another platform, once: " + str(L.eval("places[1]")))
+    L.execute("atPlatform = true; MP_World.trains[9].stopIndex, MP_World.trains[9].atStop = 7, 7")
+    stand(8)
+    check(L.eval("#places") == 1 and L.eval("MP_Puppets.stats.placesChecked") == 2, "a stop off the map has no platform")
+    L.execute("MP_World.trains[9].stopIndex, MP_World.trains[9].atStop = 8, 8; MP_World.trains[9].distance = 1210")
+    stand(20, moves=False)
+    check(L.eval("#places") == 1, "still on its way")
+    stand(15, moves=False)
+    check(L.eval("#places") == 2 and " m before the server's place" in L.eval("places[2]"), "held on the way: " + str(L.eval("places[2]")))
+    L.execute("MP_World.trains[9].distance = 100")
+    stand(1)
+    check(L.eval("#places") == 3 and "U8 14:32" in L.eval("places[3]") and "to the server's segment 1, 100 m" in L.eval("places[3]"),
+          "set down anew, and why: " + str(L.eval("places[3]")))
+    print("   status:", L.eval("MP_Puppets:getStatusText()"))
+    L.execute("MP_World.trains[9] = nil; MP_Net.log = logBefore; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
     run(0.5)
 
     print("== a puppet that has fallen behind makes its stop all the same")

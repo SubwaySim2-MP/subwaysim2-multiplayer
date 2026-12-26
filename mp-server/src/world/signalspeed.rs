@@ -31,8 +31,6 @@
 //! platform still set to the free siding, a train that only runs into the platform gets the
 //! siding's Hp3, 25 km/h). The server chooses once, when it announces the
 //! route, and tells the clients (ROUTE_SET aspectRoute), so all show the same.
-//!
-//! Not modelled: excludeDestinations.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,6 +66,8 @@ struct IlRoute {
     upgrade: bool,
     /// its aspect also shows with a train on the way to the target
     allow_occupied: bool,
+    /// not for trains with one of these destinations, in lower case
+    not_for: Vec<String>,
 }
 
 /// The interlocking route a signal takes its aspect from.
@@ -134,6 +134,7 @@ impl SignalSpeeds {
                         aspect: as_str(obj_get(route, "aspect")).map(str::to_string),
                         upgrade: data.interlocking_upgrades.contains(interlocking),
                         allow_occupied: obj_get(route, "allowOccupied").and_then(|b| b.as_bool()) == Some(true),
+                        not_for: super::clearance::excluded_destinations(route),
                     });
                 }
             }
@@ -154,14 +155,17 @@ impl SignalSpeeds {
     /// _findMatchingRoute does for an aspect; None: the signal has none.
     /// `switches`: with those of the train's route from the signal set,
     /// `came_from`: names of the signals of the train's routes before this one (`from`),
+    /// `destination`: the train's (GameData::destination), if any route asks for it,
     /// `authority`: metres from the signal to the end of the train's routes so far,
     /// `is_free`: no other train on these pieces or with a route over them.
+    #[allow(clippy::too_many_arguments)]
     pub fn choose(
         &self,
         router: &Router,
         switches: &Switches,
         sig: &Signal,
         came_from: &[String],
+        destination: Option<&str>,
         authority: f64,
         is_free: &dyn Fn(&[Piece]) -> bool,
     ) -> Option<Choice> {
@@ -185,7 +189,7 @@ impl SignalSpeeds {
                     }
                 }
             }
-            true
+            !destination.is_some_and(|d| route.not_for.iter().any(|x| x == d))
         })?;
         Some(Choice { route: route.name.clone(), aspect: route.aspect.clone(), upgrade: route.upgrade })
     }
@@ -274,6 +278,27 @@ impl SignalSpeeds {
     /// The limit a signal shows for a train on sight, None: it stays at stop, or isn't known.
     pub fn on_sight_limit(sig: &Signal) -> Option<f64> {
         proceeds(sig.route_speeds.as_ref()?.on_sight.as_ref())
+    }
+
+    /// Main signals and markers between the ends of a signal's route (1-based index;
+    /// RouteSection.signalsAlongRoute).
+    pub fn signals_on_route(&self, signal: usize, route_index: usize) -> Vec<usize> {
+        let sig = &self.map.signals[signal];
+        let Some(route) = route_index.checked_sub(1).and_then(|i| sig.routes.get(i)) else { return vec![] };
+        let target = route.target.as_ref().and_then(|t| self.map.signal_index.get(t)).copied();
+        let mut section = Vec::new();
+        for (i, &seg) in route.segments.iter().enumerate() {
+            let last = i + 1 == route.segments.len();
+            for &s in self.map.signals_by_segment.get(&seg).map_or(&[][..], |v| v) {
+                let at = self.map.signals[s].distance;
+                let behind_start = i > 0 || at > sig.distance;
+                let before_end = !last || route.target_distance.is_none_or(|end| at < end);
+                if s != signal && Some(s) != target && behind_start && before_end {
+                    section.push(s);
+                }
+            }
+        }
+        section
     }
 
     /// The aspect a signal shows for its route `route_index` (1-based) over the signals and

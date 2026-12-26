@@ -59,6 +59,8 @@ local LOG_PER_SIGNAL	= 3;		-- lines of a kind per signal in the log, so that one
 local LOG_TOTAL			= 300;		-- ... and of all of them per session
 local SLOW_SET			= 5.0;		-- s: a route not set this long after its turn came (the train's previous one is set) is logged once with the reason
 
+local COMPARE_AFTER		= 2.0;		-- s a signal shows something else than the server expects until that is logged
+
 MP_Signals.applied	= MP_Signals.applied or {};		-- route key -> { routeSection, route, appliedAt, signal }
 MP_Signals.stats	= MP_Signals.stats or { set = 0, released = 0, cancelled = 0, failed = 0, gaveUp = 0, passedFirst = 0 };
 MP_Signals.warned	= MP_Signals.warned or {};
@@ -408,6 +410,9 @@ function MP_Signals:apply(wanted)
 	if wanted.onSight and routeSection.setForceOnSight ~= nil then
 		routeSection:setForceOnSight(true);		-- the stop asks for it, as ControlCenterTrip does
 	end;
+	if wanted.allowOccupied and routeSection.setAllowOnSight ~= nil then
+		routeSection:setAllowOnSight(true);		-- the same: set although a train is on the track
+	end;
 	if not routeSection:initialize(true) then
 		return nil, "route section could not be initialized";
 	end;
@@ -465,6 +470,42 @@ function MP_Signals:noteAspect(applied)
 		applied.shown = string.format("%s %s %s, route %s", tostring(signal.name), tostring(signal.currentAspect), tostring(signal:getSpeedLimit()),
 			applied.routeSection.mpChoice or "by speed");
 	end;
+end;
+
+--- Logs when a signal shows something else for a route than the server reckons (its trains keep
+--- to that speed): the server's rules and the game's disagree there. A signal back at stop is
+--- keepShown's.
+function MP_Signals:compareShown(applied, time)
+	local wanted, section, signal = applied.route, applied.routeSection, applied.signal;
+	if wanted.shownAspect == nil or not section.onRouteSetCalled or section._hasTrainEntered or signal.currentAspect == nil then
+		applied.differsSince = nil;
+		return;
+	end;
+	if not (section.getRequiresOnSight ~= nil and section:getRequiresOnSight()) and signal.getShowsStopAspect ~= nil and signal:getShowsStopAspect() then
+		applied.differsSince = nil;
+		return;
+	end;
+	local aspect, speed = tostring(signal.currentAspect), signal.getSpeedLimit ~= nil and signal:getSpeedLimit() or nil;
+	local wantedSpeed = (wanted.shownSpeed or 0) > 0 and wanted.shownSpeed or nil;
+	local expected = string.format("%s %s", wanted.shownAspect, tostring(wantedSpeed or "?"));
+	if aspect == wanted.shownAspect and (wantedSpeed == nil or speed == nil or math.abs(speed - wantedSpeed) < 1) then
+		applied.differsSince = nil;
+		if applied.compared ~= expected then
+			applied.compared = expected;
+			self.stats.asExpected = (self.stats.asExpected or 0) + 1;
+		end;
+		return;
+	end;
+	applied.differsSince = applied.differsSince or time;
+	if applied.compared == expected or time - applied.differsSince < COMPARE_AFTER then
+		return;
+	end;
+	applied.compared = expected;
+	self.stats.differs = (self.stats.differs or 0) + 1;
+	logRoute("differs", applied, "Signal %s shows %s %s for train %s, the server expects %s (route to %s; interlocking route from the server: %s, here: %s%s)",
+		MP_Signals.nameOf(signal), aspect, tostring(speed), trainName(wanted.trainId), expected, MP_Signals.nameOf(MP_Signals:getSignal(wanted.target)),
+		wanted.aspectRoute ~= nil and wanted.aspectRoute ~= "" and wanted.aspectRoute or "none", tostring(section.mpChoice or "none"),
+		section.getRequiresOnSight ~= nil and section:getRequiresOnSight() and "; on sight" or "");
 end;
 
 --- Why the game has not set a route yet (RouteSection:canSetRoute, step by step).
@@ -862,6 +903,7 @@ function MP_Signals:manage()
 			end;
 			self:noteAspect(applied);
 			self:keepShown(applied, time);
+			self:compareShown(applied, time);
 			if applied.turnAt == nil and MP_Signals.isItsTurn(routeSection) then
 				applied.turnAt = time;
 			end;
@@ -937,8 +979,9 @@ function MP_Signals:getStatusText()
 		end;
 	end;
 	local s = self.stats;
-	return string.format("routes %d (%d set), wanted %d; total set %d, released %d, cancelled %d, failed %d, given up %d, too late %d, slow %d, set behind the train %d, set again %d, shown again %d",
-		count, set, MP_World.routeCount or 0, s.set, s.released, s.cancelled, s.failed, s.gaveUp, s.passedFirst, s.slow or 0, s.setBehind or 0, s.again or 0, s.shownAgain or 0);
+	return string.format("routes %d (%d set), wanted %d; total set %d, released %d, cancelled %d, failed %d, given up %d, too late %d, slow %d, set behind the train %d, set again %d, shown again %d; signals as the server expects %d, others %d",
+		count, set, MP_World.routeCount or 0, s.set, s.released, s.cancelled, s.failed, s.gaveUp, s.passedFirst, s.slow or 0, s.setBehind or 0, s.again or 0, s.shownAgain or 0,
+		s.asExpected or 0, s.differs or 0);
 end;
 
 MP_Gate.addListener(MP_Signals);

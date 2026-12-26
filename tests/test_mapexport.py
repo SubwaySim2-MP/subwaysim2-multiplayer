@@ -174,7 +174,8 @@ local sigA = newMain(signal("Sig_A", "MainSignal", 1, 10, { canTerminateRoute = 
 local sigC = signal("Sig_C", "MainSignal", 2, 45, { canTerminateRoute = function() return true end })
 local sigD = signal("Sig_D", "MainSignal", 3, 70, { canTerminateRoute = function() return true end })
 local sigV = signal("Lf_1", "SpeedLimitSignal", 1, 50, { getSpeedLimit = function() return 40 end,
-                                                        getSpeedLimitType = function() return 2 end })
+                                                        getSpeedLimitType = function() return 2 end,
+                                                        immediateSpeedLimitIncrease = true, supersedesAllLimits = true })
 sigA.departingRoutes = {
   { targetTrigger = { signal = sigC, distance = 45 }, route = { 1, 2 }, routeLength = 135, routePriority = 1, isShunting = false },
   { targetTrigger = { signal = sigD, distance = 70 }, route = { 1, 3 }, routeLength = 160, routePriority = 2, isShunting = true },
@@ -308,6 +309,8 @@ def main():
     print("Route speed probe")
     rs = a.get("routeSpeeds") or {}
     rows = {r[0]: (r[1], r[2]) for r in rs.get("speeds") or []}
+    flags = {s["id"]: (s.get("limitImmediate"), s.get("limitSupersedes")) for s in export_json["signals"]}
+    check(flags["Lf_1"] == (True, True) and flags["Sig_A"] == (None, None), f"how a sign's limit takes effect ({flags})")
     check(rs.get("free") == ["Hp1", 70], f"no route speed: Hp1 70 ({rs.get('free')})")
     check(rows.get(25) == ("Hp3", 25) and rows.get(30) == ("Hp2", 30) and rows.get(40) == ("Hp2", 40)
           and rows.get(45) == ("Hp1", 45), "by route speed: aspect and the speed passed on")

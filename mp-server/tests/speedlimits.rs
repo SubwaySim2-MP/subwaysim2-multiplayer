@@ -327,7 +327,7 @@ fn interlocking_choice() {
         let free = |pieces: &[(i64, f64, f64)]| {
             !pieces.iter().any(|p| taken.iter().any(|&t| router.canonical(t, 0.).0 == p.0))
         };
-        ss.choose(&router, &switches, m.signal(sig).unwrap(), &from, authority, &free).map(|c| c.route)
+        ss.choose(&router, &switches, m.signal(sig).unwrap(), &from, None, authority, &free).map(|c| c.route)
     };
     let choose = |sig: &str, taken: &[i64], from: &[&str], authority: f64| choose_at(4, sig, taken, from, authority);
     let some = |s: &str| Some(s.to_string());
@@ -343,7 +343,7 @@ fn interlocking_choice() {
     assert_eq!(choose("U1", &[6], &[], 700.), some("u1"), "freeUntil taken");
     assert_eq!(choose("V1", &[], &[], 190.), some("v1-way"), "the vias must be on the way");
     assert_eq!(choose("V", &[], &[], 190.), None, "no interlocking routes");
-    assert!(ss.choose(&router, &Switches::new(m.clone()), m.signal("D1").unwrap(), &[], 190., &|_| true).unwrap().upgrade);
+    assert!(ss.choose(&router, &Switches::new(m.clone()), m.signal("D1").unwrap(), &[], None, 190., &|_| true).unwrap().upgrade);
 }
 
 /// The exported switch states, and what setting a route does to them.

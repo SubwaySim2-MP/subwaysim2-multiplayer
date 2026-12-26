@@ -158,25 +158,12 @@ impl Watcher {
         let Some(train) = traffic.trains.get(&id) else { return };
         let sig = &traffic.map.signals[signal];
         let index = d.int("route") as usize;
-        let route = index.checked_sub(1).and_then(|i| sig.routes.get(i));
         let target = traffic.map.signal_index.get(d.str("target")).copied();
-        // main signals and markers between the route's ends (RouteSection.signalsAlongRoute)
-        let mut section = Vec::new();
-        for (i, &seg) in route.map_or(&[][..], |r| &r.segments).iter().enumerate() {
-            let last = i + 1 == route.unwrap().segments.len();
-            for &s in traffic.map.signals_by_segment.get(&seg).map_or(&[][..], |v| v) {
-                let at = traffic.map.signals[s].distance;
-                let behind_start = i > 0 || at > sig.distance;
-                let before_end = !last || route.unwrap().target_distance.is_none_or(|end| at < end);
-                if s != signal && Some(s) != target && behind_start && before_end {
-                    section.push(s);
-                }
-            }
-        }
+        let section = traffic.signal_speeds.signals_on_route(signal, index);
         // the interlocking's aspect for it: the message names the interlocking route
         let entry = train.signal_routes.iter().rev().find(|e| e.signal == sig.id);
         let aspect = entry.and_then(|e| e.aspect.as_ref()).and_then(|c| c.aspect.as_deref());
-        let shown = traffic.signal_speeds.shown_aspect(sig, index, &section, aspect, d.int("onSight") == 1);
+        let shown = traffic.signal_speeds.shown_aspect(sig, index, &section, aspect, d.int("onSight") & 1 == 1);
         let stop = shown.is_some_and(|a| sig.is_stop_aspect(a));
         let along = section.into_iter().filter(|&s| traffic.map.signals[s].main).collect();
 

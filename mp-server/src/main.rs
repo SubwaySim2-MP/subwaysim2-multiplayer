@@ -171,6 +171,12 @@ fn load_game_data(map_name: &str, args: &Args, map: Option<&MapData>) -> Result<
     if let Some((kind, name)) = &data.map_plugin {
         log(format!("  map from {kind} {name}: players need it installed"));
     }
+    if !data.unknown_settings.is_empty() {
+        log("  This map has settings the server doesn't know: trains or signals may differ from the game's there. Look for a newer server");
+        for line in &data.unknown_settings {
+            log(format!("    {line}"));
+        }
+    }
     let problems = data.validate(map);
     if !problems.is_empty() {
         log(format!("  {} problems with the map export, first ones:", problems.len()));

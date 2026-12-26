@@ -56,7 +56,8 @@ PC the server finds them there; on any other host (a Linux VPS) copy both into t
 folder (`--data-dir`, default `data`). The server then needs no game files, no Python and
 no Lua. (`MP_Data_<map>.json`, the same file under another name, works too.)
 
-Redo both after a game, DLC or mod update.
+Redo both after a game, DLC or mod update. The server's log names the settings of a map it doesn't know
+("unknown stop setting ..., used 12 times"): there its trains may differ from the game's until a newer server knows them.
 
 Players install the mod's pak, `SWS2_Multiplayer_v1.pak` from the GitHub releases, in
 `Documents/My Games/SubwaySim 2/Mods`; the launcher checks that it is there before it

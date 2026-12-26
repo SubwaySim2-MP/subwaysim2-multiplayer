@@ -380,6 +380,14 @@ function MPX_MapExport:exportSignals(state)
 		if signal.getSpeedLimitType ~= nil then
 			entry.limitType = try(state, "getSpeedLimitType", signal.getSpeedLimitType, signal);
 		end;
+		-- a higher limit counts from the first bogie on (BaseSignal.onTrainHasPassed)
+		if signal.immediateSpeedLimitIncrease then
+			entry.limitImmediate = true;
+		end;
+		-- a sign that ends every other limit (SpeedLimitSignal.applySupersedingLimit)
+		if signal.supersedesAllLimits then
+			entry.limitSupersedes = true;
+		end;
 		-- what the signal speed of a route depends on (mp-server: signalspeed.rs)
 		if signal.getSignalSpeedLimit ~= nil then
 			entry.signalSpeedLimit = try(state, "getSignalSpeedLimit", signal.getSignalSpeedLimit, signal);

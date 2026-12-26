@@ -234,9 +234,12 @@ function MP_World:onReliableMessage(msgType, data)
 	elseif msgType == MP_Msg.ROUTE_SET then
 		local key = routeKey(data.trainId, data.signal);
 		local known = self.routes[key];
-		local onSight = data.onSight == 1;
-		if known ~= nil and known.route == data.route and known.target == data.target and known.onSight == onSight then
+		local flags = data.onSight or 0;
+		local onSight, allowOccupied = flags % 2 == 1, flags >= 2;
+		local shownAspect = data.shownAspect ~= "" and data.shownAspect or nil;
+		if known ~= nil and known.route == data.route and known.target == data.target and known.onSight == onSight and known.allowOccupied == allowOccupied then
 			known.aspectRoute = data.aspectRoute;		-- the same route, the signal shows more now (MP_Signals)
+			known.shownAspect, known.shownSpeed = shownAspect, data.shownSpeed;
 			return true;
 		end;
 		if self.routes[key] == nil then
@@ -244,7 +247,8 @@ function MP_World:onReliableMessage(msgType, data)
 		end;
 		self.routeSeq = (self.routeSeq or 0) + 1;
 		self.routes[key] = { key = key, trainId = data.trainId, signal = data.signal, route = data.route, target = data.target,
-							 speed = (data.speed or 0) > 0 and data.speed or nil, aspectRoute = data.aspectRoute, onSight = onSight,
+							 speed = (data.speed or 0) > 0 and data.speed or nil, aspectRoute = data.aspectRoute, onSight = onSight, allowOccupied = allowOccupied,
+							 shownAspect = shownAspect, shownSpeed = data.shownSpeed,
 							 receivedAt = MP_Net.now(), seq = self.routeSeq };
 		return true;
 

@@ -2,6 +2,7 @@
 //!
 //! - `mapdata`, `gamedata`, `maps`: the track network (map export) and the game's
 //!   stations, timetables and interlockings (SWS2_MultiplayerServerExport mod).
+//! - `settings`: which settings of a map the server knows.
 //! - `config`: the config file (name, password, max players, repaints).
 //! - `world`: clock and AI traffic.
 //! - `avatars`: where the players are, passed on to the players near them.
@@ -17,5 +18,6 @@ pub mod mapcheck;
 pub mod mapdata;
 pub mod maps;
 pub mod server;
+pub mod settings;
 pub mod web;
 pub mod world;

@@ -172,6 +172,12 @@ pub struct Signal {
     pub route_speeds: Option<RouteSpeeds>,
     /// SpeedLimitType: 1 Signal, 2 Sign, 3 TempSign
     pub limit_type: Option<i64>,
+    /// a higher limit counts from the first bogie on (immediateSpeedLimitIncrease; exports of
+    /// SWS2_MultiplayerServerExport 0.9.4 or newer)
+    pub immediate_limit: bool,
+    /// a sign that ends every other limit where the train's front passes it (supersedesAllLimits; as
+    /// above)
+    pub supersedes_limits: bool,
 }
 
 impl Signal {
@@ -396,6 +402,8 @@ impl MapData {
                 terminates_route: truthy(obj_get(s, "terminatesRoute")),
                 route_speeds: obj_get(s, "routeSpeeds").and_then(RouteSpeeds::parse),
                 limit_type: as_i64(obj_get(s, "limitType")),
+                immediate_limit: truthy(obj_get(s, "limitImmediate")),
+                supersedes_limits: truthy(obj_get(s, "limitSupersedes")),
             });
         }
         let signal_index = signals.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
