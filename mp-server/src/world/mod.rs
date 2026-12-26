@@ -9,6 +9,7 @@ pub mod crossings;
 pub mod relay;
 pub mod routing;
 pub mod selfblock;
+pub mod signalcheck;
 pub mod signalspeed;
 pub mod traffic;
 

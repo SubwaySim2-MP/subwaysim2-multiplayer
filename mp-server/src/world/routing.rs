@@ -15,6 +15,9 @@ use crate::mapdata::{MapData, SegId};
 /// metres; nothing on a map needs a longer path between two stops
 pub const MAX_SEARCH: f64 = 30000.0;
 
+/// m: a stop point just past a signal is one before it (the game's aim points are)
+const AT_SIGNAL: f64 = 1.5;
+
 pub type Pos = (SegId, f64);
 /// (length, segments with the start segment first)
 pub type Path = Option<(f64, Arc<Vec<SegId>>)>;
@@ -44,14 +47,23 @@ pub struct Router {
     pub map: Arc<MapData>,
     paths: RefCell<HashMap<(SegId, i64, SegId, i64), Path>>,
     oriented: RefCell<HashMap<(SegId, i64, SegId, i64), Pos>>,
+    /// signals where routes only end, by directed segment
+    dead_ends: HashMap<SegId, Vec<f64>>,
     /// the track at each waypoint asked for
     waypoints: RefCell<Vec<(Waypoint, Option<SegId>)>>,
 }
 
 impl Router {
     pub fn new(map: Arc<MapData>) -> Self {
+        let mut dead_ends: HashMap<SegId, Vec<f64>> = HashMap::new();
+        for s in map.signals.iter().filter(|s| s.is_dead_end()) {
+            if let Some(seg) = s.segment {
+                dead_ends.entry(seg).or_default().push(s.distance);
+            }
+        }
         Self {
             map,
+            dead_ends,
             paths: RefCell::new(HashMap::new()),
             oriented: RefCell::new(HashMap::new()),
             waypoints: RefCell::new(Vec::new()),
@@ -139,13 +151,14 @@ impl Router {
     }
 
     /// Shortest forward path from position src to position dst: (length, segments) with the
-    /// src segment first, or None.
+    /// src segment first, or None. Past a signal where routes only end if there is no other: the
+    /// game looks for a way along the signals first (ControlCenterTrip._createRouteSectionsInternal).
     pub fn path(&self, src: Pos, dst: Pos) -> Path {
         let key = (src.0, round1(src.1), dst.0, round1(dst.1));
         if let Some(r) = self.paths.borrow().get(&key) {
             return r.clone();
         }
-        let result = self.search(src, dst);
+        let result = self.search(src, dst, true).or_else(|| self.search(src, dst, false));
         self.paths.borrow_mut().insert(key, result.clone());
         result
     }
@@ -190,12 +203,30 @@ impl Router {
         seg
     }
 
-    fn search(&self, src: Pos, dst: Pos) -> Path {
+    /// Is there a signal where routes only end between two distances of a segment?
+    fn dead_end_between(&self, seg: SegId, lo: f64, hi: f64) -> bool {
+        self.dead_ends.get(&seg).is_some_and(|v| v.iter().any(|&d| lo < d && d < hi - AT_SIGNAL))
+    }
+
+    /// Does the way lead past a signal where routes only end? No train gets past it by signals.
+    pub fn passes_dead_end(&self, src: Pos, dst: Pos, segments: &[SegId]) -> bool {
+        let last = segments.len().saturating_sub(1);
+        segments.iter().enumerate().any(|(i, &seg)| {
+            let lo = if i == 0 { src.1 } else { 0.0 };
+            self.dead_end_between(seg, lo, if i == last { dst.1 } else { f64::INFINITY })
+        })
+    }
+
+    fn search(&self, src: Pos, dst: Pos, by_signals: bool) -> Path {
+        let blocked = |seg, lo, hi| by_signals && self.dead_end_between(seg, lo, hi);
         let ((sseg, sdist), (dseg, ddist)) = (src, dst);
-        if sseg == dseg && ddist >= sdist - 1e-6 {
+        if sseg == dseg && ddist >= sdist - 1e-6 && !blocked(sseg, sdist, ddist) {
             return Some(((ddist - sdist).max(0.0), Arc::new(vec![sseg])));
         }
         let start = self.map.segments.get(&sseg)?;
+        if blocked(sseg, sdist, f64::INFINITY) {
+            return None;
+        }
         let start_cost = start.length - sdist;
         let mut best: HashMap<SegId, f64> = HashMap::new();
         let mut prev: HashMap<SegId, SegId> = HashMap::new();
@@ -211,7 +242,7 @@ impl Router {
             if cost > *best.get(&seg).unwrap_or(&f64::INFINITY) || cost > MAX_SEARCH {
                 continue;
             }
-            if seg == dseg {
+            if seg == dseg && !blocked(seg, 0.0, ddist) {
                 let mut path = vec![seg];
                 loop {
                     let last = *path.last().unwrap();
@@ -226,6 +257,9 @@ impl Router {
                 }
                 path.reverse();
                 return Some((cost + ddist, Arc::new(path)));
+            }
+            if blocked(seg, 0.0, f64::INFINITY) {
+                continue;
             }
             let Some(s) = self.map.segments.get(&seg) else { continue };
             let c2 = cost + s.length;

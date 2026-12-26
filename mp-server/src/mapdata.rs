@@ -81,6 +81,9 @@ impl Segment {
     }
 }
 
+/// Signal_AspectType Stop and EndOfTracks
+const STOP_ASPECTS: [i64; 2] = [2, 6];
+
 /// A departing route of a main signal (the game's signal pathfinding, as exported).
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -159,6 +162,8 @@ pub struct Signal {
     pub shunting_only: bool,
     /// main signals: aspect name -> speed
     pub aspects: Option<Vec<(String, Option<f64>)>>,
+    /// main signals: aspect name -> Signal_AspectType
+    pub aspect_types: Vec<(String, i64)>,
     pub auto_block: bool,
     /// a main signal; markers, signs, magnets and advance signals are none
     pub main: bool,
@@ -179,6 +184,27 @@ impl Signal {
             Some(t) => t == 2 || t == 3,
             None => self.cls.as_deref() == Some("SpeedLimitSignal"),
         }
+    }
+
+    /// Is the aspect one that stops a train (MainSignal.getShowsStopAspect)?
+    pub fn is_stop_aspect(&self, aspect: &str) -> bool {
+        self.aspect_types.iter().any(|(a, t)| a == aspect && STOP_ASPECTS.contains(t))
+    }
+
+    /// May a driver find it at stop?
+    pub fn can_show_stop(&self) -> bool {
+        self.main && self.aspect_types.iter().any(|(_, t)| STOP_ASPECTS.contains(t))
+    }
+
+    /// Has it an aspect to pass it at?
+    pub fn can_show_proceed(&self) -> bool {
+        self.aspect_types.iter().any(|(_, t)| !STOP_ASPECTS.contains(t))
+    }
+
+    /// Routes end here and none goes on: Hamburg's end of route signals, buffer stops. No way
+    /// along the signals leads past it (RoutePathfinding.findRoute).
+    pub fn is_dead_end(&self) -> bool {
+        self.terminates_route && self.routes.is_empty() && self.can_show_stop() && !self.can_show_proceed()
     }
 
     pub fn aspect_speed(&self, aspect: &str) -> Option<Option<f64>> {
@@ -342,6 +368,10 @@ impl MapData {
             let aspects = obj_get(s, "aspects").and_then(|a| a.as_object()).map(|m| {
                 m.iter().map(|(k, a)| (k.clone(), as_f64(obj_get(a, "speed")))).collect::<Vec<_>>()
             });
+            let aspect_types = obj_get(s, "aspects")
+                .and_then(|a| a.as_object())
+                .map(|m| m.iter().filter_map(|(k, a)| Some((k.clone(), as_i64(obj_get(a, "type"))?))).collect())
+                .unwrap_or_default();
             signals.push(Signal {
                 id: id.to_string(),
                 name: as_str(obj_get(s, "name")).map(str::to_string),
@@ -353,6 +383,7 @@ impl MapData {
                 signal_speed_limit: as_f64(obj_get(s, "signalSpeedLimit")),
                 shunting_only: truthy(obj_get(s, "shuntingOnly")),
                 aspects,
+                aspect_types,
                 auto_block: truthy(obj_get(s, "autoBlock")),
                 // only main signals have it (MainSignal.getIsAutoBlockEnabled)
                 main: obj_get(s, "autoBlock").is_some(),

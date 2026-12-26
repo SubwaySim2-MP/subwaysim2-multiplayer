@@ -273,6 +273,24 @@ impl SignalSpeeds {
         proceeds(sig.route_speeds.as_ref()?.on_sight.as_ref())
     }
 
+    /// The aspect a signal shows for its route `route_index` (1-based) over the signals and
+    /// markers in `section`; None: not known from the export. As `speeds`.
+    pub fn shown_aspect<'a>(&self, sig: &'a Signal, route_index: usize, section: &[usize], aspect: Option<&'a str>, on_sight: bool) -> Option<&'a str> {
+        let probe = sig.route_speeds.as_ref()?;
+        if let Some(aspect) = aspect.filter(|a| probe.interlocking_limit(a).is_some()) {
+            return Some(aspect);
+        }
+        let route = route_index.checked_sub(1).and_then(|i| sig.routes.get(i));
+        let special = if on_sight { probe.on_sight.as_ref() } else { route.and_then(|r| r.on_sight.as_ref()) };
+        if let Some(shown) = special {
+            return Some(&shown.0);
+        }
+        let free = || probe.free.as_ref().map(|f| f.0.as_str());
+        let Some(speed) = self.route_signal_speed(section) else { return free() };
+        let next = probe.speeds.iter().filter(|r| r.0 >= speed).min_by(|a, b| a.0.total_cmp(&b.0));
+        next.or_else(|| probe.speeds.iter().max_by(|a, b| a.0.total_cmp(&b.0))).map(|r| r.1.as_str()).or_else(free)
+    }
+
     /// (speed, one_block): the speed (km/h) the signal shows for its route `route_index`
     /// (1-based) with the train's `path` ahead (signals after `sig`), and for a self-block
     /// signal the speed it shows with only one free block ahead, else the same speed.

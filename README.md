@@ -200,6 +200,10 @@ counts.
   player's take-over and 40 minutes of traffic per map.
 - `mp-sim --data-dir data --date 2026-12-16 --from 7:00 --hours 1`: the AI
   traffic for an hour; reports overspeed, overlapping trains and problems.
+- `mp-sim --check-signals --map Hamburg --data-dir data`: drives every different run of the
+  map's timetables alone over the empty map, also over the alternative platforms, and lists
+  each signal that would stay at stop for a driver. Use it with every new map or map export
+  (about 10 s with `--release`; `cargo test` runs it on all maps in `data/`).
 - `python tests/test_server.py [-v] [--release]` (Python with `pip install lupa`, after
   `cargo build`; needs Berlin's data): the mod's Lua client against `mp-server`, directly
   and through `mp-relay`, and `mp-launcher` without its window. `CARGO_TARGET_DIR` points

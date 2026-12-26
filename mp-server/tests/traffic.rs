@@ -8,6 +8,8 @@
 //!     nobody leaves a stop early, no train faster than its limits
 //!   * turning at a platform: the doors stay open from the arrival to the departure of the
 //!     next trip; service runs never open them
+//!   * the signal check (signalcheck.rs): every signal on the way of every run clears for a
+//!     driver, and the check notices one that doesn't
 //!
 //!   cargo test -p mp-server --test traffic -- --nocapture       (--release: much faster)
 
@@ -18,6 +20,7 @@ use mp_proto::msg;
 use mp_server::gamedata::GameData;
 use mp_server::mapdata::MapData;
 use mp_server::world::clock::WorldClock;
+use mp_server::world::signalcheck::{check_map, Kind, Report};
 use mp_server::world::traffic::{Doors, State, Traffic, SIGNAL_MARGIN};
 use mp_server::{dates, maps};
 
@@ -432,7 +435,7 @@ fn limits_survive_a_change_of_ends() {
 }
 
 /// Service runs leave as the game's AI: 8 s after they stopped at the earliest, up to
-/// 1.5 min before the timetable. U3 20:29 Nollendorfplatz - Fehrbelliner Platz.
+/// 1.5 min before the timetable. On all lines: how early one train is hangs on seconds.
 #[test]
 fn service_runs_leave_early() {
     let Some(mut tr) = traffic("Berlin", "2026-12-21", 20.0 * 60.0 + 27.0) else {
@@ -445,13 +448,13 @@ fn service_runs_leave_early() {
     for _ in 0..(12 * 60 * 5) {
         step(&mut tr, 0.2);
         let now = tr.clock.minutes;
-        for t in tr.trains.values().filter(|t| t.trip().is_some_and(|x| x.is_service_run && x.line == "U3")) {
+        for t in tr.trains.values().filter(|t| t.trip().is_some_and(|x| x.is_service_run)) {
             if t.state == State::Dwell {
                 let stop = t.stop().unwrap().station.clone();
                 stands.entry(t.id).or_insert((t.stopped_since.unwrap_or(now), t.depart_at, stop));
             } else if let Some((since, departure, stop)) = stands.remove(&t.id) {
                 let (dwell, ahead) = ((now - since) * 60.0, (departure - now) * 60.0);
-                println!("{} train {} left {stop} after {dwell:.0} s, {ahead:.0} s before the timetable", tr.clock, t.id);
+                println!("{} {} train {} left {stop} after {dwell:.0} s, {ahead:.0} s before the timetable", tr.clock, t.trip().unwrap().line, t.id);
                 assert!(dwell > 7.5 && ahead < 90.5);
                 left += 1;
                 early += (ahead > 1.0) as u32;
@@ -459,4 +462,50 @@ fn service_runs_leave_early() {
         }
     }
     assert!(left >= 4 && early >= 2, "{early} of {left} left early");
+}
+
+fn check_signals(name: &str, change: impl Fn(&mut MapData)) -> Option<(Arc<MapData>, Report)> {
+    let dir = data_dir();
+    let mut map = MapData::load(&maps::find_export(name, &dir)?).ok()?;
+    let mut data = GameData::load(&maps::find_data(name, &dir)?).ok()?;
+    data.mark_off_map(&map);
+    change(&mut map);
+    let map = Arc::new(map);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
+    Some((map.clone(), check_map(map, Arc::new(data), 3, threads)))
+}
+
+/// On every map: whatever run a player drives, no signal on the way stays at stop.
+#[test]
+fn every_signal_clears_for_a_driver() {
+    for name in maps_with_data() {
+        let Some((map, report)) = check_signals(&name, |_| {}) else { continue };
+        let w = &report.watcher;
+        println!("{name}: {} runs, {} over other platforms, {} signals passed {} times", report.runs, report.runs_over_other_platforms, w.signals.len(), w.passed);
+        assert!(w.findings.is_empty(), "{name}: {:#?}", w.report(&map));
+        assert!(report.not_run.is_empty(), "{name}: {:#?}", report.not_run);
+        assert!(report.runs > 20 && w.signals.len() > 50 && w.passed > report.runs);
+        if name == "Hamburg" {
+            assert_eq!(report.dropped_platforms, ["KE/3 for KE/4"]);
+        }
+    }
+}
+
+/// Without the routes past Hamburg's signs for turning trains, the routes end at the signs, as
+/// they once did for every train: the check has to see the signs at stop.
+#[test]
+fn the_signal_check_notices_a_signal_at_stop() {
+    let changed = check_signals("Hamburg", |map| {
+        for sig in &mut map.signals {
+            let short: Vec<_> = sig.routes.iter().filter(|r| r.shunting).map(|r| r.segments.clone()).collect();
+            sig.routes.retain(|r| r.shunting || !short.contains(&r.segments));
+        }
+    });
+    let Some((map, report)) = changed else {
+        println!("SKIP: no Hamburg data");
+        return;
+    };
+    let found: Vec<&str> = report.watcher.findings.keys().filter(|k| k.1 == Kind::RouteEnds).map(|k| map.signals[k.0].id.as_str()).collect();
+    println!("{found:?}");
+    assert!(found.iter().any(|id| id.contains("ShuntingStopSign")), "{:#?}", report.watcher.report(&map));
 }

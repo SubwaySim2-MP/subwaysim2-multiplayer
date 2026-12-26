@@ -183,6 +183,8 @@ pub struct Leg {
     pub vias: Vec<(StopKey, f64)>,
     /// route sections it runs over (main signals that end one)
     sections: usize,
+    /// leads past a signal where routes only end: no way for the game
+    stranded: bool,
 }
 
 impl Leg {
@@ -208,6 +210,8 @@ struct StopSpec {
     any_platform: bool,
     /// track the way there runs over
     via: Vec<SegId>,
+    /// only in this platform direction
+    direction: Option<usize>,
     key: StopKey,
 }
 
@@ -686,6 +690,8 @@ pub struct Traffic {
     /// trains waiting to spawn, by spawn time
     pub pending: Vec<Train>,
     loaded_days: Vec<i64>,
+    /// false: only the trains given run (run_only)
+    day_plans: bool,
     pub stats: Stats,
     pub problems: Vec<String>,
     /// messages for the clients: (type, data), all reliable
@@ -826,6 +832,7 @@ impl Traffic {
             trains: BTreeMap::new(),
             pending: Vec::new(),
             loaded_days: Vec::new(),
+            day_plans: true,
             repaints: HashMap::new(),
             stats: Stats::default(),
             problems: Vec::new(),
@@ -963,6 +970,9 @@ impl Traffic {
 
     /// Load the circulations of today and tomorrow (the next day starts before midnight).
     pub fn ensure_days(&mut self) {
+        if !self.day_plans {
+            return;
+        }
         let today = self.clock.day_index();
         for day in [today, today + 1] {
             if !self.loaded_days.contains(&day) {
@@ -992,90 +1002,8 @@ impl Traffic {
             if chain.is_empty() {
                 continue;
             }
-            let base_composition = self.pick_composition(&chain[0]);
-            let composition = self.pick_repaint(&base_composition);
-            // a repaint missing from the game data: the base's size
-            let comp = self
-                .data
-                .compositions
-                .get(&composition)
-                .filter(|c| c.length.is_some())
-                .or_else(|| self.data.compositions.get(&base_composition))
-                .cloned()
-                .unwrap_or_default();
-            let id = self.next_id;
-            self.next_id = self.next_id % 65535 + 1;
-            let seed: u64 = self.rng.gen();
-            let mut train = Train {
-                id,
-                cars: vec![],
-                course: courses.get(&chain[0].id).copied().unwrap_or(0),
-                chain,
-                day_index: day,
-                composition,
-                base_composition,
-                length: comp.length.filter(|l| *l != 0.0).unwrap_or(100.0),
-                vmax: comp.vmax.filter(|v| *v != 0.0).unwrap_or(60.0) * KMH,
-                rng: StdRng::seed_from_u64(seed),
-                trip_index: 0,
-                stop_index: 0,
-                state: State::Pending,
-                front: (0, 0.0),
-                trail: vec![],
-                rear_leads: false,
-                cab_rear_leads: false,
-                cab_change_at: 0.0,
-                route: vec![],
-                target: None,
-                vias: vec![],
-                speed: 0.0,
-                odo: 0.0,
-                eoa: 0.0,
-                eoa_is_signal: false,
-                reserved: vec![],
-                locks: vec![],
-                sign_limit: None,
-                pending_signs: vec![],
-                signal_limit: None,
-                pending_signal: vec![],
-                depart_at: 0.0,
-                ready_at: 0.0,
-                stopped_since: None,
-                delay: 0.0,
-                leg: None,
-                blocked_by: None,
-                load: 0.0,
-                doors: Doors::Closed,
-                closing_until: 0.0,
-                door_time: if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
-                turning_until: 0.0,
-                blocked_since: None,
-                platforms: vec![],
-                replan_at: 0.0,
-                detour_at: 0.0,
-                signal_wait: None,
-                signal_routes: vec![],
-                held: vec![],
-                recent_signals: vec![],
-                driver: None,
-                report: None,
-                report_new: false,
-                player_still: 0.0,
-                idle: 0.0,
-                passed_end: None,
-                player_doors: false,
-                parked: false,
-                twin: false,
-                next_leg: None,
-                preclear_at: None,
-                ahead: VecDeque::new(),
-                ahead_end: false,
-                ahead_seen: 0,
-                stop_odo: 0.0,
-                turn_pending: false,
-                departure_offsets: vec![],
-                waiting_for: None,
-            };
+            let course = courses.get(&chain[0].id).copied().unwrap_or(0);
+            let mut train = self.new_train(chain, day, course);
             self.catch_up(&mut train, if self.started { SPAWN_UNTIL } else { 0.0 });
             self.pending.push(train);
             added += 1;
@@ -1088,6 +1016,105 @@ impl Traffic {
             n_chains,
             added
         ));
+    }
+
+    /// Only this train runs, from the given stop (index into the first trip's `real`) on, and no
+    /// day plan (signalcheck.rs). `day`: day index its trips count from.
+    pub fn run_only(&mut self, chain: Vec<Arc<Timetable>>, day: i64, stop: usize) -> u16 {
+        self.day_plans = false;
+        let mut train = self.new_train(chain, day, 0);
+        train.stop_index = stop;
+        let id = train.id;
+        self.pending = vec![train];
+        id
+    }
+
+    /// A train for a chain of trips; not on the map yet.
+    fn new_train(&mut self, chain: Vec<Arc<Timetable>>, day: i64, course: u16) -> Train {
+        let base_composition = self.pick_composition(&chain[0]);
+        let composition = self.pick_repaint(&base_composition);
+        // a repaint missing from the game data: the base's size
+        let comp = self
+            .data
+            .compositions
+            .get(&composition)
+            .filter(|c| c.length.is_some())
+            .or_else(|| self.data.compositions.get(&base_composition))
+            .cloned()
+            .unwrap_or_default();
+        let id = self.next_id;
+        self.next_id = self.next_id % 65535 + 1;
+        let seed: u64 = self.rng.gen();
+        Train {
+            id,
+            cars: vec![],
+            course,
+            chain,
+            day_index: day,
+            composition,
+            base_composition,
+            length: comp.length.filter(|l| *l != 0.0).unwrap_or(100.0),
+            vmax: comp.vmax.filter(|v| *v != 0.0).unwrap_or(60.0) * KMH,
+            rng: StdRng::seed_from_u64(seed),
+            trip_index: 0,
+            stop_index: 0,
+            state: State::Pending,
+            front: (0, 0.0),
+            trail: vec![],
+            rear_leads: false,
+            cab_rear_leads: false,
+            cab_change_at: 0.0,
+            route: vec![],
+            target: None,
+            vias: vec![],
+            speed: 0.0,
+            odo: 0.0,
+            eoa: 0.0,
+            eoa_is_signal: false,
+            reserved: vec![],
+            locks: vec![],
+            sign_limit: None,
+            pending_signs: vec![],
+            signal_limit: None,
+            pending_signal: vec![],
+            depart_at: 0.0,
+            ready_at: 0.0,
+            stopped_since: None,
+            delay: 0.0,
+            leg: None,
+            blocked_by: None,
+            load: 0.0,
+            doors: Doors::Closed,
+            closing_until: 0.0,
+            door_time: if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
+            turning_until: 0.0,
+            blocked_since: None,
+            platforms: vec![],
+            replan_at: 0.0,
+            detour_at: 0.0,
+            signal_wait: None,
+            signal_routes: vec![],
+            held: vec![],
+            recent_signals: vec![],
+            driver: None,
+            report: None,
+            report_new: false,
+            player_still: 0.0,
+            idle: 0.0,
+            passed_end: None,
+            player_doors: false,
+            parked: false,
+            twin: false,
+            next_leg: None,
+            preclear_at: None,
+            ahead: VecDeque::new(),
+            ahead_end: false,
+            ahead_seen: 0,
+            stop_odo: 0.0,
+            turn_pending: false,
+            departure_offsets: vec![],
+            waiting_for: None,
+        }
     }
 
     fn pick_composition(&mut self, trip: &Timetable) -> String {
@@ -1291,7 +1318,7 @@ impl Traffic {
 
     fn spec_of(&self, train: &Train, key: StopKey) -> StopSpec {
         let s = train.stop_at(key);
-        StopSpec { station: s.station.clone(), platform: s.platform.clone(), alts: s.alt_platforms.clone(), any_platform: false, via: self.router.segments_of(&s.via), key }
+        StopSpec { station: s.station.clone(), platform: s.platform.clone(), alts: s.alt_platforms.clone(), any_platform: false, via: self.router.segments_of(&s.via), direction: None, key }
     }
 
     /// The platform direction (1 or 2) a trip arrives in at each of its stops
@@ -1453,7 +1480,7 @@ impl Traffic {
             train.trail = trail;
             train.rear_leads = direction == 2;
             train.route = vec![pos.0];
-            train.leg = Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, platform, direction, vias: vec![], sections: 0 });
+            train.leg = Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, platform, direction, vias: vec![], sections: 0, stranded: false });
             train.target = Some(0.0);
             train.state = State::Dwell;
             train.speed = 0.0;
@@ -2970,6 +2997,11 @@ impl Traffic {
 
     // -- movement ------------------------------------------------------------------------
 
+    /// The next signal with routes on the train's way.
+    pub fn next_main_signal(&self, train: &Train) -> Option<usize> {
+        self.signals_along(train, 0.0, f64::MAX).into_iter().find(|x| !self.map.signals[x.1].routes.is_empty()).map(|x| x.1)
+    }
+
     /// Check: every main signal the front passes has a route set for this train.
     fn count_passed_signals(&mut self, train: &Train, ds: f64) {
         let mut s = -train.front.1;
@@ -3158,8 +3190,11 @@ impl Traffic {
     }
 
     fn plan_leg_over(&mut self, train: &Train, stop: &StopSpec, passed: &[StopKey], allow_reverse: bool, occupancy: Option<&Occupancy>) -> Option<Leg> {
-        type Way = (f64, f64, Arc<Vec<SegId>>, bool, String, usize, Vec<(StopKey, f64)>);
+        type Way = (f64, f64, Arc<Vec<SegId>>, bool, String, usize, Vec<(StopKey, f64)>, bool);
         let mut best: Option<Way> = None;
+        // the best one that neither turns nor is stranded, and whether the timetable's platform is
+        let mut onward: Option<Way> = None;
+        let mut platform_stranded = false;
         let reverse_options: &[bool] = if allow_reverse { &[false, true] } else { &[false] };
         for &reverse_first in reverse_options {
             let start = if reverse_first {
@@ -3174,6 +3209,9 @@ impl Traffic {
             };
             let Some((before, first, from, vias)) = self.way_over(start, passed, train) else { continue };
             for (platform, direction, pos) in self.router.stop_candidates(&stop.station, &stop.platforms(), Some(train.length)) {
+                if stop.direction.is_some_and(|d| d != direction) {
+                    continue;
+                }
                 let Some((length, segments)) = self.router.path_over(from, pos, &stop.via) else { continue };
                 let length = before + length;
                 let mut cost = length
@@ -3185,16 +3223,29 @@ impl Traffic {
                         cost += 1e6;
                     }
                 }
+                let stranded = self.router.passes_dead_end(from, pos, &segments);
+                platform_stranded |= stranded && !reverse_first && Some(&platform) == stop.platform.as_ref();
+                let segments = if passed.is_empty() { segments } else { Arc::new([&first[..], &segments[1..]].concat()) };
+                let way = (cost, length, segments, reverse_first, platform, direction, vias.clone(), stranded);
+                if !stranded && !reverse_first && onward.as_ref().is_none_or(|b| cost < b.0) {
+                    onward = Some(way.clone());
+                }
                 if best.as_ref().is_none_or(|b| cost < b.0) {
-                    let segments = if passed.is_empty() { segments } else { Arc::new([&first[..], &segments[1..]].concat()) };
-                    best = Some((cost, length, segments, reverse_first, platform, direction, vias.clone()));
+                    best = Some(way);
                 }
             }
         }
         if best.is_none() && !passed.is_empty() {
             return None;
         }
-        if best.is_none() && !stop.any_platform {
+        // On to the timetable's platform there is only a way past a signal where routes end. The game
+        // finds none there (or stops at that signal): another platform then, but no turning where
+        // the timetable has none. (At its first stop a trip may start the other way round.)
+        let turns_unplanned = stop.key.real > 1 && !train.stop_at(StopKey { real: stop.key.real - 1, ..stop.key }).turn_around;
+        let stranded = platform_stranded && best.as_ref().is_some_and(|b| b.7 || b.3 && turns_unplanned);
+        if stranded && onward.is_some() {
+            best = onward;
+        } else if (best.is_none() || stranded) && !stop.any_platform {
             // the listed platforms cannot be reached (game data): any platform of the station
             let listed = stop.platforms();
             let others: Vec<String> = self
@@ -3204,27 +3255,28 @@ impl Traffic {
                 .map(|st| st.platforms.iter().map(|p| p.number.clone()).filter(|p| !listed.contains(p)).collect())
                 .unwrap_or_default();
             if !others.is_empty() {
-                self.stats.platform_fallback += 1;
                 let alt = StopSpec {
                     station: stop.station.clone(),
                     platform: stop.platform.clone(),
                     alts: others,
                     any_platform: true,
                     via: stop.via.clone(),
+                    direction: stop.direction,
                     key: stop.key,
                 };
-                if let Some(leg) = self.plan_leg_to(train, &alt, allow_reverse, occupancy) {
+                if let Some(leg) = self.plan_leg_to(train, &alt, allow_reverse && !stranded, occupancy).filter(|l| !stranded || !l.stranded) {
+                    self.stats.platform_fallback += 1;
                     return Some(leg);
                 }
             }
         }
-        let (_, length, segments, reverse_first, platform, direction, vias) = best?;
+        let (_, length, segments, reverse_first, platform, direction, vias, stranded) = best?;
         let sections = segments
             .iter()
             .flat_map(|seg| self.map.signals_by_segment.get(seg).into_iter().flatten())
             .filter(|&&sig| self.ends_section(sig))
             .count();
-        Some(Leg { segments, length, stop: stop.key, reverse_first, platform, direction, vias, sections })
+        Some(Leg { segments, length, stop: stop.key, reverse_first, platform, direction, vias, sections, stranded })
     }
 
     /// Plan on behind the stop the train runs to or stands at, as the game does: its trip has
@@ -3670,7 +3722,7 @@ impl Traffic {
         near.then_some((now - since) * 60.0)
     }
 
-    /// Switch to another platform of the stop if one is free. ControlCenterTrip.updateAlternativePlatform: a train waiting at the end of its routes
+    /// ControlCenterTrip.updateAlternativePlatform: a train waiting at the end of its routes
     /// for 10 s, whose next route gets no clearance, runs to the first alternative platform
     /// of its stop (in the timetable's order) whose route would get it.
     fn other_platform(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) -> bool {
@@ -3685,7 +3737,10 @@ impl Traffic {
         let s_eoa = (train.eoa - train.odo).max(0.0);
         let mut found = None;
         for alt in spec.alts.iter().filter(|&p| *p != old.platform) {
-            let only = StopSpec { station: spec.station.clone(), platform: Some(alt.clone()), alts: vec![], any_platform: true, via: spec.via.clone(), key: old.stop };
+            // the same way round as to the timetable's platform (updateAlternativePlatform)
+            let direction = Some(old.direction);
+            let only =
+                StopSpec { station: spec.station.clone(), platform: Some(alt.clone()), alts: vec![], any_platform: true, via: spec.via.clone(), direction, key: old.stop };
             let Some(leg) = self.plan_leg_to(train, &only, false, None) else { continue };
             if self.would_get_clearance(train, &leg, s_eoa, occupancy) {
                 found = Some(leg);
@@ -3734,7 +3789,7 @@ impl Traffic {
             via.push(at.0);
         }
         let station = train.stop_at(old.stop).station.clone();
-        let spec = StopSpec { station, platform: Some(old.platform), alts: vec![], any_platform: true, via, key: old.stop };
+        let spec = StopSpec { station, platform: Some(old.platform), alts: vec![], any_platform: true, via, direction: None, key: old.stop };
         let leg = self.plan_leg_to(train, &spec, false, None)?;
         if !spec.via.iter().all(|seg| leg.segments.contains(seg)) || self.common_way(train, &leg) < s_eoa - 0.01 {
             return None;

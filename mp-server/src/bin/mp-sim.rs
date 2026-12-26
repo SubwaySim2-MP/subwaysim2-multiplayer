@@ -4,6 +4,12 @@
 //!
 //! Checks what must never happen (trains overlapping, AI trains faster than allowed) and
 //! lists what went wrong: trips that could not start, stops without a path, stuck trains.
+//! Also which signals would be at stop for a player driving those trains (signalcheck.rs).
+//!
+//!   mp-sim --check-signals [--map NAME] [--threads N]
+//!
+//! drives every different run of all the map's day plans alone over the empty map, also over
+//! the alternative platforms, and lists every signal that doesn't clear. For new map exports.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +21,7 @@ use clap::Parser;
 use mp_server::gamedata::GameData;
 use mp_server::mapdata::MapData;
 use mp_server::world::clock::WorldClock;
+use mp_server::world::signalcheck::{self, Watcher};
 use mp_server::world::traffic::{State, Traffic};
 use mp_server::{dates, maps};
 
@@ -37,9 +44,42 @@ struct Args {
     density: i64,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// drive every run of the day plans alone and list the signals that stay at stop
+    #[arg(long)]
+    check_signals: bool,
+    /// runs driven at the same time by --check-signals (default: half the processors)
+    #[arg(long)]
+    threads: Option<usize>,
     /// print every problem
     #[arg(short)]
     v: bool,
+}
+
+fn check_signals(name: &str, map: Arc<MapData>, game: Arc<GameData>, args: &Args) -> bool {
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() / 2));
+    let t0 = Instant::now();
+    let report = signalcheck::check_map(map.clone(), game, args.density, threads);
+    let w = &report.watcher;
+    println!(
+        "{name}: {} different runs and {} over alternative platforms driven in {:.0} s; {} signals that can show stop passed, {} times",
+        report.runs,
+        report.runs_over_other_platforms,
+        t0.elapsed().as_secs_f64(),
+        w.signals.len(),
+        w.passed
+    );
+    if !report.dropped_platforms.is_empty() {
+        println!("alternative platforms without a way there in the trip's direction, not driven: {}", report.dropped_platforms.join(", "));
+    }
+    println!("{} signals not clear for a driver", w.findings.len());
+    for line in w.report(&map) {
+        println!("  {line}");
+    }
+    println!("{} runs not driven to their end", report.not_run.len());
+    for line in report.not_run.iter().take(if args.v { usize::MAX } else { 25 }) {
+        println!("  {line}");
+    }
+    w.findings.is_empty() && report.not_run.is_empty()
 }
 
 fn run(args: Args) -> Result<bool, String> {
@@ -49,6 +89,9 @@ fn run(args: Args) -> Result<bool, String> {
     let data_path = maps::find_data(&name, &args.data_dir).ok_or_else(|| format!("no game data for {name}"))?;
     let mut game = GameData::load(&data_path)?;
     let off_map = game.mark_off_map(&map);
+    if args.check_signals {
+        return Ok(check_signals(&name, Arc::new(map), Arc::new(game), &args));
+    }
     let day = match &args.date {
         Some(d) => dates::parse_iso(d).ok_or("--date: expected YYYY-MM-DD")?,
         None => {
@@ -67,6 +110,7 @@ fn run(args: Args) -> Result<bool, String> {
     let mut overlaps: HashMap<(u16, u16), u64> = HashMap::new();
     let (mut over_steps, mut over_max, mut over_where) = (0u64, 0.0f64, String::new());
     let mut max_trains = 0;
+    let mut watcher = Watcher::default();
     let report_every = 30.0;
     let mut next_report = traffic.clock.minutes + report_every;
     for line in traffic.log.drain(..) {
@@ -75,7 +119,8 @@ fn run(args: Args) -> Result<bool, String> {
     while traffic.clock.minutes < end {
         traffic.clock.advance(args.step);
         traffic.update(args.step);
-        traffic.events.clear();
+        let events = std::mem::take(&mut traffic.events);
+        watcher.observe(&traffic, &events);
         for line in traffic.log.drain(..) {
             println!("{line}");
         }
@@ -139,6 +184,10 @@ fn run(args: Args) -> Result<bool, String> {
         overlaps.len(),
         if pairs.is_empty() { String::new() } else { format!(" e.g. {:?}", &pairs[..pairs.len().min(3)]) }
     );
+    println!("signals at stop for a driver: {}", watcher.findings.len());
+    for line in watcher.report(&traffic.map) {
+        println!("  {line}");
+    }
     println!("{} problems", traffic.problems.len());
     let shown = if args.v { traffic.problems.len() } else { 25 };
     for p in traffic.problems.iter().take(shown) {
