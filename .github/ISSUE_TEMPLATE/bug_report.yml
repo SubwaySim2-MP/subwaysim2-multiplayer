@@ -1,0 +1,108 @@
+name: Bug report / Fehler melden
+description: Something in the multiplayer doesn't work as it should / Etwas im Multiplayer funktioniert nicht richtig
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **EN:** Thanks for helping! You can write in English or German. Please report one bug per issue.
+        **DE:** Danke für deine Hilfe! Du kannst auf Deutsch oder Englisch schreiben. Bitte melde nur einen Fehler pro Eintrag.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened? / Was ist passiert?
+      description: |
+        **EN:** Describe the bug and what you expected instead.
+        **DE:** Beschreibe den Fehler und was du stattdessen erwartet hast.
+    validations:
+      required: true
+
+  - type: textarea
+    id: before
+    attributes:
+      label: What did you do just before? / Was hast du direkt davor gemacht?
+      description: |
+        **EN:** Step by step, if you can. Does it happen every time?
+        **DE:** Am besten Schritt für Schritt. Passiert es jedes Mal?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: map
+    attributes:
+      label: Map / Karte
+      options:
+        - Berlin
+        - Hamburg
+        - U-Bahn Sim Berlin Gesamt
+        - Another map / Andere Karte
+        - Not in the game (launcher, installation, own server) / Nicht im Spiel (Launcher, Installation, eigener Server)
+    validations:
+      required: true
+
+  - type: input
+    id: server
+    attributes:
+      label: Server
+      description: |
+        **EN:** Its name or address in the launcher. For a private server, "private" is enough.
+        **DE:** Name oder Adresse im Launcher. Bei einem privaten Server reicht „privat“.
+      placeholder: "Berlin #1"
+
+  - type: input
+    id: time
+    attributes:
+      label: When? / Wann?
+      description: |
+        **EN:** In-game time, and the real date and time. Roughly is fine. We use it to find the moment in the server's log.
+        **DE:** Uhrzeit im Spiel sowie echtes Datum und echte Uhrzeit. Ungefähr reicht. Damit finden wir die Stelle im Server-Log.
+      placeholder: "In-game / im Spiel 08:09, real / echt 26.12.2026 16:40"
+    validations:
+      required: true
+
+  - type: input
+    id: place
+    attributes:
+      label: Line, station, train or signal / Linie, Station, Zug oder Signal
+      description: |
+        **EN:** Whatever applies.
+        **DE:** Was davon zutrifft.
+      placeholder: "U8, Paracelsus-Bad, platform / Gleis 2"
+
+  - type: dropdown
+    id: singleplayer
+    attributes:
+      label: Does it also happen in single player? / Passiert es auch im Einzelspieler?
+      description: |
+        **EN:** If so, it may be a bug in the game itself.
+        **DE:** Falls ja, liegt es vielleicht am Spiel selbst.
+      options:
+        - Not tried / Nicht ausprobiert
+        - "No / Nein"
+        - "Yes / Ja"
+      default: 0
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log files, screenshots, videos / Log-Dateien, Screenshots, Videos
+      description: |
+        **EN:** Drag these files into the field. Copy them **before you start the game again**, because it overwrites its log:
+        **DE:** Ziehe diese Dateien in das Feld. Kopiere sie, **bevor du das Spiel neu startest**, denn es überschreibt sein Log:
+
+        - `Documents\My Games\SubwaySim 2\log.txt` (DE: `Dokumente\...`)
+        - `%APPDATA%\SWS2_Multiplayer\launcher.log`
+
+        **EN:** Everything here is public. The logs can contain your player name, your Windows user name and server addresses. Remove them first if you don't want to share them.
+        **DE:** Alles hier ist öffentlich. Die Logs können deinen Spielernamen, deinen Windows-Benutzernamen und Serveradressen enthalten. Entferne sie vorher, wenn du sie nicht teilen möchtest.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it / Vor dem Absenden
+      options:
+        - label: I searched the existing issues and didn't find this bug. / Ich habe in den vorhandenen Einträgen gesucht und diesen Fehler nicht gefunden.
+          required: true
+        - label: I use the latest version of the mod and the launcher. / Ich nutze die neueste Version der Mod und des Launchers.
+          required: true

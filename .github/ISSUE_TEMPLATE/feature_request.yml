@@ -1,0 +1,69 @@
+name: Feature request / Wunsch
+description: Suggest something new or an improvement for the multiplayer / Schlage etwas Neues oder eine Verbesserung für den Multiplayer vor
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **EN:** Thanks for your idea! You can write in English or German. Please suggest one feature per issue.
+        **DE:** Danke für deine Idee! Du kannst auf Deutsch oder Englisch schreiben. Bitte schlage nur eine Funktion pro Eintrag vor.
+
+        **EN:** These ideas are already listed. Give them a 👍 or comment there instead:
+        **DE:** Diese Ideen sind schon eingetragen. Gib ihnen dort ein 👍 oder schreib einen Kommentar:
+
+        - [Launcher redesign with auto update / Neuer Launcher mit automatischen Updates](https://github.com/SubwaySim2-MP/subwaysim2-multiplayer/issues/1)
+        - [Public server browser / Öffentliche Serverliste](https://github.com/SubwaySim2-MP/subwaysim2-multiplayer/issues/2)
+        - [Steam/Discord login / Anmeldung mit Steam oder Discord](https://github.com/SubwaySim2-MP/subwaysim2-multiplayer/issues/3)
+        - [Host from the launcher, invite with a game code / Server im Launcher starten, Einladung per Code](https://github.com/SubwaySim2-MP/subwaysim2-multiplayer/issues/4)
+        - [In-game overlay: chat, mini map, voice chat / Overlay im Spiel: Chat, Minikarte, Sprachchat](https://github.com/SubwaySim2-MP/subwaysim2-multiplayer/issues/5)
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like? / Was wünschst du dir?
+      description: |
+        **EN:** Describe how it should work for you as a player or host.
+        **DE:** Beschreibe, wie es für dich als Spieler oder Server-Betreiber funktionieren soll.
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why? / Warum?
+      description: |
+        **EN:** What is missing or annoying today, and when would this help?
+        **DE:** Was fehlt oder stört heute, und wann würde das helfen?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Bereich
+      options:
+        - Driving and trains / Fahren und Züge
+        - AI traffic and signals / KI-Verkehr und Signale
+        - Players and communication / Spieler und Kommunikation
+        - Launcher
+        - Servers and hosting / Server und Hosting
+        - Live map / Live-Karte
+        - Something else / Etwas anderes
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else? / Noch etwas?
+      description: |
+        **EN:** For example sketches, screenshots, or how another game does it.
+        **DE:** Zum Beispiel Skizzen, Screenshots oder wie ein anderes Spiel das löst.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it / Vor dem Absenden
+      options:
+        - label: I searched the existing issues and didn't find this idea. / Ich habe in den vorhandenen Einträgen gesucht und diese Idee nicht gefunden.
+          required: true
