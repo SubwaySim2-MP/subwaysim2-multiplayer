@@ -2139,9 +2139,7 @@ impl Traffic {
         // the route out of a stop
         let stop = self.stop_before(train, s_sig);
         let out_of_stop = stop.is_some_and(|(_, t)| self.route_signals_between(train, t + 0.5, s_sig - 0.5) == 0);
-        // the clients give a route up that the train doesn't reach within minutes: behind a stop
-        // the ETA counts for self-block signals too
-        if !auto_block || stop.is_some() {
+        if !auto_block {
             // the limit of the stop the section before the signal leads to
             let leads_to = if out_of_stop { stop.map(|x| x.0) } else { train.stop_points().iter().find(|p| p.s >= s_sig - 0.5).map(|p| p.key) };
             let max = leads_to.and_then(|key| train.stop_at(key).route_setting_max_eta).unwrap_or(clearance::ROUTE_SETTING_MAX_ETA);
@@ -4347,6 +4345,44 @@ mod tests {
         }
         assert!(checked > 20 && chained > 500, "{checked} {chained}");
         assert!(tr.stats.route_waits.get("approachDistance").is_some_and(|&n| n > 0), "{:?}", tr.stats.route_waits);
+    }
+
+    /// ControlCenterTrip.allowsClearanceForSection: routes are set at most 4 minutes ahead (or what
+    /// the stop says), those of self-block signals however far, also behind the next stops.
+    #[test]
+    fn self_block_signals_do_not_wait_for_the_eta() {
+        for name in ["Berlin", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
+            let Some(mut tr) = city(name, 7.0 * 60.0) else {
+                println!("SKIP: no data of {name}");
+                continue;
+            };
+            let mut seen: HashSet<(u16, String, i64)> = HashSet::new();
+            let (mut early, mut others) = (0, 0);
+            for step in 0..(10 * 60 * 2) {
+                tr.clock.advance(0.5);
+                tr.update(0.5);
+                for t in tr.trains.values() {
+                    let next = tr.signals_along(t, (t.eoa - t.odo - 0.5).max(0.0), f64::MAX).into_iter().find(|x| x.2 && !tr.map.signals[x.1].routes.is_empty());
+                    assert!(t.waiting_for != Some("ETA") || next.is_none_or(|x| !tr.map.signals[x.1].auto_block), "{name}: train {} waits for the ETA", t.id);
+                    for e in &t.signal_routes {
+                        if !seen.insert((t.id, e.signal.clone(), e.odo.round() as i64)) || step < 120 || e.odo <= t.odo {
+                            continue;
+                        }
+                        let sig = tr.map.signal_index[&e.signal];
+                        let eta = tr.eta(t, e.odo - t.odo);
+                        if tr.map.signals[sig].auto_block {
+                            early += (eta > clearance::ROUTE_SETTING_MAX_ETA && tr.stop_before(t, e.odo - t.odo).is_some()) as i32;
+                        } else {
+                            let max = t.stop_points().iter().filter_map(|p| t.stop_at(p.key).route_setting_max_eta).fold(clearance::ROUTE_SETTING_MAX_ETA, f64::max);
+                            assert!(eta <= max + 0.1, "{name}: train {} {}: route set {eta:.1} min ahead", t.id, e.signal);
+                            others += 1;
+                        }
+                    }
+                }
+            }
+            // Gesamt: another signal with the limit comes before them each time
+            assert!((early > 0 || name != "Berlin") && others > 100, "{name}: {early} {others}");
+        }
     }
 
     /// The server's ways between the stops are the ones the game's directions give
