@@ -6,9 +6,10 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::gamedata::Waypoint;
 use crate::mapdata::{MapData, SegId};
 
 /// metres; nothing on a map needs a longer path between two stops
@@ -43,11 +44,18 @@ pub struct Router {
     pub map: Arc<MapData>,
     paths: RefCell<HashMap<(SegId, i64, SegId, i64), Path>>,
     oriented: RefCell<HashMap<(SegId, i64, SegId, i64), Pos>>,
+    /// the track at each waypoint asked for
+    waypoints: RefCell<Vec<(Waypoint, Option<SegId>)>>,
 }
 
 impl Router {
     pub fn new(map: Arc<MapData>) -> Self {
-        Self { map, paths: RefCell::new(HashMap::new()), oriented: RefCell::new(HashMap::new()) }
+        Self {
+            map,
+            paths: RefCell::new(HashMap::new()),
+            oriented: RefCell::new(HashMap::new()),
+            waypoints: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn length(&self, seg: SegId) -> f64 {
@@ -140,6 +148,42 @@ impl Router {
         let result = self.search(src, dst);
         self.paths.borrow_mut().insert(key, result.clone());
         result
+    }
+
+    /// The way over a stop's waypoints (ControlCenterTrip.runPathfindingWithVias): the shortest
+    /// one from each to the next. Without such a way, as from behind a waypoint, the shortest
+    /// to the stop.
+    pub fn path_over(&self, src: Pos, dst: Pos, via: &[Waypoint]) -> Path {
+        if via.is_empty() {
+            return self.path(src, dst);
+        }
+        self.path_over_all(src, dst, via).or_else(|| self.path(src, dst))
+    }
+
+    fn path_over_all(&self, src: Pos, dst: Pos, via: &[Waypoint]) -> Path {
+        let (mut length, mut segments, mut at) = (0.0, vec![src.0], src);
+        let targets = via.iter().map(|w| self.segment_of(w).map(|seg| (seg, 0.0)));
+        for target in targets.chain([Some(dst)]) {
+            let target = target?;
+            if target.0 == at.0 && target.1 <= at.1 && target != dst {
+                continue; // on that track already
+            }
+            let (way, segs) = self.path(at, target)?;
+            length += way;
+            segments.extend_from_slice(&segs[1..]);
+            at = target;
+        }
+        let mut seen = HashSet::new();
+        segments.iter().all(|s| seen.insert(*s)).then(|| (length, Arc::new(segments)))
+    }
+
+    fn segment_of(&self, waypoint: &Waypoint) -> Option<SegId> {
+        if let Some((_, seg)) = self.waypoints.borrow().iter().find(|(w, _)| w == waypoint) {
+            return *seg;
+        }
+        let seg = self.map.segment_at(waypoint.location, waypoint.forward);
+        self.waypoints.borrow_mut().push((waypoint.clone(), seg));
+        seg
     }
 
     fn search(&self, src: Pos, dst: Pos) -> Path {

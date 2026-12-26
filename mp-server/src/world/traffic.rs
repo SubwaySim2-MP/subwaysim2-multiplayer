@@ -52,7 +52,7 @@ use super::crossings::{Crossings, Lock};
 use super::routing::{Piece, Pos, Router, Switches};
 use super::selfblock::{taken, Occupancy, SelfBlock};
 use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
-use crate::gamedata::{Draw, GameData, Stop, Timetable};
+use crate::gamedata::{Draw, GameData, Stop, Timetable, Waypoint};
 use crate::json::{as_f64, as_str, obj_get};
 use crate::mapdata::{MapData, SegId, Signal};
 
@@ -205,6 +205,7 @@ struct StopSpec {
     platform: Option<String>,
     alts: Vec<String>,
     any_platform: bool,
+    via: Vec<Waypoint>,
     key: StopKey,
 }
 
@@ -1225,7 +1226,7 @@ impl Traffic {
 
     fn spec_of(&self, train: &Train, key: StopKey) -> StopSpec {
         let s = train.stop_at(key);
-        StopSpec { station: s.station.clone(), platform: s.platform.clone(), alts: s.alt_platforms.clone(), any_platform: false, key }
+        StopSpec { station: s.station.clone(), platform: s.platform.clone(), alts: s.alt_platforms.clone(), any_platform: false, via: s.via.clone(), key }
     }
 
     /// The platform direction (1 or 2) a trip arrives in at each of its stops
@@ -3029,7 +3030,7 @@ impl Traffic {
             let (_, way, segs, pos) = candidates
                 .into_iter()
                 .filter_map(|(platform, _, pos)| {
-                    let (way, segs) = self.router.path(at, pos)?;
+                    let (way, segs) = self.router.path_over(at, pos, &spec.via)?;
                     Some((way + if Some(&platform) != spec.platform.as_ref() { 1e5 } else { 0.0 }, way, segs, pos))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -3068,7 +3069,7 @@ impl Traffic {
             };
             let Some((before, first, from, vias)) = self.way_over(start, passed, train) else { continue };
             for (platform, direction, pos) in self.router.stop_candidates(&stop.station, &stop.platforms(), Some(train.length)) {
-                let Some((length, segments)) = self.router.path(from, pos) else { continue };
+                let Some((length, segments)) = self.router.path_over(from, pos, &stop.via) else { continue };
                 let length = before + length;
                 let mut cost = length
                     + if reverse_first { REVERSE_PENALTY } else { 0.0 }
@@ -3104,6 +3105,7 @@ impl Traffic {
                     platform: stop.platform.clone(),
                     alts: others,
                     any_platform: true,
+                    via: stop.via.clone(),
                     key: stop.key,
                 };
                 if let Some(leg) = self.plan_leg_to(train, &alt, allow_reverse, occupancy) {
@@ -3533,7 +3535,7 @@ impl Traffic {
         let s_eoa = (train.eoa - train.odo).max(0.0);
         let mut found = None;
         for alt in spec.alts.iter().filter(|&p| *p != old.platform) {
-            let only = StopSpec { station: spec.station.clone(), platform: Some(alt.clone()), alts: vec![], any_platform: true, key: old.stop };
+            let only = StopSpec { station: spec.station.clone(), platform: Some(alt.clone()), alts: vec![], any_platform: true, via: spec.via.clone(), key: old.stop };
             let Some(leg) = self.plan_leg_to(train, &only, false, None) else { continue };
             if self.would_get_clearance(train, &leg, s_eoa, occupancy) {
                 found = Some(leg);
@@ -4233,6 +4235,59 @@ mod tests {
                 }
             }
             assert!(legs > 100, "{legs}");
+        }
+    }
+
+    /// The timetable's waypoints lead a train over the regular track where another one is
+    /// shorter: into Hermannplatz from Schönleinstraße a siding, by 4 m.
+    #[test]
+    fn trains_run_over_the_waypoints_of_their_timetable() {
+        for (name, stops) in [
+            ("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", vec![("ST", "1", "Hpo", "1", 99), ("Hpo", "2", "ST", "2", 127)]),
+            ("Berlin", vec![("WA", "1", "S", "1", 615)]),
+            ("Hamburg", vec![("HA", "2", "BK", "4", 672)]),
+        ] {
+            let Some(mut tr) = city(name, 10.0 * 60.0) else {
+                println!("SKIP: no data of {name}");
+                continue;
+            };
+            tr.ensure_days();
+            let mut train = tr.pending.remove(0);
+            (train.length, train.trip_index) = (100.0, 0);
+            for (from, from_platform, to, platform, over) in stops {
+                let at = |s: &Stop, station: &str, platform: &str| s.station == station && s.platform.as_deref() == Some(platform);
+                let (trip, i) = tr
+                    .data
+                    .timetables
+                    .values()
+                    .find_map(|t| {
+                        let i = (1..t.real.len()).find(|&i| at(&t.stops[t.real[i - 1]], from, from_platform) && at(&t.stops[t.real[i]], to, platform) && !t.stops[t.real[i]].via.is_empty())?;
+                        Some((t.clone(), i))
+                    })
+                    .expect("a trip with a waypoint there");
+                train.chain = vec![trip.clone()];
+                train.stop_index = i - 1;
+                let spec = tr.spec_of(&train, StopKey { trip: 0, real: i });
+                let directions = tr.stop_directions(&trip).unwrap();
+                let front = tr.router.stop_position(from, from_platform, directions[trip.real[i - 1]], Some(100.0)).unwrap();
+                train.front = front;
+                train.trail = tr.router.trail_behind(front, 100.0);
+                let leg = tr.plan_leg_to(&train, &spec, false, None).unwrap();
+                let end = tr.router.stop_position(to, platform, leg.direction, Some(100.0)).unwrap();
+                let shortest = tr.router.path(front, end).unwrap();
+                println!("{from}/{from_platform} -> {to}/{platform}: {:.1} m, the shortest way {:.1} m, the same: {}", leg.length, shortest.0, shortest.1 == leg.segments);
+                assert!(leg.segments.contains(&over), "{to}: {:?}", leg.segments);
+                assert!(leg.segments.windows(2).all(|w| tr.map.segments[&w[0]].next.contains(&w[1])));
+                let metres: f64 = leg.segments.iter().map(|&s| tr.router.length(s)).sum::<f64>() - front.1 - tr.router.length(end.0) + end.1;
+                assert!((metres - leg.length).abs() < 0.01, "{metres} {}", leg.length);
+                if to == "Hpo" {
+                    assert!(!shortest.1.contains(&over), "the siding is shorter");
+                    // from the main track behind the waypoint, and from the siding, there is a way too
+                    for (seg, rest) in [(over, vec![over, 97, 52, 54]), (101, vec![101, 97, 52, 54])] {
+                        assert_eq!(*tr.router.path_over((seg, 50.0), end, &spec.via).unwrap().1, rest);
+                    }
+                }
+            }
         }
     }
 

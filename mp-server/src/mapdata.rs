@@ -19,6 +19,9 @@ pub const FORMAT_VERSION: i64 = 1;
 
 pub type SegId = i64;
 
+/// metres a point may be off the track (segment_at)
+const AT_LOCATION: f64 = 10.0;
+
 /// Piecewise constant value along a segment (speed limit, operation mode, ...).
 #[derive(Debug, Clone, Default)]
 pub struct Channel {
@@ -443,6 +446,33 @@ impl MapData {
             left -= step;
         }
         seg.points.last().copied()
+    }
+
+    /// The track at a point, in the direction nearer to `forward` (RailwaySystem.
+    /// getSegmentAtLocation). None: no track within AT_LOCATION metres.
+    pub fn segment_at(&self, location: [f64; 3], forward: [f64; 3]) -> Option<SegId> {
+        let mut best: Option<(f64, SegId, bool)> = None;
+        for seg in self.segments.values() {
+            for (i, w) in seg.points.windows(2).enumerate() {
+                let height = |i: usize| seg.heights.get(i).copied().unwrap_or(location[2]);
+                let a = [w[0][0], w[0][1], height(i)];
+                let along = [w[1][0] - a[0], w[1][1] - a[1], height(i + 1) - a[2]];
+                let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+                let square = dot(along, along);
+                if square <= 0.0 {
+                    continue;
+                }
+                let to = [location[0] - a[0], location[1] - a[1], location[2] - a[2]];
+                let f = (dot(to, along) / square).clamp(0.0, 1.0);
+                let off = [to[0] - along[0] * f, to[1] - along[1] * f, to[2] - along[2] * f];
+                let distance = dot(off, off).sqrt();
+                if distance <= AT_LOCATION && best.is_none_or(|b| (distance, seg.id) < (b.0, b.1)) {
+                    best = Some((distance, seg.id, dot(along, forward) >= 0.0));
+                }
+            }
+        }
+        let (_, id, same) = best?;
+        if same { Some(id) } else { self.segments[&id].reverse }
     }
 
     /// Problems; an empty list means the network is consistent.

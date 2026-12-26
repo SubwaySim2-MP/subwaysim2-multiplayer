@@ -33,6 +33,24 @@ const DEFAULT_PASS_BY_SPEED: f64 = 20.0;
 /// SimpleInterlocking.DEFAULT_MAX_BLOCKS_AHEAD
 const DEFAULT_MAX_BLOCKS_AHEAD: i64 = 3;
 
+/// A point the way to a stop has to run over, and the direction of travel there
+/// (x, y, z in metres).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waypoint {
+    pub location: [f64; 3],
+    pub forward: [f64; 3],
+}
+
+impl Waypoint {
+    fn parse(v: &Value) -> Option<Waypoint> {
+        let vector = |key: &str| {
+            let o = obj_get(v, key)?;
+            Some([as_f64(obj_get(o, "x"))?, as_f64(obj_get(o, "y"))?, as_f64(obj_get(o, "z"))?])
+        };
+        Some(Waypoint { location: vector("location")?, forward: vector("forward")? })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Stop {
     pub station: String,
@@ -52,6 +70,9 @@ pub struct Stop {
     /// minutes ahead the routes on from here may be set (ControlCenterTrip: default 4)
     pub route_setting_max_eta: Option<f64>,
     pub alt_platforms: Vec<String>,
+    /// the way here, where the shortest one is not the regular one (ControlCenterTrip.
+    /// runPathfindingWithVias)
+    pub via: Vec<Waypoint>,
     /// platform direction (1 or 2) the map gives the stop; most have none, see
     /// Traffic::stop_directions
     pub direction: Option<usize>,
@@ -82,6 +103,7 @@ impl Stop {
             wait_for_departure: truthy(obj_get(v, "waitForDeparture")),
             route_setting_max_eta: as_f64(obj_get(v, "routeSettingMaxETA")),
             alt_platforms: arr(obj_get(v, "altPlatform")).iter().map(value_text).collect(),
+            via: arr(obj_get(v, "via")).iter().filter_map(Waypoint::parse).collect(),
             direction: as_i64(obj_get(v, "direction")).filter(|d| (1..=2).contains(d)).map(|d| d as usize),
             turn_around: truthy(obj_get(v, "turnAround")),
             fast_turn_around: truthy(obj_get(v, "fastTurnAround")),
