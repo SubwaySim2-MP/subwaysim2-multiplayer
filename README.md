@@ -10,6 +10,7 @@ game is only a client.
 | `mp-launcher` | each player's PC | server list, checks the mod, relay, starts the game, which joins by itself |
 | `mp-relay` | a player's PC, without the launcher | the game's UDP port <-> the server over WebSocket |
 | `mp-sim` | anywhere | runs the AI traffic for hours without players and reports problems |
+| `mp-compare` | anywhere | compares a recorded singleplayer game with the server's AI traffic |
 
 Build: `cargo build --release` (Rust 1.82 or newer). The programs are in `target/release/`.
 
@@ -191,7 +192,7 @@ docker run -d --name mp-server -p 47820:47820/tcp -p 47820:47820/udp \
 
 ## Checks
 
-CI runs `cargo test`, the mod's Lua tests and the map export test. The tests on real map data need
+CI runs `cargo test`, the mod's Lua tests, and the map export and recorder tests. The tests on real map data need
 files that are derived game content and stay out of git: put `MP_Map_<map>.lua` and
 `MP_Data_<map>.lua` (or `.json`) into `data/`, or keep them in `My Games`; the newest file
 counts.
@@ -206,6 +207,14 @@ counts.
   map's timetables alone over the empty map, also over the alternative platforms, and lists
   each signal that would stay at stop for a driver. Use it with every new map or map export
   (about 10 s with `--release`; `cargo test` runs it on all maps in `data/`).
+- `mp-compare --data-dir data`: is the server's traffic that of the game? Compares the newest
+  recording of a singleplayer game (made with the
+  [export mod](mods/SWS2_MultiplayerServerExport/README.md), Ctrl+Shift+R) with the server's
+  traffic of the same hours: which trips run, platforms, stopping places, times at and between
+  stops, signals, aspects, speed limits and speeds. The server's traffic runs five times with
+  other random numbers, and only what none of them does counts; "by chance" is how much one
+  more run differs from them. `-v` lists every case. `--with <other recording>` compares two
+  games instead.
 - `python tests/test_server.py [-v] [--release]` (Python with `pip install lupa`, after
   `cargo build`; needs Berlin's data): the mod's Lua client against `mp-server`, directly
   and through `mp-relay`, and `mp-launcher` without its window. `CARGO_TARGET_DIR` points
@@ -216,6 +225,8 @@ counts.
   players with the server's map mod, another version of it and none.
 - `python tests/test_mapexport.py` (lupa): the export mod's real scripts on a fake
   network; the Rust server loads the result.
+- `python tests/test_recorder.py` (lupa): the export mod's recorder in a fake game; the Rust
+  side reads the files.
 
 The mod's own Lua tests (puppets, doors, vehicle state, signals, menus) are in
 `mods/SWS2_Multiplayer/tests/`.

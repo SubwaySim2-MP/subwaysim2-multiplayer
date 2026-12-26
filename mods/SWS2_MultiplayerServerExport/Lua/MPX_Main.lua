@@ -25,7 +25,7 @@
 
 MPX_Main = MPX_Main or {};
 
-MPX_Main.VERSION = "0.9.4";
+MPX_Main.VERSION = "0.9.5";
 
 local function log(fmt, ...)
 	printf("[MPX] " .. fmt, ...);
@@ -164,7 +164,7 @@ end;
 -- Ctrl+Shift+E, and the launcher's request (MP_Launch.lua with mode = "export")
 -- ---------------------------------------------------------------------------
 
-local function modifiersDown()
+function MPX_Main.modifiersDown()
 	return (Input.getKey("LeftControl") or Input.getKey("RightControl"))
 		and (Input.getKey("LeftShift") or Input.getKey("RightShift"));
 end;
@@ -187,7 +187,7 @@ end;
 
 function MPX_Main:updateNoPause(dt)
 	self:checkLaunchRequest();
-	if Input ~= nil and modifiersDown() and Input.getKeyDown("E") then
+	if Input ~= nil and MPX_Main.modifiersDown() and Input.getKeyDown("E") then
 		MPX_Main.start();
 	end;
 end;

@@ -28,7 +28,7 @@ jobs:
       - name: Lua tests
         run: |
           status=0
-          for t in mods/SWS2_Multiplayer/tests/test_*.py tests/test_mapexport.py; do
+          for t in mods/SWS2_Multiplayer/tests/test_*.py tests/test_mapexport.py tests/test_recorder.py; do
             echo "::group::$t"
             python "$t" || status=1
             echo "::endgroup::"

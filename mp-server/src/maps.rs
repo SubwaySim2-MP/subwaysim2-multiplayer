@@ -60,7 +60,7 @@ fn is_data_file_name(fname: &str) -> bool {
 }
 
 /// Folders searched for a map's files: the data folder and where the game writes.
-fn data_dirs(data_dir: &Path) -> Vec<PathBuf> {
+pub fn data_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![data_dir.to_path_buf()];
     if let Some(game) = game_export_dir() {
         if game != data_dir {

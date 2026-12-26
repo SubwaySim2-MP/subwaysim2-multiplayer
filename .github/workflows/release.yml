@@ -20,7 +20,7 @@ jobs:
         run: |
           $dir = "sws2-multiplayer-${{ github.ref_name }}-windows"
           New-Item -ItemType Directory $dir | Out-Null
-          Copy-Item target/release/mp-server.exe, target/release/mp-relay.exe, target/release/mp-launcher.exe, target/release/mp-sim.exe, mp-server.example.toml, README.md $dir
+          Copy-Item target/release/mp-server.exe, target/release/mp-relay.exe, target/release/mp-launcher.exe, target/release/mp-sim.exe, target/release/mp-compare.exe, mp-server.example.toml, README.md $dir
           Compress-Archive $dir "$dir.zip"
       - uses: softprops/action-gh-release@v2
         with:
@@ -35,7 +35,7 @@ jobs:
       - run: |
           dir="sws2-multiplayer-${GITHUB_REF_NAME}-linux-x86_64"
           mkdir "$dir"
-          cp target/release/mp-server target/release/mp-relay target/release/mp-sim mp-server.example.toml README.md "$dir/"
+          cp target/release/mp-server target/release/mp-relay target/release/mp-sim target/release/mp-compare mp-server.example.toml README.md "$dir/"
           tar czf "$dir.tar.gz" "$dir"
       - uses: softprops/action-gh-release@v2
         with:

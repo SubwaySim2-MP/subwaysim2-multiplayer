@@ -7,9 +7,11 @@
 //! - `world`: clock and AI traffic.
 //! - `avatars`: where the players are, passed on to the players near them.
 //! - `server`: players over UDP (the game, on the LAN) and WebSocket (through `mp-relay`).
+//! - `recording`, `compare`: a recorded singleplayer game against the server's traffic.
 //! - `web`: the live map, a web page on the WebSocket port.
 
 pub mod avatars;
+pub mod compare;
 pub mod config;
 pub mod dates;
 pub mod gamedata;
@@ -17,6 +19,7 @@ pub mod json;
 pub mod mapcheck;
 pub mod mapdata;
 pub mod maps;
+pub mod recording;
 pub mod server;
 pub mod settings;
 pub mod web;
