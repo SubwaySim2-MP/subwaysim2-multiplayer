@@ -371,6 +371,55 @@ function MP_Takeover:startLocalAI(timetable, stopIndex, atStop)
 	driving.mode, driving.ai = "ai", ai;
 end;
 
+--- Which way the train has to face at the stop, by the game's own rule (SSB_TaskStack.
+--- generateFromTimetable), or nil if it doesn't stand there.
+local function directionAt(composition, stop)
+	local platform = stop ~= nil and stop.direction ~= nil and stop.station:getPlatform(stop.platform) or nil;
+	if platform == nil then
+		return nil;
+	end;
+	local _, trainDirection = composition:occupiesSection(platform.segments, platform.sourceDistance, platform.targetDistance);
+	if trainDirection == nil or trainDirection == 0 then
+		return nil;
+	end;
+	local leaves = stop.direction > 1 and -1 or 1;
+	return (stop.turnAround and -leaves or leaves) * trainDirection;
+end;
+
+--- Before the local AI takes a standing train over from the player: which cab does it start from?
+--- The game's AI changes ends only at a stop with turnAround, on its way through the stop.
+---@return boolean|nil atStop for startLocalAI; nil: nothing to do about the cab
+function MP_Takeover:prepareCab(timetable, stopIndex)
+	local composition = self.driving.composition;
+	if not MP_Takeover.isStanding(composition) then
+		return nil;
+	end;
+	local stop = timetable:getStop(stopIndex);
+	local direction = directionAt(composition, stop);
+	if direction == nil then
+		return nil;
+	end;
+	if composition:getActiveDirection() ~= direction then
+		if stop.turnAround then
+			return false;		-- not turned yet: the AI goes through the stop from its start, and changes ends
+		end;
+		-- the player was to change ends for this service, and hasn't
+		local active = composition:getActiveCab();
+		if active ~= nil then
+			composition:deactivateCab(active);
+		end;
+	elseif not stop.turnAround then
+		return nil;
+	end;
+	if composition:getActiveCab() == nil then
+		local cab = composition:getCabForDirection(direction);
+		if cab ~= nil then
+			composition:activateCab(cab);
+		end;
+	end;
+	return stop.turnAround and true or nil;		-- turned already: not once more
+end;
+
 local function destroyLocalTrip(composition)
 	local trip = g_controlCenter ~= nil and g_controlCenter:findTripByComposition(composition) or nil;
 	if trip ~= nil then
@@ -636,8 +685,15 @@ function MP_Takeover:letAIDrive(freePlay, message)
 	pcall(freePlay._clearService, freePlay);
 	pcall(destroyLocalTrip, composition);		-- its stops end in despawning; the server plans
 
+	stopIndex = math.max(stopIndex or 1, 1);
 	local atStop = MP_Takeover.isStanding(composition) and doorsOpen(composition);
-	self:startLocalAI(timetable, math.max(stopIndex or 1, 1), atStop);
+	local ok, turned = pcall(self.prepareCab, self, timetable, stopIndex);
+	if not ok then
+		log("Train %d: cannot tell which cab it leaves from: %s", driving.trainId, tostring(turned));
+	elseif turned ~= nil then
+		atStop = turned;
+	end;
+	self:startLocalAI(timetable, stopIndex, atStop);
 	freePlay:showMessage(message or "$SSB_FreePlay_ServiceHandedToAI", serviceName(driving));
 	log("Train %d: the local AI drives", driving.trainId);
 	return true;
@@ -645,7 +701,8 @@ end;
 
 --- PLAYER_IDLE from the server: our train stands although it may go. A warning first, then
 --- (0 s left) the local AI drives, until the player takes control again. Without them the
---- train goes back to the server at the end of its service.
+--- train goes back to the server at the end of its service: only a player who says so gets the
+--- next one. The same if they don't answer the summary.
 function MP_Takeover:onIdle(data)
 	local driving = self.driving;
 	if driving == nil or driving.trainId ~= data.trainId or driving.mode ~= "player"
@@ -655,6 +712,11 @@ function MP_Takeover:onIdle(data)
 	local freePlay = driving.freePlay;
 	if data.seconds > 0 then
 		freePlay:showMessage(T("$MP_Takeover_IdleWarning", data.seconds));
+	elseif MP_Debriefing.isWaiting(driving) then
+		local name = serviceName(driving);
+		if self:handBack("no answer to the summary") then
+			freePlay:showMessage(T("$MP_Takeover_Released", name));
+		end;
 	elseif self:letAIDrive(freePlay, T("$MP_Takeover_IdleAI", "%s")) and self.driving == driving then
 		driving.idle = true;
 	end;
@@ -858,7 +920,7 @@ function MP_Takeover:updateNoPause(dt)
 	end;
 	if driving.serviceEnded then
 		local ok, continued = true, false;
-		if not driving.idle then
+		if not driving.idle then		-- handed over by the player: the AI goes on
 			ok, continued = pcall(self.continueWithAI, self);
 		end;
 		if ok and continued then

@@ -443,8 +443,11 @@ def main():
     ex("takeOver(first); complete(); MP_Takeover:onIdle({ trainId = 5, seconds = 60 })")
     check(ev("g_GUI.activeScreen ~= nil"), "a warning first")
     ex("MP_Takeover:onIdle({ trainId = 5, seconds = 0 }); frame()")
-    check(ev("getmode()") == "ai" and ev("g_GUI.activeScreen") is None and ev("MP_Debriefing.current") is None, "the AI drives, the summary closes")
-    ex("MP_Takeover:handBack('test'); sent = {}")
+    check(ev("MP_Takeover.driving") is None and ev("handedBack()") == 1 and ev("g_GUI.activeScreen") is None and ev("MP_Debriefing.current") is None,
+          "the server gets the train back, the summary closes")
+    ex("for i = 1, 5 do frame() end; takeOver(first); complete(); actions.UI_Select.run(); MP_Takeover:onIdle({ trainId = 5, seconds = 0 })")
+    check(ev("getmode()") == "ai" and ev("handedBack()") == 0, "went on with the next service and then left: the AI drives that one")
+    ex("MP_Takeover:handBack('test'); for i = 1, 5 do frame() end; sent = {}")
 
     print("== another menu is open")
     ex("takeOver(first); pause = {}; g_GUI.activeScreen = pause; complete(); frame()")

@@ -104,7 +104,8 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
   mod, export the map again. `check_map_mod = false` lets everybody in and only logs.
 - **Idle players:** a player who stands although the departure time is past and the signal
   is clear gets a warning, and a minute later the AI drives the train in that player's game,
-  until they take control again. `idle_takeover = 180` sets the seconds, 0 switches it off.
+  until they take control again. At the end of the service, or if they don't answer the summary, the
+  server gets the train back. `idle_takeover = 180` sets the seconds, 0 switches it off.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:

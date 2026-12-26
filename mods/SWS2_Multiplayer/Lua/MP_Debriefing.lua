@@ -21,7 +21,8 @@
 -- changes ends. After it the tasks just go on, nothing is worked out anew.
 --
 -- The world goes on behind the summary. When the train may leave and nobody decides, the
--- server lets the AI drive after a while (PLAYER_IDLE, MP_Takeover:onIdle): the summary closes.
+-- server gets the train back after a while (PLAYER_IDLE, MP_Takeover:onIdle): the summary closes.
+-- A service that the AI finishes gets no summary.
 --
 --
 -- Author:	divadsn
@@ -245,6 +246,12 @@ end;
 local function isOpen(current)
 	return current.nextTimetable == nil
 		or MP_Takeover.driving == current.driving and current.driving.mode == "player";
+end;
+
+--- Is the player still to choose whether to go on with the train's next service?
+function MP_Debriefing.isWaiting(driving)
+	local current = MP_Debriefing.current;
+	return current ~= nil and current.driving == driving and current.nextTimetable ~= nil;
 end;
 
 --- The player's choice.

@@ -291,6 +291,30 @@ def check(cond, text):
         fails.append(text)
 
 
+# hands the player's train to the AI at a stop: `active` direction and cab, `lies` which way round
+# the train lies on the platform's track (0: not there)
+CABS = r'''
+occupies, plainStop, doorsShut, activeService = Composition.occupiesSection, TT.getStop, Composition.allDoorsClosed, freePlay.getActiveService
+function cabs(stop, active, cab, lies)
+  local c = puppet()
+  MP_Takeover.driving.mode = "player"
+  c:setIsAIControlled(false)
+  freePlay.getActiveService = function() return c, c.timetable, 3 end
+  MP_Takeover.driving.playerStop, g_scenario.currentTask = nil, nil
+  c.currentSpeed, c.activeDirection, c.activeCab = 0, active, cab
+  stop.station = { nameShort = "S", getPlatform = function() return { segments = {}, sourceDistance = 0, targetDistance = 1 } end }
+  Composition.occupiesSection = function() return true, lies or 1 end
+  Composition.allDoorsClosed = function() return false end
+  TT.getStop = function() return stop end
+  MP_Takeover:letAIDrive(freePlay)
+end
+function cabsBack()
+  Composition.occupiesSection, TT.getStop, Composition.allDoorsClosed, freePlay.getActiveService = occupies, plainStop, doorsShut, activeService
+  puppet().activeDirection, puppet().activeCab = 1, "cab1"
+end
+'''
+
+
 def main():
     global L
     L = lj.LuaRuntime(unpack_returned_tuples=True)
@@ -737,9 +761,27 @@ def main():
     L.execute("MP_Takeover:onIdle({ trainId = 5, seconds = 0 }); puppet().timetable.followup = second; puppet().aiController.finished = true")
     c = g.puppet()
     c.step(c, dt)
-    L.execute("MP_Takeover:updateNoPause(%f)" % dt)
+    L.execute("puppet().aiController.finished = nil; MP_Takeover:updateNoPause(%f)" % dt)
     check(L.eval("MP_Takeover.driving") is None and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 1,
           "still away at the end of the service: the server gets the train back, whatever comes next")
+
+    print("== which cab the AI starts from")
+    L.execute('''MP_World.trains[5].doors = "open"; MP_World.trains[5].driverId = nil; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); sent = {}''')
+    L.execute(CABS)
+    for name, stop, active, cab, want in (
+            ("away at the terminus, not turned yet: through the stop from its start, which changes ends", "{ direction = 1, turnAround = true }", 1, "cab1", (False, "cab1")),
+            ("the cab switched off already: the same", "{ direction = 1, turnAround = true }", 1, None, (False, None)),
+            ("turned already: not once more", "{ direction = 1, turnAround = true }", -1, "cab-1", (True, "cab-1")),
+            ("turned, no cab on: the one it faces", "{ direction = 1, turnAround = true }", -1, None, (True, "cab-1")),
+            ("went on with the next service, but never changed ends", "{ direction = 2 }", 1, "cab1", (True, "cab-1")),
+            ("an ordinary stop", "{ direction = 1 }", 1, "cab1", (True, "cab1"))):
+        L.execute(f"cabs({stop}, {active}, {'nil' if cab is None else repr(cab)})")
+        got = (L.eval("puppet().aiController.takeover"), L.eval("puppet().activeCab"))
+        check(got == want, f"{name} {got}")
+    L.execute("cabs({ direction = 1, turnAround = true }, 1, 'cab1', 0)")
+    check(L.eval("puppet().aiController.takeover") is True and L.eval("puppet().activeCab") == "cab1", "not at the platform: as it was")
+    L.execute("cabsBack(); MP_Takeover:handBack('test')")
     L.execute("MP_World.trains[5].doors = 'closed'; puppet().timetable.followup = nil")
     run(3)
 
