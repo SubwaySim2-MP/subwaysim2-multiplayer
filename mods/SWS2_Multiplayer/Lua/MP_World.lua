@@ -108,6 +108,16 @@ function MP_World:getTimeText()
 		math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60);
 end;
 
+--- World time of day for the log, e.g. "07:30:12"; nil while it isn't known.
+function MP_World:getClockText()
+	local day, minute = self:getTime();
+	if day == nil then
+		return nil;
+	end;
+	local seconds = math.floor(minute * 60);
+	return string.format("%02d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60);
+end;
+
 local LATE_MAX = 1000;		-- ms: a position older than the one known is dropped, unless the clock was set
 
 --- A train's position (an entry of TRAIN_STATES, or TRAIN_MOTION), true at `time` on the

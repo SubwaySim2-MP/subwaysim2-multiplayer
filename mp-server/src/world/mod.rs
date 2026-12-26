@@ -160,9 +160,11 @@ impl World {
         &mut self.traffic.clock
     }
 
-    /// Log lines of the simulation since the last call.
+    /// Log lines of the simulation since the last call, and what went wrong in it.
     pub fn take_log(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.traffic.log)
+        let mut lines = std::mem::take(&mut self.traffic.log);
+        lines.extend(self.traffic.problems.drain(..).map(|p| format!("[Problem] {p}")));
+        lines
     }
 
     /// Traffic events as reliable messages.

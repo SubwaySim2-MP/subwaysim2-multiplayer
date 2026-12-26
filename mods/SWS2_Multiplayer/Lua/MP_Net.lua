@@ -28,8 +28,10 @@ MP_Net.handler		= MP_Net.handler or nil;
 MP_Net.channels		= MP_Net.channels or {};	-- connection -> reliable channel
 MP_Net.stats		= MP_Net.stats or { sent = 0, received = 0, resent = 0, errors = 0 };
 
+--- A line for the game's log, with the world's time while it is known (the log's own is UTC).
 function MP_Net.log(text, ...)
-	printf("[MP] " .. text, ...);
+	local time = MP_World ~= nil and MP_World.getClockText ~= nil and MP_World:getClockText() or nil;
+	printf("[MP] " .. (time ~= nil and time .. " " or "") .. text, ...);
 end;
 
 function MP_Net.isAvailable()

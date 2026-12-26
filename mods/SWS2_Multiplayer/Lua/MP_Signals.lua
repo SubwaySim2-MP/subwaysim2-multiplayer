@@ -55,6 +55,8 @@ local MAX_SHOW_AGAIN	= 3;		-- times it is told to show the route then
 local WAIT_RANGE		= 100;		-- m: the driver stands this close to a signal at stop ...
 local WAIT_LOG			= 10.0;		-- ... for this many s: the state of its route goes to the log
 local WAIT_LOG_AGAIN	= 60.0;		-- s until the next time
+local LOG_PER_SIGNAL	= 3;		-- lines of a kind per signal in the log, so that one signal can't crowd out the others
+local LOG_TOTAL			= 300;		-- ... and of all of them per session
 local SLOW_SET			= 5.0;		-- s: a route not set this long after its turn came (the train's previous one is set) is logged once with the reason
 
 MP_Signals.applied	= MP_Signals.applied or {};		-- route key -> { routeSection, route, appliedAt, signal }
@@ -76,6 +78,69 @@ local function warnOnce(key, text, ...)
 		MP_Signals.warned[key] = true;
 		log(text, ...);
 	end;
+end;
+
+--- The station nearest to a signal, by its short name; nil if that can't be told.
+local function stationNear(signal)
+	MP_Signals.places = MP_Signals.places or setmetatable({}, { __mode = "k" });
+	local place = MP_Signals.places[signal];
+	if place == nil then
+		local nearest;
+		pcall(function()
+			for _, station in pairs(g_controlCenter.stations) do
+				local location = not station.isDuplicate and station:getLocation() or nil;
+				local distance = location ~= nil and (location - signal.location):magnitude() or nil;
+				if distance ~= nil and (nearest == nil or distance < nearest) then
+					place, nearest = tostring(station.nameShort), distance;
+				end;
+			end;
+		end);
+		MP_Signals.places[signal] = place or false;
+	end;
+	return place or nil;
+end;
+
+--- "HMS#A2 (<persistent id>, near HMS)": a signal for the log. On some maps all have the same name.
+function MP_Signals.nameOf(signal)
+	if signal == nil then
+		return "-";
+	end;
+	local place = stationNear(signal);
+	return string.format("%s (%s%s)", tostring(signal.name), tostring(signal.persistentId), place ~= nil and ", near " .. place or "");
+end;
+
+--- "9 (U8 14:32 HMS->PB)": a server train for the log.
+local function trainName(trainId)
+	local train = MP_World.trains[trainId];
+	return train ~= nil and train.service ~= nil and string.format("%s (%s)", tostring(trainId), tostring(train.service)) or tostring(trainId);
+end;
+
+--- Does this client drive the train itself?
+local function isOwn(trainId)
+	return MP_Takeover ~= nil and MP_Takeover.isDriving ~= nil and MP_Takeover.isDriving(trainId);
+end;
+
+--- Logs something about a route, `kind` by `kind` a few times per signal; always for the player's train.
+---@return boolean logged
+local function logRoute(kind, applied, text, ...)
+	local logged = MP_Signals.logged or { total = 0 };
+	MP_Signals.logged = logged;
+	local key = kind .. ":" .. tostring(applied.route.signal);
+	local count = (logged[key] or 0) + 1;
+	logged[key] = count;
+	if not isOwn(applied.route.trainId) then
+		if count > LOG_PER_SIGNAL or logged.total >= LOG_TOTAL then
+			return false;
+		end;
+		logged.total = logged.total + 1;
+		if logged.total == LOG_TOTAL then
+			log("%d lines about routes: from now on only those of the player's train", LOG_TOTAL);
+		elseif count == LOG_PER_SIGNAL then
+			text = text .. " (no more such lines for this signal)";
+		end;
+	end;
+	log(text, ...);
+	return true;
 end;
 
 function MP_Signals.isActive()
@@ -134,11 +199,6 @@ function MP_Signals.isForOnSight(signal, name)
 	local aspect = signal ~= nil and signal.aspects ~= nil and signal.aspects[name] or nil;
 	return name == "Hp4" or aspect ~= nil and Signal_AspectType ~= nil
 		and (aspect.aspect == Signal_AspectType.OnSight or aspect.aspect == Signal_AspectType.Override);
-end;
-
---- Does this client drive the train itself?
-local function isOwn(trainId)
-	return MP_Takeover ~= nil and MP_Takeover.isDriving ~= nil and MP_Takeover.isDriving(trainId);
 end;
 
 ---------------------------------------------------------------------------------------
@@ -508,10 +568,10 @@ function MP_Signals.onRouteSet(routeSection, restoreFromSavedData)
 	end;
 	local stats = MP_Signals.stats;
 	stats.setBehind = (stats.setBehind or 0) + 1;
-	if stats.setBehind <= 20 then
-		local wanted = routeSection.mpWanted;
-		log("Route of signal %s for train %s set after the train had entered it: signal put back to stop",
-			tostring(wanted ~= nil and wanted.signal), tostring(routeSection.mpTrainId));
+	local wanted = routeSection.mpWanted;
+	if wanted ~= nil then
+		logRoute("behind", { route = wanted }, "Route of signal %s for train %s set after the train had entered it: signal put back to stop",
+			MP_Signals.nameOf(MP_Signals:getSignal(wanted.signal)), trainName(routeSection.mpTrainId));
 	end;
 end;
 
@@ -711,10 +771,8 @@ function MP_Signals:keepShown(applied, time)
 	self.stats.shownAgain = (self.stats.shownAgain or 0) + 1;
 	local before = tostring(signal.currentAspect);
 	signal:onRouteSet(section);
-	if self.stats.shownAgain <= 20 or isOwn(applied.route.trainId) then
-		log("Signal %s was at stop (%s) although the route of train %d is set: shown again, now %s", tostring(applied.route.signal),
-			before, applied.route.trainId, tostring(signal.currentAspect));
-	end;
+	logRoute("again", applied, "Signal %s was at stop (%s) although the route of train %s is set: shown again, now %s", MP_Signals.nameOf(signal),
+		before, trainName(applied.route.trainId), tostring(signal.currentAspect));
 end;
 
 --- The player waits at a signal at stop: what became of the route goes to the log.
@@ -737,8 +795,7 @@ function MP_Signals:watchDriver(time)
 		self.waiting = { signal = signal, logAt = time + WAIT_LOG };
 	elseif time >= waiting.logAt then
 		waiting.logAt = time + WAIT_LOG_AGAIN;
-		log("Train %d waits at signal %s (%s): %s", driving.trainId, tostring(signal.name), tostring(signal.persistentId),
-			self:describeRoute(driving.trainId, signal));
+		log("Train %s waits at signal %s: %s", trainName(driving.trainId), MP_Signals.nameOf(signal), self:describeRoute(driving.trainId, signal));
 	end;
 end;
 
@@ -778,6 +835,10 @@ function MP_Signals:manage()
 		local routeSection = applied.routeSection;
 		if MP_World.routes[key] ~= applied.route then
 			self.stats.cancelled = self.stats.cancelled + 1;
+			if applied.slowLine and not routeSection.isRouteSet then
+				log("Route of signal %s for train %s never set: cancelled by the server %.0f s after its turn came", MP_Signals.nameOf(applied.signal),
+					trainName(applied.route.trainId), time - applied.turnAt);
+			end;
 			self:noteDropped(applied.route, "cancelled by the server", true);
 			self:destroy(key);
 		elseif routeSection.isKilled then
@@ -804,23 +865,25 @@ function MP_Signals:manage()
 			if applied.turnAt == nil and MP_Signals.isItsTurn(routeSection) then
 				applied.turnAt = time;
 			end;
+			if applied.slowLine and routeSection.isRouteSet then
+				applied.slowLine = false;
+				log("Route of signal %s for train %s set now, %.0f s after its turn came", MP_Signals.nameOf(applied.signal),
+					trainName(applied.route.trainId), time - applied.turnAt);
+			end;
 			local giveUp;		-- why
 			if not routeSection.isRouteSet and not applied.slowLogged and applied.turnAt ~= nil and time - applied.turnAt > SLOW_SET then
 				applied.slowLogged = true;
 				self.stats.slow = (self.stats.slow or 0) + 1;
-				if self.stats.slow <= 20 or isOwn(applied.route.trainId) then
-					local ok, why = pcall(MP_Signals.whyNotSet, routeSection);
-					log("Route of signal %s for train %d not set after %.0f s: %s", tostring(applied.route.signal),
-						applied.route.trainId, SLOW_SET, tostring(ok and why or ("? " .. tostring(why))));
-				end;
+				local ok, why = pcall(MP_Signals.whyNotSet, routeSection);
+				applied.slowLine = logRoute("slow", applied, "Route of signal %s to %s for train %s not set after %.0f s: %s", MP_Signals.nameOf(applied.signal),
+					MP_Signals.nameOf(MP_Signals:getSignal(applied.route.target)), trainName(applied.route.trainId), SLOW_SET,
+					tostring(ok and why or ("? " .. tostring(why))));
 			end;
 			if not routeSection.isRouteSet then
 				if MP_Signals.hasPassed(applied) then
 					self.stats.passedFirst = self.stats.passedFirst + 1;
 					giveUp = "the train passed the signal before the route was set";
-					if self.stats.passedFirst <= 20 or isOwn(applied.route.trainId) then
-						log("Route of signal %s for train %d given up: %s", tostring(applied.route.signal), applied.route.trainId, giveUp);
-					end;
+					logRoute("passed", applied, "Route of signal %s for train %s given up: %s", MP_Signals.nameOf(applied.signal), trainName(applied.route.trainId), giveUp);
 				end;
 			end;
 			local patience = routeSection.isRouteSet and ENTER_GIVE_UP or SET_GIVE_UP;
@@ -830,9 +893,7 @@ function MP_Signals:manage()
 				else
 					self.stats.gaveUp = self.stats.gaveUp + 1;
 					giveUp = string.format("%s for %.0f s, and the train is not on its way to the signal", routeSection.isRouteSet and "not used" or "not set", patience);
-					if self.stats.gaveUp <= 20 then
-						log("Route of signal %s for train %d given up: %s", tostring(applied.route.signal), applied.route.trainId, giveUp);
-					end;
+					logRoute("gave up", applied, "Route of signal %s for train %s given up: %s", MP_Signals.nameOf(applied.signal), trainName(applied.route.trainId), giveUp);
 				end;
 			end;
 			if giveUp ~= nil then
@@ -851,7 +912,7 @@ function MP_Signals:updateNoPause(dt)
 			self:destroyAll();
 		end;
 		self.applied = {};
-		self.passed, self.dropped, self.waiting = {}, {}, nil;
+		self.passed, self.dropped, self.waiting, self.logged = {}, {}, nil, nil;
 		return;
 	end;
 

@@ -186,6 +186,12 @@ impl Signal {
         }
     }
 
+    /// A board that changes the limit of the last main signal (SpeedLimitSignal.isSignalBoard),
+    /// as Hamburg's behind the switches of a diverging route.
+    pub fn is_signal_board(&self) -> bool {
+        self.limit_type == Some(1) && self.cls.as_deref() == Some("SpeedLimitSignal") && matches!(self.speed_limit, Some(v) if v > 0.0)
+    }
+
     /// Is the aspect one that stops a train (MainSignal.getShowsStopAspect)?
     pub fn is_stop_aspect(&self, aspect: &str) -> bool {
         self.aspect_types.iter().any(|(a, t)| a == aspect && STOP_ASPECTS.contains(t))

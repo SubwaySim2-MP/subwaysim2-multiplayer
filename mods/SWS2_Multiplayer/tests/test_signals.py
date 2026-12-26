@@ -344,6 +344,7 @@ def main():
     check(not ev("waiting.destroyed"), "still waiting after 59 s")
     check(stat("slow") == 1 and any("not set after" in l and "track occupied" in l for l in ev("logs").values()),
           "a route not set after 5 s is logged once, with the reason")
+    check(any("Route of signal nil (SIG_A) to nil (SIG_B) for train 5 not set" in l for l in ev("logs").values()), "with where it leads")
     ex("step(121)")
     check(not ev("waiting.destroyed") and stat("gaveUp") == 0 and ev("MP_World.routeCount") == 1,
           "kept as long as its train is on the way to the signal: the server sends it only once")
@@ -352,6 +353,42 @@ def main():
           "its train is somewhere else: given up after a minute, and logged")
     ex("puppet(5, 200)")
     ex("blocked = false")
+
+    print("== every line has the world's time, once it is known")
+    game = lj.LuaRuntime()
+    game.execute("""lines = {}; function printf(fmt, ...) table.insert(lines, string.format(fmt, ...)) end
+                    MP_Gate = { addListener = function() end }; MP_Config = {}; clock = 0; function getTimeNoPause() return clock end""")
+    for name in ("MP_Net.lua", "MP_World.lua"):
+        with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
+            game.execute(f.read())
+    game.execute("""MP_Net.log("%s", "before joining"); MP_World.clock = { day = 20000, minute = 1439.5, receivedAt = 0, timescale = 1 }
+                    MP_Net.log("train %d", 5); clock = 35.5; MP_Net.log("next day")""")
+    check(list(game.eval("lines").values()) == ["[MP] before joining", "[MP] 23:59:30 train 5", "[MP] 00:00:05 next day"], str(list(game.eval("lines").values())))
+
+    print("== the log tells when a late route is set after all, for each signal a few times")
+    ex("logs, MP_Signals.logged, blocked = {}, nil, true")
+    ex("""near = function(name, at) return { nameShort = name, getLocation = function() return setmetatable({ at }, V) end } end
+          V = { __sub = function(a, b) return { magnitude = function() return math.abs(a[1] - b[1]) end } end }
+          g_controlCenter.stations = { near("HMS", 480), near("PB", 5000) }; A.location = setmetatable({ 500 }, V); A.name = "HMS#A2"
+          MP_Signals.places = nil; MP_World.trains[5] = { id = 5, service = "U8 14:32 HMS->PB" }""")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(8); blocked = false; step(2)')
+    check(ev("#logs") == 2 and "signal HMS#A2 (SIG_A, near HMS) to " in ev("logs[1]") and "train 5 (U8 14:32 HMS->PB) not set after 5 s" in ev("logs[1]"),
+          str(ev("logs[1]")))
+    check("near HMS) for train 5 (U8 14:32 HMS->PB) set now, " in str(ev("logs[2]")), str(ev("logs[2]")))
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step(); blocked = true')
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(8)')
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step()')
+    check(ev("#logs") == 4 and "never set: cancelled by the server" in ev("logs[4]"), str(ev("logs[4]")))
+    ex("""for _ = 1, 5 do
+            send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(8)
+            send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step()
+          end""")
+    lines = [l for l in ev("logs").values() if "not set after" in l]
+    check(len(lines) == 3 and "no more such lines for this signal" in lines[2], "three lines for one signal")
+    ex('puppet(6, 550); send("ROUTE_SET", { trainId = 6, signal = "SIG_E", route = 1, target = "SIG_C" }); step(8)')
+    check(sum("not set after" in l for l in ev("logs").values()) == 4, "the next signal still has its own")
+    ex('send("ROUTE_CANCEL", { trainId = 6, signal = "SIG_E" }); step(); blocked = false; MP_World.trains[5] = nil; g_controlCenter.stations = nil; A.name = nil')
+    ex("MP_Signals.places = nil; puppet(5, 200)")
     ex("""saved_cc = g_controlCenter
 lockedBy = { mpTrainId = 49, sourceTrigger = { signal = { name = "Signal" } } }
 g_controlCenter = { _lockedSegmentsPartial = { [77] = { [{ sourceDistance = 40, targetDistance = 60, isProtection = true, lockedFor = lockedBy }] = true } } }

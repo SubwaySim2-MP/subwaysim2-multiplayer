@@ -434,6 +434,82 @@ fn limits_survive_a_change_of_ends() {
     assert!(left > 0 && faster > 0, "trains left the terminus under its limit and sped up after it");
 }
 
+/// Wt#S4 in Berlin: a limit ends 76 m before the next one (50) starts. The last bogie of a 77 m
+/// train has passed the end before its first one gets to the 50: that stays, as in the game
+/// (its log: "the game allows 50 km/h here, the server drives 55").
+#[test]
+fn a_limit_right_behind_the_end_of_another_stays() {
+    let Some(mut tr) = traffic("Berlin", "2026-12-22", 10.0 * 60.0) else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    let mut behind = std::collections::HashSet::new();
+    for _ in 0..(45 * 60 * 2) {
+        step(&mut tr, 0.5);
+        for t in tr.trains.values().filter(|t| t.length < 80.0 && t.trail.contains(&822) && t.front.0 == 361 && t.front.1 > 55.0) {
+            assert_eq!(t.sign_limit.map(|v| (v * 3.6).round()), Some(50.0), "{}: train {} at {:.0} m", tr.clock, t.id, t.front.1);
+            behind.insert(t.id);
+        }
+    }
+    println!("{} short trains", behind.len());
+    assert!(!behind.is_empty());
+}
+
+/// Hamburg's boards behind diverging routes end the limit of the signal before them, once the
+/// last bogie has passed: trains don't creep on to the next main signal.
+#[test]
+fn boards_end_a_signals_limit() {
+    let Some(mut tr) = traffic("Hamburg", "2026-12-22", 7.0 * 60.0) else {
+        println!("SKIP: no Hamburg data");
+        return;
+    };
+    let is_board = |s: &&mp_server::mapdata::Signal| s.cls.as_deref() == Some("SpeedLimitSignal") && s.limit_type == Some(1);
+    let map = tr.map.clone();
+    let boards: Vec<_> = map.signals.iter().filter(is_board).map(|s| (s.segment.unwrap(), s.distance, s.speed_limit.unwrap() / 3.6)).collect();
+    assert!(!boards.is_empty());
+    // train -> (where its last bogie has passed the board, the signal's limit it is under until then)
+    let mut under: std::collections::HashMap<u16, (f64, f64)> = Default::default();
+    let mut ended = 0;
+    for _ in 0..(40 * 60 * 2) {
+        step(&mut tr, 0.5);
+        for t in tr.trains.values() {
+            let at = boards.iter().find(|b| b.0 == t.front.0 && b.1 <= t.front.1 && t.front.1 < b.1 + 15.0);
+            if let (Some(&(_, d, limit)), Some(now)) = (at, t.signal_limit) {
+                if now < limit - 0.1 && now < 41.0 / 3.6 {
+                    under.entry(t.id).or_insert((t.odo - (t.front.1 - d) + t.length, now));
+                }
+            }
+            if let Some(&(odo, was)) = under.get(&t.id).filter(|u| t.odo >= u.0) {
+                // (the next main signal may have set its own by now)
+                assert!(t.signal_limit != Some(was), "{}: train {} still at {:?} at {odo:.0} m", tr.clock, t.id, t.signal_limit);
+                under.remove(&t.id);
+                ended += 1;
+            }
+        }
+    }
+    println!("{ended} limits ended");
+    assert!(ended > 10, "{ended}");
+}
+
+/// What goes wrong in the simulation is in the server's log, once and with the world's time.
+#[test]
+fn problems_are_logged() {
+    let (dir, name) = (data_dir(), "Berlin");
+    let (Some(map), Some(data)) = (maps::find_export(name, &dir), maps::find_data(name, &dir)) else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    let (map, mut data) = (MapData::load(&map).unwrap(), GameData::load(&data).unwrap());
+    let off_map = data.mark_off_map(&map);
+    let day = dates::parse_iso("2026-12-22").unwrap();
+    let mut world = mp_server::world::World::new(Arc::new(map), Arc::new(data), off_map, day, 600.0, 1.0, 3, 1);
+    world.take_log();
+    let text = format!("{}: something went wrong", world.clock());
+    world.traffic.problems.push(text);
+    assert_eq!(world.take_log(), ["[Problem] 2026-12-22 10:00:00: something went wrong"]);
+    assert!(world.take_log().is_empty());
+}
+
 /// Service runs leave as the game's AI: 8 s after they stopped at the earliest, up to
 /// 1.5 min before the timetable. On all lines: how early one train is hangs on seconds.
 #[test]
