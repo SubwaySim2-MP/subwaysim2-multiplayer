@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 20;
+pub const PROTOCOL_VERSION: u16 = 21;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -38,6 +38,7 @@ pub mod msg {
     pub const ROUTE_SET: u8 = 35;
     pub const ROUTE_CANCEL: u8 = 36;
     pub const TRAIN_VEHICLE: u8 = 37;
+    pub const TRAIN_PLATFORM: u8 = 38;
     pub const WORLD_CLOCK: u8 = 40;
     pub const TRAIN_STATES: u8 = 41;
     pub const TRAIN_DOORS: u8 = 42;
@@ -78,6 +79,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::ROUTE_SET, "ROUTE_SET"),
     (msg::ROUTE_CANCEL, "ROUTE_CANCEL"),
     (msg::TRAIN_VEHICLE, "TRAIN_VEHICLE"),
+    (msg::TRAIN_PLATFORM, "TRAIN_PLATFORM"),
     (msg::WORLD_CLOCK, "WORLD_CLOCK"),
     (msg::TRAIN_STATES, "TRAIN_STATES"),
     (msg::TRAIN_DOORS, "TRAIN_DOORS"),
@@ -252,6 +254,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         // speed: timetable speed limit of the stop the route leads to (km/h, 0 none; v9)
         msg::ROUTE_SET => &[("trainId", U16), ("signal", Str), ("route", U8), ("target", Str), ("speed", U16), ("aspectRoute", Str)],
         msg::ROUTE_CANCEL => &[("trainId", U16), ("signal", Str)],
+        msg::TRAIN_PLATFORM => &[("trainId", U16), ("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("platform", Str)],
         msg::TAKEOVER_REQUEST => &[("trainId", U16)],
         msg::TAKEOVER_REPLY => &[("trainId", U16), ("ok", U8), ("reason", Str)],
         msg::HANDBACK => &[("trainId", U16)],

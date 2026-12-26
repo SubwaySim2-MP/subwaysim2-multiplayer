@@ -716,6 +716,7 @@ function MP_PuppetController:updateTimetable(state, dt)
 			error(err, 0);
 		end;
 		MP_Puppets.stats.tripsAssigned = MP_Puppets.stats.tripsAssigned + 1;
+		MP_World:writePlatforms(state);
 	end;
 
 	-- As the game's AI: the displays move on to the next stop 30 m after the train left a

@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "0.9.6",
+	"VersionName": "0.9.7",
 	"FriendlyName": "SWS2_Multiplayer",
 	"Description": "Multiplayer: join a server and take over AI trains; traffic, time and weather are shared",
 	"Category": "Other",

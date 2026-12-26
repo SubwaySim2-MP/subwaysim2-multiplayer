@@ -115,6 +115,21 @@ def lua_part():
     ex("clock = 2")
     check(ev("MP_World:hasDeparted(TT_B, 1)") is False and ev("MP_World:hasDeparted(TT_A, 4)") is None,
           "next trip: its timetable now, the old one is the game's again")
+    print("== another platform from the server")
+    ex('TT_A.moved, TT_B.moved = nil, nil; function platform(key, i, p) send("TRAIN_PLATFORM", { trainId = 1, tripKey = key, tripDay = 1, stopIndex = i, platform = p }) end; '
+       'MP_Takeover = { onPlatformChanged = function(_, id, tt, i) told = id .. tt.name .. i end }; platform("a", 4, "2")')
+    check(ev("TT_A.moved[4]") == "2" and ev("told") == "1A4", "written into the timetable, the player's tasks are told")
+    ex('told = nil; platform("a", 4, "2")')
+    check(ev("told") is None, "the same once more: nothing happens")
+    ex('platform("b", 2, "2")')
+    check(ev("TT_B.moved[2]") == "2" and ev("told") == "1B2", "a stop of the train's next trip")
+    ex('platform("a", 4, "1")')
+    check(ev("TT_A.moved[4]") == "1", "and back to the planned one")
+    ex('find = MP_Puppets.findTimetable; MP_Puppets.findTimetable = function() end; told = nil; platform("a", 3, "2")')
+    check(ev("told") is None and ev("#MP_World.trains[1].platforms") == 1, "no timetable yet: it waits")
+    ex("MP_Puppets.findTimetable = find; MP_World:writePlatforms(MP_World.trains[1])")
+    check(ev("TT_A.moved[3]") == "2" and ev("MP_World.trains[1].platforms") is None, "until the train's trip is known")
+    ex("MP_Takeover = nil")
     print("== a turn in the siding behind a terminus")
     ex('COMP.timetable = RUN; clock = 4; PB.platforms["2"].compositions[COMP] = true; '
        'send("TRAIN_STOP", { trainId = 1, doors = 0, load = 0, tripKey = "run", tripDay = 1, stopIndex = 2 })')

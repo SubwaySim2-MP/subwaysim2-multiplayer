@@ -22,7 +22,7 @@ MultipleUnit, VehicleNumber, Utils, Player = {}, {}, Utils or {}, Player or {}
 clock = 0
 logs = {}
 MP_Net = { now = function() return clock end, log = function(fmt, ...) table.insert(logs, string.format(fmt, ...)) end }
-MP_World = { trains = {} }
+MP_World = { trains = {}, writePlatforms = function(self, train) platformsFor = train end }
 EventManager = { addModListener = function() end }
 MP_Gate = { addListener = function() end }
 MP_GameMode = { isMultiplayerScenario = function() return true end }

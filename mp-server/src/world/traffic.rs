@@ -395,6 +395,8 @@ pub struct Train {
     turning_until: f64,
     /// minute since which it waits at the end of its routes
     blocked_since: Option<f64>,
+    /// stops at another platform than their timetable has, as the clients know them
+    platforms: Vec<(StopKey, String)>,
     /// minutes of its next look for another platform, and for a detour
     replan_at: f64,
     detour_at: f64,
@@ -905,6 +907,39 @@ impl Traffic {
         self.emit(msg::ROUTE_SET, Self::route_message(train, e));
     }
 
+    /// Tell the clients when the train runs to another platform than its timetable has, or than
+    /// they know (another one, or the timetable's again).
+    fn notify_platforms(&mut self, train: &mut Train) {
+        let known = |key: StopKey| match train.platforms.iter().find(|p| p.0 == key) {
+            Some((_, platform)) => Some(platform),
+            None => train.stop_at(key).platform.as_ref(),
+        };
+        let legs = train.leg.iter().chain(&train.next_leg).chain(&train.ahead);
+        let new: Vec<(StopKey, String)> = legs.filter(|l| known(l.stop).is_some_and(|p| *p != l.platform)).map(|l| (l.stop, l.platform.clone())).collect();
+        for (key, platform) in new {
+            let d = self.platform_message(train, key, &platform);
+            self.emit(msg::TRAIN_PLATFORM, d);
+            train.platforms.retain(|p| p.0 != key);
+            train.platforms.push((key, platform));
+        }
+    }
+
+    fn platform_message(&self, train: &Train, key: StopKey, platform: &str) -> Data {
+        let trip = &train.chain[key.trip];
+        Data::new()
+            .with("trainId", train.id)
+            .with("tripKey", trip.game_key())
+            .with("tripDay", self.clock.date_of_day(train.day_index))
+            .with("stopIndex", (trip.real[key.real] + 1).min(255))
+            .with("platform", platform)
+    }
+
+    /// The changed platforms from the train's current stop on, for a client that joins.
+    pub fn platform_messages(&self, train: &Train) -> Vec<Data> {
+        let now = (train.trip_index, train.stop_index);
+        train.platforms.iter().filter(|p| (p.0.trip, p.0.real) >= now).map(|(key, platform)| self.platform_message(train, *key, platform)).collect()
+    }
+
     fn notify_route_cancel(&mut self, train: &Train, e: &RouteEntry) {
         self.emit(msg::ROUTE_CANCEL, Data::new().with("trainId", train.id).with("signal", &e.signal));
     }
@@ -998,6 +1033,7 @@ impl Traffic {
                 door_time: if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
                 turning_until: 0.0,
                 blocked_since: None,
+                platforms: vec![],
                 replan_at: 0.0,
                 detour_at: 0.0,
                 signal_wait: None,
@@ -1115,6 +1151,7 @@ impl Traffic {
             // still see it for the others
             self.update_train(&mut train, dt, now, &mut occupancy);
             if train.state != State::Done {
+                self.notify_platforms(&mut train);
                 self.trains.insert(id, train);
             }
         }
@@ -3406,10 +3443,7 @@ impl Traffic {
             self.stats.signal_waits += 1;
         }
         let since = *train.signal_wait.get_or_insert(now);
-        let set_to_stop = train.target.is_some_and(|t| train.eoa - train.odo >= t - 0.5);
-        if now >= train.depart_at - REPLAN_ETA && train.next_leg.is_some() && !set_to_stop {
-            self.maybe_replan(train, now, occupancy);
-        }
+        self.replan_at_stop(train, now, occupancy);
         if now < train.depart_at || self.waits_for_timetable(train, now) {
             train.signal_wait = Some(now);
         } else if (now - since) * 60.0 > STUCK_LIMIT {
@@ -3417,6 +3451,14 @@ impl Traffic {
             return true;
         }
         false
+    }
+
+    /// At a stop with the signal out of it at stop: another platform at the next one may be free.
+    fn replan_at_stop(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
+        let set_to_stop = train.target.is_some_and(|t| train.eoa - train.odo >= t - 0.5);
+        if now >= train.depart_at - REPLAN_ETA && train.next_leg.is_some() && !set_to_stop {
+            self.maybe_replan(train, now, occupancy);
+        }
     }
 
     /// Does the train leave its stop the other way? (Its next leg starts reversed.)
@@ -3570,7 +3612,7 @@ impl Traffic {
     }
 
     /// ControlCenterTrip.updateDetour: a train that waits at a signal with a detour, on its way
-    /// to a stop, takes that once it is free all the way to the platform. For players too.
+    /// to a stop, takes that once it is free all the way to the platform.
     fn take_detour(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
         if self.data.detours.is_empty() || train.state != State::Running || now < train.detour_at {
             return;
@@ -3995,8 +4037,8 @@ impl Traffic {
             self.plan_ahead(train);
             if self.extend_authority(train, occupancy) || train.eoa - train.odo >= WAIT_NEAR || train.speed >= WAIT_SPEED {
                 train.blocked_since = None;
-            } else {
-                self.take_detour(train, now, occupancy);
+            } else if train.passed_end.is_none() {
+                self.maybe_replan(train, now, occupancy); // the game changes its player's way too
             }
             let to_stop = train.target.unwrap_or(f64::INFINITY);
             if to_stop <= PLAYER_STOP_TOLERANCE && train.player_still >= PLAYER_STOP_STILL {
@@ -4013,6 +4055,11 @@ impl Traffic {
             }
             if !train.turn_pending && (train.has_way_on() || train.preclear_at.is_some_and(|p| now >= p)) {
                 self.preclear(train, occupancy);
+            }
+            if train.turn_pending || self.signal_lets_leave(train, now) {
+                train.blocked_since = None;
+            } else {
+                self.replan_at_stop(train, now, occupancy);
             }
             let left = train.has_way_on() && train.speed > 0.5 && train.odo > train.stop_odo + PLAYER_LEFT;
             if left || now >= train.depart_at.max(train.ready_at) {
@@ -4375,6 +4422,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A player's train that waits because its platform is taken runs to another one as an AI
+    /// train does, and the clients are told which.
+    #[test]
+    fn players_get_another_platform_too() {
+        let start = || city("Berlin", 7.0 * 60.0);
+        let Some(mut tr) = start() else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.25);
+            tr.update(0.25);
+        };
+        let told = |tr: &mut Traffic| -> Vec<Data> { std::mem::take(&mut tr.events).into_iter().filter(|e| e.0 == msg::TRAIN_PLATFORM).map(|e| e.1).collect() };
+        // an AI train: when it switches, and where to
+        let mut found = None;
+        for n in 0..(40 * 60 * 4) {
+            let before = tr.stats.platform_switches;
+            let waiting: Vec<(u16, State)> = tr.trains.values().filter(|t| t.blocked_since.is_some()).map(|t| (t.id, t.state)).collect();
+            step(&mut tr);
+            let messages = told(&mut tr);
+            if tr.stats.platform_switches != before + 1 {
+                continue;
+            }
+            for d in &messages {
+                let id = d.int("trainId") as u16;
+                let Some(&(_, state)) = waiting.iter().find(|w| w.0 == id) else { continue };
+                let t = &tr.trains[&id];
+                let leg = if state == State::Dwell { &t.next_leg } else { &t.leg }.clone().unwrap();
+                let trip = &t.chain[leg.stop.trip];
+                assert_eq!((d.str("platform"), d.str("tripKey")), (leg.platform.as_str(), trip.game_key().as_str()));
+                let stop = &trip.stops[d.int("stopIndex") as usize - 1];
+                assert!(stop.station == t.stop_at(leg.stop).station && stop.platform.as_ref() != Some(&leg.platform) && stop.alt_platforms.contains(&leg.platform));
+                assert!(tr.platform_messages(t).iter().any(|m| m.str("platform") == leg.platform && m.int("stopIndex") == d.int("stopIndex")), "for a client that joins");
+                found = Some((n, id, leg.platform));
+                break;
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        println!("{found:?}");
+        let (n, id, platform) = found.expect("no train switched");
+        // the same again with a player who took the train over a little before
+        let mut tr = start().unwrap();
+        for _ in 0..n - 4 * 4 {
+            step(&mut tr);
+        }
+        let t = tr.trains.get_mut(&id).unwrap();
+        t.driver = Some(1);
+        assert!(t.speed < WAIT_SPEED, "{}", t.speed);
+        told(&mut tr);
+        let mut messages = Vec::new();
+        for _ in 0..(25 * 4) {
+            step(&mut tr);
+            messages.extend(told(&mut tr).into_iter().filter(|d| d.int("trainId") as u16 == id));
+            if !messages.is_empty() {
+                break;
+            }
+        }
+        assert!(messages.iter().any(|d| d.str("platform") == platform), "train {id}: {messages:?}, not {platform}");
+        let t = &tr.trains[&id];
+        assert!(t.driver == Some(1) && t.leg.iter().chain(&t.next_leg).any(|l| l.platform == platform));
     }
 
     /// A train that waits at a signal because its regular track stays blocked takes the

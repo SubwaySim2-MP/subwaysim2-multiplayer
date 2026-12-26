@@ -261,11 +261,40 @@ function MP_World:onReliableMessage(msgType, data)
 		end;
 		return true;
 
+	elseif msgType == MP_Msg.TRAIN_PLATFORM then
+		local train = self.trains[data.trainId];
+		if train ~= nil then
+			train.platforms = train.platforms or {};
+			table.insert(train.platforms, data);
+			self:writePlatforms(train);
+		end;
+		return true;
+
 	elseif msgType == MP_Msg.ROUTE_CANCEL then
 		self:removeRoute(routeKey(data.trainId, data.signal));
 		return true;
 	end;
 	return false;
+end;
+
+--- Writes the platforms the server's train uses into its timetables, as the game does when its
+--- interlocking changes one (ControlCenterTrip.modifyPlatform), and leads the player there who
+--- drives it. What has no timetable here yet waits for the train's next trip (MP_Puppets).
+function MP_World:writePlatforms(train)
+	local later = {};
+	for _, change in ipairs(train.platforms or {}) do
+		local timetable = MP_Puppets:findTimetable(change.tripKey, change.tripDay);
+		local stop = timetable ~= nil and timetable:getStop(change.stopIndex) or nil;
+		if timetable == nil then
+			table.insert(later, change);
+		elseif stop ~= nil and tostring(stop.platform) ~= change.platform then
+			timetable:modifyPlatform(change.stopIndex, change.platform, true);
+			if MP_Takeover ~= nil then
+				MP_Takeover:onPlatformChanged(train.id, timetable, change.stopIndex);
+			end;
+		end;
+	end;
+	train.platforms = #later > 0 and later or nil;
 end;
 
 --- The server train running a game timetable, or nil (index rebuilt at most once a second).

@@ -45,6 +45,7 @@ MP_Msg = {
 	ROUTE_SET		= 35,	-- server -> clients: a main signal's route set for a train
 	ROUTE_CANCEL	= 36,	-- server -> clients: that route is no longer wanted (path changed)
 	TRAIN_VEHICLE	= 37,	-- server -> clients: lights, cabs, announcements of a player's train, as far as seen
+	TRAIN_PLATFORM	= 38,	-- server -> clients: a train uses another platform at a stop ahead than its timetable has
 	TAKEOVER_REQUEST = 50,	-- client -> server: I want to drive this train
 	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
 	HANDBACK		= 52,	-- client -> server: the AI may drive it again
@@ -95,6 +96,7 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.ROUTE_SET]		= { {"trainId", "u16"}, {"signal", "str"}, {"route", "u8"}, {"target", "str"}, {"speed", "u16"},
 								{"aspectRoute", "str"} },	-- the interlocking route the signal takes its aspect from ("": none)
 	[MP_Msg.ROUTE_CANCEL]	= { {"trainId", "u16"}, {"signal", "str"} },
+	[MP_Msg.TRAIN_PLATFORM]	= { {"trainId", "u16"}, {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"platform", "str"} },
 	[MP_Msg.TAKEOVER_REQUEST]	= { {"trainId", "u16"} },
 	[MP_Msg.TAKEOVER_REPLY]	= { {"trainId", "u16"}, {"ok", "u8"}, {"reason", "str"} },
 	[MP_Msg.HANDBACK]		= { {"trainId", "u16"} },

@@ -305,6 +305,9 @@ impl World {
             if train.state == State::Dwell && train.doors != Doors::Closing {
                 out.push(Out::reliable(msg::TRAIN_STOP, self.traffic.stop_message(train)));
             }
+            for d in self.traffic.platform_messages(train) {
+                out.push(Out::reliable(msg::TRAIN_PLATFORM, d));
+            }
             if let Some(driver) = train.driver {
                 out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train.id).with("playerId", driver)));
             }

@@ -580,6 +580,31 @@ function MP_Takeover:updatePlayerStop()
 	return driving.playerTimetable, driving.playerStop;
 end;
 
+--- A stop of a server train has another platform now. If the player drives it: the tasks and
+--- the marker lead there, as when the game's own interlocking changes the player's platform
+--- (SSB_FreePlayController.onPlayerTimetablePlatformModified). The game's local AI looks at
+--- the timetable itself.
+function MP_Takeover:onPlatformChanged(trainId, timetable, stopIndex)
+	local driving = self.driving;
+	if driving == nil or driving.trainId ~= trainId or driving.mode ~= "player" or driving.freePlay == nil then
+		return;
+	end;
+	local freePlay = driving.freePlay;
+	if freePlay.onPlayerTimetablePlatformModified ~= nil then
+		freePlay:onPlayerTimetablePlatformModified(timetable, stopIndex);
+	end;
+	-- the game's function renews the current task only when the stop is a new table; the headline
+	-- would keep the old platform
+	local task = freePlay.scenario ~= nil and freePlay.scenario.currentTask or nil;
+	local stopTask = task ~= nil and TaskStopAtPlatform ~= nil and task.cast ~= nil and task:cast(TaskStopAtPlatform) or nil;
+	local stop = stopTask ~= nil and stopTask.timetable:getStop(stopTask.stopIndex) or nil;
+	if stop ~= nil and tostring(stop.platform) ~= stopTask.platform then
+		stopTask:onTimetableStopChanged();
+	end;
+	local changed = timetable:getStop(stopIndex);
+	log("Train %d: platform %s in %s", trainId, tostring(changed.platform), tostring(changed.station.nameShort));
+end;
+
 --- The sandbox's "Hand Over Service" (menu tile, or its prompt after leaving the cab for
 --- long): the local AI drives on from where the player's service is.
 ---@param message string|nil what the player is told instead of the sandbox's message

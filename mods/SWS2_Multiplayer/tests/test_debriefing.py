@@ -202,6 +202,93 @@ def check(cond, text):
         fails.append(text)
 
 
+# the game's stop task, its HUD and the timetable of a player who runs to platform 1 of HP
+PLATFORM_CHANGE = r'''
+SavegameUtil = { initializePersistentClass = function() end }
+local parent = { load = function() end, cast = function(self, class) if getmetatable(self).__index == class then return self end end }
+TaskStopAtPlatform = nil
+function Class(name, current, _)
+  local c = current or {}
+  c.__index = c
+  c.class = function() return c end
+  c.emptyNew = function() return setmetatable({}, c) end
+  return setmetatable(c, { __index = parent })
+end
+g_l10n = { format = function(_, key, a, b) return tostring(a) .. " Gleis " .. tostring(b) end }
+function SSB_Task_EnsureSavegameCompatibility() end
+function ifelse(c, a, b) if c then return a end return b end
+Utils = Utils or {}; Utils.getRailwayTimeString = function() return "" end
+EDifficulty = EDifficulty or { Medium = 2 }
+CCUtils = CCUtils or {}; CCUtils.getPlatformAimSegment = function(stop) return 50 + tonumber(stop.platform), 10 end
+'''
+PLAYER_STOP = r'''
+hud = { initializeTask = function(self, text) self.headline = text end, updateHeadline = function(self, text) self.headline = text end,
+  addObjective = function() return {} end, setDeparture = function() end }
+marker = nil
+local scenarioHUD = { getInstructionHUD = function() return { setTargetSegment = function(_, seg) marker = seg end } end,
+  getSignalInfoHUD = function() return { updateStation = function() end } end }
+scene = g_scenario
+g_scenario = setmetatable({ getHUD = function() return scenarioHUD end, getLocalPlayerCab = function() return {} end }, { __index = scene })
+RailwaySystem.getDistanceBetweenSegments = function() return true, 500 end
+RailwaySystem.getLocation = RailwaySystem.getLocation or function() return {}, {} end
+HP = { nameShort = "HP", getNameLocalized = function() return "Hermannplatz" end, detectorStation = { isAtPlatform = function() end, isTouchingPlatform = function() end } }
+ride = service("ride")
+ride.stops = { { station = HP, platform = "0", direction = 1 }, { station = HP, platform = "1", direction = 1, stopAtStation = true } }
+function ride:getStop(i) return self.stops[i] end
+function ride:getNumStops() return 2 end
+function ride:getArrivalTime() return 0 end
+function ride:getDeparture() return 0 end
+function ride:getFinalDepartureFromStop(i) return 0, self, i end
+-- as Timetable.modifyPlatform: in place, or in a list of its own when shared
+function ride:modifyPlatform(i, platform)
+  if shared then local s = {}; for k, v in pairs(self.stops[i]) do s[k] = v end; self.stops[i] = s end
+  self.stops[i].platform = platform
+end
+local composition = { isAvailableForPassengers = function() return true end, getLength = function() return 100 end, getTrainFront = function() return 1, 0 end,
+  getFrontToFirstBogie = function() return 0 end, getCurrentSpeed = function() return 5 end }
+function drive()
+  ride.stops[2].platform = "1"
+  local task = TaskStopAtPlatform:new({ getTrainComposition = function() return composition end }, ride, 2, false)
+  scenario.tasks.tasks, scenario.currentTask = { task }, task
+  task:onTaskStarted(hud); task:update(0.02)
+end
+function change(platform)
+  ride:modifyPlatform(2, platform); MP_Takeover:onPlatformChanged(5, ride, 2)
+  scenario.currentTask:update(0.02)
+end
+'''
+
+
+def platform_change(L):
+    print("== the server sends the player to another platform")
+    core = os.path.join(os.environ.get("MP_GAME_LUA", ""), "..", "..", "Plugins", "SubwaySim_Content", "SubwaySim2_Core", "Content", "Lua", "Scenarios")
+    task = os.path.join(core, "Tasks", "TaskStopAtPlatform.lua")
+    if not os.path.isfile(task):
+        print("SKIP: no game Lua (MP_GAME_LUA)")
+        return
+    ev, ex = L.eval, L.execute
+    ex("takeOver(first)")
+    ex(PLATFORM_CHANGE)
+    with open(task, encoding="utf-8") as f:
+        ex(f.read())
+    with open(os.path.join(core, "FreePlay", "SSB_FreePlayController.lua"), encoding="utf-8") as f:
+        text = f.read()
+    start = text.index("SSB_FreePlayController.onPlayerTimetablePlatformModified = ")
+    ex("SSB_FreePlayController = SSB_FreePlayController or {}\n" + text[start:text.index("\nend\n", start) + 5])
+    ex("freePlay.onPlayerTimetablePlatformModified = SSB_FreePlayController.onPlayerTimetablePlatformModified")
+    ex(PLAYER_STOP)
+    for shared in ("false", "true"):
+        ex(f"shared = {shared}; drive()")
+        check(ev("hud.headline") == "Hermannplatz Gleis 1" and ev("marker") == 51, "first the timetable's platform")
+        ex("change('2')")
+        check(ev("hud.headline") == "Hermannplatz Gleis 2" and ev("marker") == 52 and ev("scenario.currentTask.timetableStop == ride.stops[2]"),
+              "the task and the marker lead to the other one")
+        ex("change('1')")
+        check(ev("hud.headline") == "Hermannplatz Gleis 1" and ev("marker") == 51, "and back")
+    ex("drive(); ride:modifyPlatform(2, '2'); MP_Takeover:onPlatformChanged(6, ride, 2)")
+    check(ev("hud.headline") == "Hermannplatz Gleis 1", "another train's platform is not the player's business")
+
+
 def main():
     L = lj.LuaRuntime(unpack_returned_tuples=True)
     L.execute(base.STUBS)
@@ -377,6 +464,8 @@ def main():
     print("== not our business")
     ex("MP_Takeover:handBack('test')")
     check(ev("MP_Debriefing:onTasksCompleted(scenario)") is False, "tasks without a server train: the sandbox's own way")
+
+    platform_change(L)      # last: it brings the game's own classes
 
     if fails:
         print(f"\nRESULT: {len(fails)} FAILED: " + "; ".join(fails))
