@@ -150,21 +150,19 @@ impl Router {
         result
     }
 
-    /// The way over a stop's waypoints (ControlCenterTrip.runPathfindingWithVias): the shortest
-    /// one from each to the next. Without such a way, as from behind a waypoint, the shortest
-    /// to the stop.
-    pub fn path_over(&self, src: Pos, dst: Pos, via: &[Waypoint]) -> Path {
+    /// The way over the track of a stop's waypoints (ControlCenterTrip.runPathfindingWithVias):
+    /// the shortest one from each to the next. Without such a way, as from behind a waypoint,
+    /// the shortest to the stop.
+    pub fn path_over(&self, src: Pos, dst: Pos, via: &[SegId]) -> Path {
         if via.is_empty() {
             return self.path(src, dst);
         }
         self.path_over_all(src, dst, via).or_else(|| self.path(src, dst))
     }
 
-    fn path_over_all(&self, src: Pos, dst: Pos, via: &[Waypoint]) -> Path {
+    fn path_over_all(&self, src: Pos, dst: Pos, via: &[SegId]) -> Path {
         let (mut length, mut segments, mut at) = (0.0, vec![src.0], src);
-        let targets = via.iter().map(|w| self.segment_of(w).map(|seg| (seg, 0.0)));
-        for target in targets.chain([Some(dst)]) {
-            let target = target?;
+        for target in via.iter().map(|&seg| (seg, 0.0)).chain([dst]) {
             if target.0 == at.0 && target.1 <= at.1 && target != dst {
                 continue; // on that track already
             }
@@ -175,6 +173,12 @@ impl Router {
         }
         let mut seen = HashSet::new();
         segments.iter().all(|s| seen.insert(*s)).then(|| (length, Arc::new(segments)))
+    }
+
+    /// The track at waypoints; none if one of them is off the track (the game then takes the
+    /// way without them).
+    pub fn segments_of(&self, waypoints: &[Waypoint]) -> Vec<SegId> {
+        waypoints.iter().map(|w| self.segment_of(w)).collect::<Option<_>>().unwrap_or_default()
     }
 
     fn segment_of(&self, waypoint: &Waypoint) -> Option<SegId> {

@@ -32,6 +32,8 @@ pub const VIRTUAL_PLATFORM: &str = "99";
 const DEFAULT_PASS_BY_SPEED: f64 = 20.0;
 /// SimpleInterlocking.DEFAULT_MAX_BLOCKS_AHEAD
 const DEFAULT_MAX_BLOCKS_AHEAD: i64 = 3;
+/// s: Interlocking.DEFAULT_DETOUR_WAIT_TIME
+const DEFAULT_DETOUR_WAIT_TIME: f64 = 10.0;
 
 /// A point the way to a stop has to run over, and the direction of travel there
 /// (x, y, z in metres).
@@ -48,6 +50,29 @@ impl Waypoint {
             Some([as_f64(obj_get(o, "x"))?, as_f64(obj_get(o, "y"))?, as_f64(obj_get(o, "z"))?])
         };
         Some(Waypoint { location: vector("location")?, forward: vector("forward")? })
+    }
+}
+
+/// Another way for trains whose regular route from a signal stays blocked (Interlocking
+/// detours).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detour {
+    pub signal: String,
+    /// markers it runs over
+    pub via: Vec<String>,
+    /// s a train waits at the signal before it takes it
+    pub wait_time: f64,
+}
+
+impl Detour {
+    /// None: the game leaves it out too (Interlocking._resolveDetour).
+    fn parse(v: &Value) -> Option<Detour> {
+        let via = arr(obj_get(v, "via")).iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()?;
+        let wait_time = match obj_get(v, "waitTime") {
+            None | Some(Value::Null) => DEFAULT_DETOUR_WAIT_TIME,
+            Some(t) => t.as_f64().filter(|t| *t >= 0.0)?,
+        };
+        Some(Detour { signal: as_str(obj_get(v, "signal"))?.to_string(), via, wait_time }).filter(|d| !d.via.is_empty())
     }
 }
 
@@ -383,6 +408,8 @@ pub struct GameData {
     pub interlocking_types: HashMap<String, usize>,
     /// the markers of each direction block (Interlocking directionBlocks)
     pub direction_blocks: Vec<Vec<String>>,
+    /// in the interlockings' order
+    pub detours: Vec<Detour>,
     pub interlocking_count: usize,
     /// BaseMap.simpleInterlockingConfig: how many blocks ahead of a train routes are set at
     /// most, on maps without an interlocking (Hamburg); None: not limited
@@ -464,6 +491,7 @@ impl GameData {
         let mut interlocking_upgrades = HashSet::new();
         let mut interlocking_types = HashMap::new();
         let mut direction_blocks = Vec::new();
+        let mut detours = Vec::new();
         if let Some(m) = obj_get(v, "interlockings").and_then(|t| t.as_object()) {
             let mut names: Vec<&String> = m.keys().collect();
             names.sort();
@@ -478,6 +506,7 @@ impl GameData {
                         direction_blocks.push(markers);
                     }
                 }
+                detours.extend(arr(obj_get(&m[name], "detours")).iter().filter_map(Detour::parse));
                 if let Some(kind) = as_f64(obj_get(&m[name], "interlockingType")) {
                     interlocking_types.insert(name.clone(), kind as usize);
                 }
@@ -515,6 +544,7 @@ impl GameData {
             interlocking_upgrades,
             interlocking_types,
             direction_blocks,
+            detours,
             interlocking_count,
             max_blocks_ahead,
             map_plugin,
@@ -764,7 +794,9 @@ mod tests {
             },
             "schedule": [3, 1, 2, 77],
             "dayPlans": { "1": [2, 3], "2": [1, 3] },
-            "interlockings": { "Stw_A": { "routes": [{ "name": "a1", "signal": "A#A1" }, { "name": "b1", "signal": "B#X9" }] } }
+            "interlockings": { "Stw_A": { "routes": [{ "name": "a1", "signal": "A#A1" }, { "name": "b1", "signal": "B#X9" }],
+                "detours": [{ "signal": "A#A1", "via": ["W1"] }, { "signal": "A#A1", "via": ["W1", "W2"], "waitTime": 30 },
+                            { "signal": "A#A1", "via": [] }, { "via": ["W1"] }, { "signal": "A#A1", "via": ["W1"], "waitTime": -1 }] } }
         });
         let map = serde_json::json!({
             "format": "SWS2_Multiplayer.map", "version": 1, "mapName": "Testmap",
@@ -786,6 +818,8 @@ mod tests {
         assert_eq!(g.timetables[&1].time_of(1), 303.0, "absolute departure time");
         assert!(g.timetables[&4].is_service_run && g.timetables[&4].stops[0].station == "B", "inline stop list");
         assert_eq!(g.interlocking_routes.len(), 2, "interlocking routes");
+        let detours: Vec<_> = g.detours.iter().map(|d| (d.signal.as_str(), d.via.len(), d.wait_time)).collect();
+        assert_eq!(detours, [("A#A1", 1, 10.0), ("A#A1", 2, 30.0)], "detours, without the ones the game leaves out");
         let monday = crate::dates::parse_iso("2026-12-14").unwrap();
         let sunday = crate::dates::parse_iso("2026-12-20").unwrap();
         let ids = |day| g.trips_for(day).iter().map(|t| t.id).collect::<Vec<_>>();

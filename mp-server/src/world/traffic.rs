@@ -52,7 +52,7 @@ use super::crossings::{Crossings, Lock};
 use super::routing::{Piece, Pos, Router, Switches};
 use super::selfblock::{taken, Occupancy, SelfBlock};
 use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
-use crate::gamedata::{Draw, GameData, Stop, Timetable, Waypoint};
+use crate::gamedata::{Detour, Draw, GameData, Stop, Timetable};
 use crate::json::{as_f64, as_str, obj_get};
 use crate::mapdata::{MapData, SegId, Signal};
 
@@ -82,6 +82,7 @@ const REPLAN_AFTER: f64 = 10.0; // s waiting at a signal before trying an altern
 const DEFAULT_RELEASE: f64 = 5.0 / 60.0; // min: ControlCenter.getReleaseTime without an interlocking
 const GONE: u16 = u16::MAX; // the owner of locks of removed trains
 const REPLAN_RETRY: f64 = 1.0; // s between further tries (the game tries every frame)
+const DETOUR_RETRY: f64 = 2.0; // s between looks for a detour (ControlCenterTrip.DETOUR_CHECK_INTERVAL)
 const REPLAN_ETA: f64 = 0.1; // min: only this close to the end of the routes set (updateAlternativePlatform)
 const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
 const WAIT_SPEED: f64 = 3.333333333333333; // m/s: and this slow
@@ -205,7 +206,8 @@ struct StopSpec {
     platform: Option<String>,
     alts: Vec<String>,
     any_platform: bool,
-    via: Vec<Waypoint>,
+    /// track the way there runs over
+    via: Vec<SegId>,
     key: StopKey,
 }
 
@@ -391,7 +393,11 @@ pub struct Train {
     door_time: f64,
     /// minutes until the driver has changed ends
     turning_until: f64,
+    /// minute since which it waits at the end of its routes
     blocked_since: Option<f64>,
+    /// minutes of its next look for another platform, and for a detour
+    replan_at: f64,
+    detour_at: f64,
     /// minute since which only the signal keeps it at its stop
     signal_wait: Option<f64>,
     pub signal_routes: Vec<RouteEntry>,
@@ -567,6 +573,8 @@ pub struct Stats {
     pub platform_fallback: u64,
     /// switches to an alternative platform while waiting (updateAlternativePlatform)
     pub platform_switches: u64,
+    /// detours taken because the regular route stayed blocked (updateDetour)
+    pub detours: u64,
     pub trips_done: u64,
     pub routes_set: u64,
     pub routes_cancelled: u64,
@@ -596,7 +604,7 @@ impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "spawned {}, finished {}, removed stuck {}, spawn skipped {}, same trip already running {}, spawn moved {}, stops passed {}, held by signal {}, unroutable {}, platform fallback {}, platform switches {}, trips done {}, \
+            "spawned {}, finished {}, removed stuck {}, spawn skipped {}, same trip already running {}, spawn moved {}, stops passed {}, held by signal {}, unroutable {}, platform fallback {}, platform switches {}, detours {}, trips done {}, \
              routes set {} (cancelled {}, unmatched {}, partial {}), signals passed {} (without route {}), \
              taken over {}, handed back {}, idle players {}, player off route {}, jumps {}, SPADs {}, moved back {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, route waits {:?}",
             self.spawned,
@@ -610,6 +618,7 @@ impl std::fmt::Display for Stats {
             self.unroutable,
             self.platform_fallback,
             self.platform_switches,
+            self.detours,
             self.trips_done,
             self.routes_set,
             self.routes_cancelled,
@@ -989,6 +998,8 @@ impl Traffic {
                 door_time: if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
                 turning_until: 0.0,
                 blocked_since: None,
+                replan_at: 0.0,
+                detour_at: 0.0,
                 signal_wait: None,
                 signal_routes: vec![],
                 held: vec![],
@@ -1226,7 +1237,7 @@ impl Traffic {
 
     fn spec_of(&self, train: &Train, key: StopKey) -> StopSpec {
         let s = train.stop_at(key);
-        StopSpec { station: s.station.clone(), platform: s.platform.clone(), alts: s.alt_platforms.clone(), any_platform: false, via: s.via.clone(), key }
+        StopSpec { station: s.station.clone(), platform: s.platform.clone(), alts: s.alt_platforms.clone(), any_platform: false, via: self.router.segments_of(&s.via), key }
     }
 
     /// The platform direction (1 or 2) a trip arrives in at each of its stops
@@ -3515,22 +3526,32 @@ impl Traffic {
         train.turn_pending = !train.has_way_on() && self.needs_turn(train);
     }
 
-    /// Blocked for a while: switch to another platform of the stop if one is free.
-    /// ControlCenterTrip.updateAlternativePlatform: a train waiting at the end of its routes
+    /// Blocked for a while: another platform of the stop, or another way to the same one.
+    fn maybe_replan(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
+        if !self.other_platform(train, now, occupancy) {
+            self.take_detour(train, now, occupancy);
+        }
+    }
+
+    /// Does the train wait at the end of its routes? The seconds since then
+    /// (RouteSection.getWaitingTime).
+    fn waited(train: &mut Train, now: f64) -> Option<f64> {
+        let since = *train.blocked_since.get_or_insert(now);
+        let near = (train.eoa - train.odo).max(0.0) / clearance::ETA_SPEED / 60.0 <= REPLAN_ETA;
+        near.then_some((now - since) * 60.0)
+    }
+
+    /// Switch to another platform of the stop if one is free. ControlCenterTrip.updateAlternativePlatform: a train waiting at the end of its routes
     /// for 10 s, whose next route gets no clearance, runs to the first alternative platform
     /// of its stop (in the timetable's order) whose route would get it.
-    fn maybe_replan(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
-        let Some(since) = train.blocked_since else {
-            train.blocked_since = Some(now);
-            return;
-        };
+    fn other_platform(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) -> bool {
+        if Self::waited(train, now).is_none_or(|w| w < REPLAN_AFTER) || now < train.replan_at {
+            return false;
+        }
         // at a stop: the way out of it, planned already
         let at_stop = train.state == State::Dwell;
-        let Some(old) = (if at_stop { train.next_leg.clone() } else { train.leg.clone() }) else { return };
-        if (now - since) * 60.0 < REPLAN_AFTER || (train.eoa - train.odo).max(0.0) / clearance::ETA_SPEED / 60.0 > REPLAN_ETA {
-            return;
-        }
-        train.blocked_since = Some(now - (REPLAN_AFTER - REPLAN_RETRY) / 60.0);
+        let Some(old) = (if at_stop { train.next_leg.clone() } else { train.leg.clone() }) else { return false };
+        train.replan_at = now + REPLAN_RETRY / 60.0;
         let spec = self.spec_of(train, old.stop);
         let s_eoa = (train.eoa - train.odo).max(0.0);
         let mut found = None;
@@ -3542,20 +3563,88 @@ impl Traffic {
                 break;
             }
         }
-        let Some(leg) = found else { return };
+        let Some(leg) = found else { return false };
         self.stats.platform_switches += 1;
+        self.switch_way(train, leg);
+        true
+    }
+
+    /// ControlCenterTrip.updateDetour: a train that waits at a signal with a detour, on its way
+    /// to a stop, takes that once it is free all the way to the platform. For players too.
+    fn take_detour(&mut self, train: &mut Train, now: f64, occupancy: &Occupancy) {
+        if self.data.detours.is_empty() || train.state != State::Running || now < train.detour_at {
+            return;
+        }
+        let Some(waited) = Self::waited(train, now) else { return };
+        let (s_eoa, to_stop) = (train.eoa - train.odo, train.target.unwrap_or(0.0));
+        if !train.eoa_is_signal || s_eoa >= to_stop {
+            return;
+        }
+        let along = self.signals_along(train, s_eoa - 0.5, to_stop);
+        let name = |x: &(f64, usize, bool)| self.map.signals[x.1].name.as_deref();
+        let Some(signal) = along.iter().find(|x| x.2 && x.0 <= s_eoa + 0.5 && self.ends_section(x.1)).and_then(name) else { return };
+        let on_it = |d: &Detour| along.iter().any(|x| name(x) == Some(d.via[0].as_str()));
+        let detours: Vec<Detour> = self.data.detours.iter().filter(|d| d.signal == signal && d.wait_time <= waited && !on_it(d)).cloned().collect();
+        for detour in detours {
+            train.detour_at = now + DETOUR_RETRY / 60.0;
+            if let Some(leg) = self.detour_leg(train, &detour, s_eoa, occupancy) {
+                self.stats.detours += 1;
+                self.switch_way(train, leg);
+                return;
+            }
+        }
+    }
+
+    /// The way over a detour from the end of authority to the platform the train runs to, if
+    /// it is free (ControlCenterTrip._tryDetour).
+    fn detour_leg(&mut self, train: &mut Train, detour: &Detour, s_eoa: f64, occupancy: &Occupancy) -> Option<Leg> {
+        let old = train.leg.clone()?;
+        let (mut at, mut via) = (self.pos_at(train, s_eoa)?, Vec::new());
+        for marker in &detour.via {
+            at = self.positions_of(marker).into_iter().find(|&pos| self.router.path(at, pos).is_some())?;
+            via.push(at.0);
+        }
+        let station = train.stop_at(old.stop).station.clone();
+        let spec = StopSpec { station, platform: Some(old.platform), alts: vec![], any_platform: true, via, key: old.stop };
+        let leg = self.plan_leg_to(train, &spec, false, None)?;
+        if !spec.via.iter().all(|seg| leg.segments.contains(seg)) || self.common_way(train, &leg) < s_eoa - 0.01 {
+            return None;
+        }
+        let route = std::mem::replace(&mut train.route, leg.segments.to_vec());
+        let pieces = self.pieces_between(train, s_eoa, leg.length);
+        let free = self.is_free(train, &pieces, occupancy) && self.lock_conflict(train.id, &pieces, &[]).is_none();
+        let allowed = free && self.way_allowed(train, s_eoa, leg.length);
+        train.route = route;
+        allowed.then_some(leg)
+    }
+
+    /// InterlockingManager.isPathAllowed: each signal between two route distances has a route
+    /// that fits the way, but the last one of the way.
+    fn way_allowed(&self, train: &Train, a: f64, b: f64) -> bool {
+        let along: Vec<usize> = self
+            .signals_along(train, a - 0.5, b)
+            .into_iter()
+            .map(|x| x.1)
+            .filter(|&i| self.map.signals[i].main || clearance::is_marker(self.map.signals[i].cls.as_deref()))
+            .collect();
+        let names: Vec<&str> = along.iter().map(|&i| self.map.signals[i].name.as_deref().unwrap_or("")).collect();
+        let last = along.len().saturating_sub(1);
+        (0..last).all(|k| !(k + 1..last).any(|j| self.ends_section(along[j])) || self.clearance.allows(names[k], &names[k + 1..]))
+    }
+
+    /// How far a new way runs as the train's own one, m ahead.
+    fn common_way(&self, train: &Train, leg: &Leg) -> f64 {
+        let same = train.route.iter().zip(leg.segments.iter()).take_while(|(a, b)| a == b);
+        same.map(|(a, _)| self.router.length(*a)).sum::<f64>() - train.front.1
+    }
+
+    /// Run over another way to the stop, or out of it while the train stands there.
+    fn switch_way(&mut self, train: &mut Train, leg: Leg) {
         let to_stop = train.target.unwrap_or(0.0);
         self.drop_ahead(train, to_stop);
         // keep the authority already granted only if the new path starts the same way
         let s_eoa = train.eoa - train.odo;
-        let mut prefix = 0.0;
-        for (a, b) in train.route.iter().zip(leg.segments.iter()) {
-            if a != b {
-                break;
-            }
-            prefix += self.router.length(*a);
-        }
-        prefix -= train.front.1;
+        let prefix = self.common_way(train, &leg);
         if prefix < s_eoa {
             let odo = train.odo;
             train.reserved.retain(|p| p.3 <= odo + prefix);
@@ -3564,7 +3653,7 @@ impl Traffic {
             train.eoa_is_signal = false;
         }
         train.take_path(&leg);
-        if at_stop {
+        if train.state == State::Dwell {
             train.next_leg = Some(leg);
         } else {
             train.leg = Some(leg);
@@ -3575,14 +3664,7 @@ impl Traffic {
     /// Would the next block on this path from the end of authority get clearance now
     /// (ControlCenter.predictClearance)? Not if the path leaves the current one before.
     fn would_get_clearance(&mut self, train: &mut Train, leg: &Leg, s_eoa: f64, occupancy: &Occupancy) -> bool {
-        let mut common = -train.front.1;
-        for (a, b) in train.route.iter().zip(leg.segments.iter()) {
-            if a != b {
-                break;
-            }
-            common += self.router.length(*a);
-        }
-        if common < s_eoa - 0.01 {
+        if self.common_way(train, leg) < s_eoa - 0.01 {
             return false;
         }
         let ahead = std::mem::take(&mut train.ahead);
@@ -3911,7 +3993,11 @@ impl Traffic {
                 train.eoa = train.odo; // count once; authority goes on from here
             }
             self.plan_ahead(train);
-            self.extend_authority(train, occupancy);
+            if self.extend_authority(train, occupancy) || train.eoa - train.odo >= WAIT_NEAR || train.speed >= WAIT_SPEED {
+                train.blocked_since = None;
+            } else {
+                self.take_detour(train, now, occupancy);
+            }
             let to_stop = train.target.unwrap_or(f64::INFINITY);
             if to_stop <= PLAYER_STOP_TOLERANCE && train.player_still >= PLAYER_STOP_STILL {
                 self.arrive(train, now);
@@ -4288,6 +4374,105 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A train that waits at a signal because its regular track stays blocked takes the
+    /// interlocking's detour after 10 s, if that is free: into Hermannplatz over the siding.
+    #[test]
+    fn trains_take_a_detour_when_their_track_is_blocked() {
+        for player in [false, true] {
+            let Some(mut tr) = city("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 10.0 * 60.0) else {
+                println!("SKIP: no data of Gesamt");
+                return;
+            };
+            let step = |tr: &mut Traffic| {
+                tr.clock.advance(0.25);
+                tr.update(0.25);
+            };
+            let at_n1 = |tr: &Traffic, t: &Train| t.signal_routes.iter().find(|e| tr.map.signals[tr.map.signal_index[&e.signal]].name.as_deref() == Some("Hpo#N1")).cloned();
+            let into = |t: &Train| t.state == State::Running && t.leg.as_ref().is_some_and(|l| l.platform == "1" && l.segments.contains(&99)) && t.stop().is_some_and(|s| s.station == "Hpo");
+            let mut id = None;
+            for _ in 0..(30 * 60 * 4) {
+                step(&mut tr);
+                id = tr.trains.values().find(|t| into(t) && at_n1(&tr, t).is_none()).map(|t| t.id);
+                if id.is_some() {
+                    break;
+                }
+            }
+            let id = id.expect("a train into Hermannplatz");
+            // trains that stand on the main track, and for the player's train in the siding too
+            let block = |tr: &mut Traffic, id: u16, front: Pos| {
+                let mut t = tr.pending.remove(tr.pending.len() - 1);
+                (t.id, t.length, t.front, t.trail, t.route) = (id, 40.0, front, vec![front.0], vec![front.0]);
+                (t.state, t.parked, t.driver) = (State::Dwell, true, Some(id));
+                tr.trains.insert(id, t);
+            };
+            block(&mut tr, 9001, (87, 55.0));
+            if player {
+                block(&mut tr, 9002, (103, 45.0));
+            }
+            let mut stands = None;
+            for _ in 0..(5 * 60 * 4) {
+                step(&mut tr);
+                let t = &tr.trains[&id];
+                if t.blocked_since.is_some() && t.speed == 0.0 {
+                    stands = t.blocked_since;
+                    break;
+                }
+            }
+            let since = stands.expect("it waits at the signal");
+            assert!(at_n1(&tr, &tr.trains[&id]).is_none() && into(&tr.trains[&id]));
+            if player {
+                tr.trains.get_mut(&id).unwrap().driver = Some(5);
+                for _ in 0..(60 * 4) {
+                    step(&mut tr);
+                }
+                assert!(into(&tr.trains[&id]) && tr.stats.detours == 0, "the siding is not free");
+                tr.trains.remove(&9002);
+            }
+            let free = if player { tr.clock.minutes } else { since + 10.0 / 60.0 };
+            while tr.stats.detours == 0 {
+                step(&mut tr);
+                assert!(tr.clock.minutes < free + 10.0 / 60.0, "no detour");
+            }
+            let late = (tr.clock.minutes - free) * 60.0;
+            println!("player {player}: detour {late:.1} s after it could");
+            assert!((-0.01..=2.5).contains(&late), "{late} s");
+            let t = &tr.trains[&id];
+            let leg = t.leg.clone().unwrap();
+            assert!(leg.platform == "1" && leg.segments.contains(&101) && !leg.segments.contains(&99) && t.route == *leg.segments);
+            for _ in 0..(60 * 4) {
+                step(&mut tr);
+                if at_n1(&tr, &tr.trains[&id]).is_some() {
+                    break;
+                }
+            }
+            let e = at_n1(&tr, &tr.trains[&id]).expect("a route from the signal");
+            let route = &tr.map.signals[tr.map.signal_index[&e.signal]].routes[e.route - 1];
+            assert!(route.segments.contains(&101), "the route over the siding");
+            for _ in 0..40 {
+                step(&mut tr);
+            }
+            if player {
+                // the train stands: its way and its route stay
+                assert!(tr.trains[&id].eoa > e.odo + 100.0 && tr.stats.detours == 1);
+                continue;
+            }
+            let mut ran = HashSet::new();
+            for _ in 0..(4 * 60 * 4) {
+                step(&mut tr);
+                ran.insert(tr.trains[&id].front.0);
+                assert!(tr.check_overlaps().iter().all(|p| p.0 != id && p.1 != id));
+                if tr.trains[&id].state == State::Dwell {
+                    break;
+                }
+            }
+            let t = &tr.trains[&id];
+            println!("{:?} at {}, over {ran:?}", t.state, t.stop().unwrap().station);
+            assert!(t.state == State::Dwell && t.stop().unwrap().station == "Hpo" && t.front.0 == 54, "it arrives");
+            assert!(ran.contains(&101) && !ran.contains(&99), "over the siding");
+            assert_eq!(tr.stats.detours, 1);
         }
     }
 

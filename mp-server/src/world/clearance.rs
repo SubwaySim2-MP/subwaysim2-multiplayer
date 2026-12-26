@@ -72,6 +72,23 @@ pub struct Rule {
     pub departure_delay: Option<(i64, i64)>,
 }
 
+impl Rule {
+    /// Does its target lie on the path, after its vias? `path`: names of the signals and
+    /// markers ahead.
+    fn leads_over(&self, path: &[&str]) -> bool {
+        let Some(target) = &self.target else { return true };
+        let mut next = 0;
+        for &name in path {
+            if next < self.vias.len() && name == self.vias[next] {
+                next += 1;
+            } else if name == target && next == self.vias.len() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub struct Clearance {
     /// signal name -> its routes in the interlocking's order
     rules: HashMap<String, Vec<Rule>>,
@@ -180,17 +197,14 @@ impl Clearance {
             if !r.from.is_empty() && !r.from.iter().any(|f| came_from.contains(f)) {
                 return false;
             }
-            let Some(target) = &r.target else { return true };
-            let mut next = 0;
-            for &name in path {
-                if next < r.vias.len() && name == r.vias[next] {
-                    next += 1;
-                } else if name == target && next == r.vias.len() {
-                    return true;
-                }
-            }
-            false
+            r.leads_over(path)
         })
+    }
+
+    /// Does any route of `signal` lead over this path (InterlockingManager._hasRouteForPath)?
+    /// A signal without interlocking routes lets every path through.
+    pub fn allows(&self, signal: &str, path: &[&str]) -> bool {
+        self.rules.get(signal).is_none_or(|rules| rules.iter().any(|r| r.leads_over(path)))
     }
 }
 
