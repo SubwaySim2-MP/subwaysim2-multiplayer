@@ -7,7 +7,7 @@ game is only a client.
 | Program | Runs on | Does |
 |---|---|---|
 | `mp-server` | a PC on the LAN, or a server anywhere (Linux VPS, Windows) | world clock, AI traffic, players |
-| `mp-launcher` | each player's PC | server list, installs the server's mod, relay, starts the game, which joins by itself |
+| `mp-launcher` | each player's PC | server list, checks the mod, relay, starts the game, which joins by itself |
 | `mp-relay` | a player's PC, without the launcher | the game's UDP port <-> the server over WebSocket |
 | `mp-sim` | anywhere | runs the AI traffic for hours without players and reports problems |
 
@@ -58,12 +58,11 @@ no Lua. (`MP_Data_<map>.json`, the same file under another name, works too.)
 
 Redo both after a game, DLC or mod update.
 
-Players install the mod's pak (`SWS2_Multiplayer_v1.pak` in
-`Documents/My Games/SubwaySim 2/Mods`); the launcher checks that it is there before it
-starts the game. For development, a server can instead hand out the mod's Lua files (the
-mod's `Lua` folder, from `--mod-dir` or `<data-dir>/mod`): the launcher then writes them
-to `Mods/SWS2_Multiplayer/`, where they replace the pak's scripts. A server for players
-with the pak hands out none.
+Players install the mod's pak, `SWS2_Multiplayer_v1.pak` from the GitHub releases, in
+`Documents/My Games/SubwaySim 2/Mods`; the launcher checks that it is there before it
+starts the game. The pak is the only way the mod is distributed: servers don't hand it out.
+For development, put the mod's `Lua` files into `Mods/SWS2_Multiplayer/` yourself: they
+replace the pak's scripts.
 
 ## Running
 
@@ -88,7 +87,7 @@ Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
 - **Password:** players enter it in the launcher next to Play (a 🔒 in the server list
   marks such servers); the plain relay takes `--password` or `MP_PASSWORD`. The password
   never goes over the wire: the server sends a random challenge and the client answers
-  with an HMAC of it (`mp-proto/src/auth.rs`), before any game traffic or the mod files.
+  with an HMAC of it (`mp-proto/src/auth.rs`), before any game traffic.
   Five wrong passwords lock an address out for a minute. Over UDP only the game on the
   server's own PC joins without logging in; other PCs on the LAN use the launcher, which
   finds such a server by its address (it does not answer the LAN search).
@@ -139,7 +138,7 @@ A server with a password doesn't answer the LAN search: add it by its address.
 ### Players over the internet
 Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the
 server's address (`my-server.example.org`, or `host:port`, `wss://...`) and clicks
-Play. The launcher installs the server's mod, starts its relay and the game; the game
+Play. The launcher checks that the mod is installed, starts its relay and the game; the game
 joins from its main menu by itself.
 
 Without the launcher (for development), run the plain relay and press Ctrl+Shift+J in the

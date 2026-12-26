@@ -2,7 +2,6 @@
 //! dedicated server (`mp-server`) and the relay on the player's PC (`mp-relay`).
 
 pub mod auth;
-pub mod modfiles;
 pub mod protocol;
 pub mod version;
 pub mod wire;

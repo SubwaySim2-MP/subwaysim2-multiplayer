@@ -91,32 +91,6 @@ struct Args {
     /// no world simulation (chat only)
     #[arg(long)]
     no_traffic: bool,
-    /// the mod's Lua files the server hands to launchers (default: <data-dir>/mod if it
-    /// exists; none: players use the installed mod pak)
-    #[arg(long)]
-    mod_dir: Option<PathBuf>,
-}
-
-/// The mod's Lua files for launchers.
-fn load_mod(args: &Args) -> Result<mp_proto::modfiles::ModFiles, String> {
-    let dir = match &args.mod_dir {
-        Some(d) => {
-            if !d.join("mod.lua").exists() {
-                return Err(format!("--mod-dir {}: no mod.lua there", d.display()));
-            }
-            d.clone()
-        }
-        None => {
-            let d = args.data_dir.join("mod");
-            if !d.join("mod.lua").exists() {
-                return Ok(Default::default());
-            }
-            d
-        }
-    };
-    let files = mp_proto::modfiles::read_dir(&dir).map_err(|e| format!("reading the mod in {}: {e}", dir.display()))?;
-    log(format!("Mod files from {}", dir.display()));
-    Ok(files)
 }
 
 fn load_map(map_name: &str, args: &Args) -> Result<Option<MapData>, String> {
@@ -313,7 +287,6 @@ async fn main_async(args: Args) -> Result<(), String> {
         ws_port: args.ws_port,
         max_players: args.max_players.or(file.max_players).unwrap_or(16).clamp(1, 255),
         map_name,
-        mod_files: load_mod(&args)?,
         password: file.password(),
         web_map: args.web_map || file.web_map,
         min_mod_version: file.min_mod_version()?,

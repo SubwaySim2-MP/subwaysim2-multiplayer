@@ -11,7 +11,7 @@ The server, the relay and the launcher are in the same repository, see its
 ## Players
 
 Install the launcher and the mod's pak from the releases, pick a server and press Play.
-The launcher prepares the mod and starts the game, which joins by itself. The mod does
+The launcher checks the mod and starts the game, which joins by itself. The mod does
 nothing unless the launcher started the game: no network, no keys, no changes to the game
 (`Lua/MP_Gate.lua`). Single-player is untouched, also with the mod installed.
 

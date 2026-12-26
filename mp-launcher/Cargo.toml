@@ -1,6 +1,6 @@
 [package]
 name = "mp-launcher"
-description = "MP launcher of SWS2_Multiplayer: server browser, mod install, relay and game start"
+description = "MP launcher of SWS2_Multiplayer: server browser, mod check, relay and game start"
 version.workspace = true
 license.workspace = true
 edition.workspace = true

@@ -1,7 +1,7 @@
 //! MP launcher of SWS2_Multiplayer, started instead of the game.
 //!
-//! Without arguments: the window (server list, name, Play). Play installs the server's
-//! mod into the game's Mods folder, starts the relay (UDP 47830 <-> the server's
+//! Without arguments: the window (server list, name, Play). Play checks that the
+//! mod's pak is in the game's Mods folder, starts the relay (UDP 47830 <-> the server's
 //! WebSocket), writes MP_Launch.lua and starts the game through Steam; the game joins
 //! from its main menu.
 //!

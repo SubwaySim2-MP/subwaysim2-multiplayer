@@ -1,5 +1,5 @@
-//! What the launcher does, without its window: ask servers, find LAN servers, install the
-//! server's mod, run the relay, tell the game to join and start it.
+//! What the launcher does, without its window: ask servers, find LAN servers, check that the
+//! mod is installed, run the relay, tell the game to join and start it.
 //!
 //! The game side (`Lua/MP_Session.lua`): in the main menu the mod reads
 //! `My Games/SubwaySim 2/MP_Launch.lua` every 2 s. With `mode = "join"` and a launch id it
@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use mp_proto::modfiles::{self, ModFiles, MOD_NAME};
 use mp_proto::{decode, encode, msg, unframe, Data, PROTOCOL_VERSION};
 use mp_relay::{RelayConfig, RelayEvent};
 use serde::Deserialize;
@@ -24,10 +23,11 @@ use tokio_tungstenite::tungstenite::Message;
 /// UDP port of the launcher's relay (the game broadcasts there; LAN servers use 47820)
 pub const RELAY_PORT: u16 = 47830;
 pub const SERVER_PORT: u16 = 47820;
+/// The mod's name: its pak's, and that of its folder in `My Games/SubwaySim 2/Mods`.
+pub const MOD_NAME: &str = "SWS2_Multiplayer";
 pub const STEAM_APP_ID: u32 = 2707070;
 pub const GAME_PROCESSES: &[&str] = &["SubwaySim2-Win64-Shipping.exe", "SubwaySim2.exe"];
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-const MOD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `Documents/My Games/SubwaySim 2` (MP_GAME_DIR overrides it, for tests).
 pub fn game_dir() -> Option<PathBuf> {
@@ -98,8 +98,6 @@ pub struct ServerInfo {
     pub name: String,
     pub map: String,
     pub protocol: u32,
-    #[serde(rename = "mod")]
-    pub mod_version: String,
     pub players: usize,
     pub max_players: usize,
     pub player_names: Vec<String>,
@@ -118,18 +116,10 @@ pub struct ServerInfo {
 /// One JSON request over a fresh WebSocket connection. Returns the answer and the time
 /// from sending the request to the answer.
 pub async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value, Duration), String> {
-    request_as(url, req, timeout, None).await
-}
-
-/// `request`, logged in with `password` first (servers with a password).
-pub async fn request_as(url: &str, req: Value, timeout: Duration, password: Option<&str>) -> Result<(Value, Duration), String> {
     let (mut ws, _) = tokio::time::timeout(QUERY_TIMEOUT, tokio_tungstenite::connect_async(url))
         .await
         .map_err(|_| "no answer".to_string())?
         .map_err(|e| short_error(&e.to_string()))?;
-    if let Some(pw) = password {
-        mp_relay::login(&mut ws, pw).await.map_err(|e| format!("login: {e}"))?;
-    }
     let sent = Instant::now();
     ws.send(Message::Text(req.to_string().into())).await.map_err(|e| e.to_string())?;
     let answer = tokio::time::timeout(timeout, async {
@@ -178,17 +168,6 @@ pub async fn check_login(url: &str, password: &str) -> Result<(), String> {
     let r = mp_relay::login(&mut ws, password).await;
     let _ = ws.close(None).await;
     r
-}
-
-/// The mod's files of a server: (version, files).
-pub async fn fetch_mod(url: &str, password: Option<&str>) -> Result<(String, ModFiles), String> {
-    let (v, _) = request_as(url, json!({"type": "mod"}), MOD_TIMEOUT, password).await?;
-    let files: ModFiles = serde_json::from_value(v.get("files").cloned().unwrap_or(Value::Null)).unwrap_or_default();
-    let version = v.get("version").and_then(Value::as_str).unwrap_or("").to_string();
-    if !files.is_empty() && modfiles::version(&files) != version {
-        return Err("the mod files arrived damaged".into());
-    }
-    Ok((version, files))
 }
 
 /// A server that answered the LAN search (UDP broadcast, as the game does it).
@@ -339,7 +318,7 @@ pub enum Report {
     Relay(RelayEvent),
 }
 
-/// Ask the server, install its mod, start the relay, write the launch file, start the
+/// Ask the server, check the mod, start the relay, write the launch file, start the
 /// game; then relay until `stop` turns true. The launch file is cleared at the end.
 pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop: watch::Receiver<bool>) -> Result<(), String> {
     let say = |r: Report| {
@@ -368,36 +347,23 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
 
     say(Report::Step("Checking the mod".into()));
     let dir = mod_dir(&opts.game_dir);
-    let installed = modfiles::read_dir(&dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
-    if info.mod_version.is_empty() {
-        // the normal case for a release: the player installed the mod's pak
-        let pak = installed_pak(&opts.game_dir);
-        let loose = installed.contains_key("mod.lua");
-        match (&pak, loose) {
-            (None, false) => {
-                return Err(format!(
-                    "the mod is not installed: copy {MOD_NAME}_v1.pak into {}",
-                    opts.game_dir.join("Mods").display()
-                ))
-            }
-            (Some(p), false) => say(Report::Log(format!("Using the installed mod {}.", p.display()))),
-            (None, true) => say(Report::Log(format!("Using the mod's Lua files in {}.", dir.display()))),
-            (Some(p), true) => say(Report::Log(format!(
-                "Warning: the Lua files in {} replace the scripts of {}. Delete that folder to use the pak alone.",
-                dir.display(),
-                p.display()
-            ))),
+    // players have the mod's pak; its Lua files in a folder are for development
+    let pak = installed_pak(&opts.game_dir);
+    let loose = dir.join("mod.lua").is_file();
+    match (&pak, loose) {
+        (None, false) => {
+            return Err(format!(
+                "the mod is not installed: copy {MOD_NAME}_v1.pak into {}",
+                opts.game_dir.join("Mods").display()
+            ))
         }
-    } else if modfiles::version(&installed) == info.mod_version {
-        say(Report::Log(format!("Mod up to date ({}).", info.mod_version)));
-    } else {
-        say(Report::Step("Installing the server's mod".into()));
-        let (version, files) = fetch_mod(&opts.url, password.as_deref()).await?;
-        let changed = modfiles::install(&dir, &files).map_err(|e| format!("installing the mod into {}: {e}", dir.display()))?;
-        say(Report::Log(format!("Mod {version} installed: {changed} files changed in {}.", dir.display())));
-        if game_running() {
-            say(Report::Log("The game is already running with the old mod: restart it to load the new one.".into()));
-        }
+        (Some(p), false) => say(Report::Log(format!("Using the installed mod {}.", p.display()))),
+        (None, true) => say(Report::Log(format!("Using the mod's Lua files in {}.", dir.display()))),
+        (Some(p), true) => say(Report::Log(format!(
+            "Warning: the Lua files in {} replace the scripts of {}. Delete that folder to use the pak alone.",
+            dir.display(),
+            p.display()
+        ))),
     }
 
     // only a hint: the pak may have another name. The game and the server check the mod itself.

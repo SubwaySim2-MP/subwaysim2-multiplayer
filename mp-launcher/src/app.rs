@@ -151,7 +151,7 @@ impl Launcher {
         shared.log(format!("SWS2_Multiplayer launcher {} (protocol {}), UTC times", env!("CARGO_PKG_VERSION"), mp_proto::PROTOCOL_VERSION));
         match &game_dir {
             Some(d) => shared.log(format!("Game folder: {}", d.display())),
-            None => shared.log("The Documents folder was not found: the mod cannot be installed."),
+            None => shared.log("The Documents folder was not found: the game cannot be told to join."),
         }
         let mut app = Self {
             rt,
@@ -477,7 +477,7 @@ impl eframe::App for Launcher {
                             && password_ok;
                         let play = ui
                             .add_enabled(can, egui::Button::new(RichText::new("  Play  ").size(16.0).strong()))
-                            .on_hover_text("Install the server's mod, start the relay and the game; the game joins from its main menu");
+                            .on_hover_text("Check the mod, start the relay and the game; the game joins from its main menu");
                         if play.clicked() {
                             self.play();
                         }

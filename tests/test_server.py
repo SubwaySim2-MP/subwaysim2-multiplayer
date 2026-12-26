@@ -46,12 +46,8 @@ File = {
 '''
 
 
-def lua_files(folder):
-    return {n: open(os.path.join(folder, n), encoding="utf-8").read() for n in os.listdir(folder) if n.endswith(".lua")}
-
-
 def launcher_checks(server, a):
-    """mp-launcher without a window: server info, mod install, relay, launch file; a Lua
+    """mp-launcher without a window: server info, mod check, relay, launch file; a Lua
     client that reads the launch file joins by itself."""
     check = H.check
     print("== launcher: server info")
@@ -59,21 +55,25 @@ def launcher_checks(server, a):
     info = json.loads(out.stdout.splitlines()[0]) if out.returncode == 0 else {}
     check(info.get("name") == "Rust test" and info.get("map") == "Berlin" and info.get("players") == 1,
           f"info: name, map, players ({out.stdout.strip()[:120]})")
-    check(len(info.get("mod", "")) == 16 and (info.get("trains") or 0) > 0 and "freeTrains" in info and info.get("worldTime"),
-          "info: mod version, trains, world time")
+    check("mod" not in info and (info.get("trains") or 0) > 0 and "freeTrains" in info and info.get("worldTime"),
+          "info: trains, world time, no mod files offered")
 
     print("== launcher: Play (no game): mod, relay, launch file")
     game_dir = tempfile.mkdtemp(prefix="mp_launcher_test_")
-    mods = os.path.join(game_dir, "Mods", "SWS2_Multiplayer")
+    mods = os.path.join(game_dir, "Mods")
     os.makedirs(mods)
-    with open(os.path.join(mods, "stale.lua"), "w") as f:
-        f.write("-- not part of the mod")
     env = dict(os.environ, MP_GAME_DIR=game_dir)
+    out = subprocess.run([H.binary("mp-launcher"), "play", f"ws://127.0.0.1:{WS_PORT}", "--name", "Carl", "--no-game",
+                          "--relay-port", str(LAUNCH_RELAY_PORT)], capture_output=True, text=True, timeout=30, env=env)
+    check(out.returncode != 0 and "the mod is not installed" in out.stdout and not os.listdir(mods),
+          "without the mod: the launcher stops and installs nothing")
+    with open(os.path.join(mods, "SWS2_Multiplayer_v1.pak"), "wb"):
+        pass    # the launcher only looks for the file
     launcher = H.Proc("launcher", [H.binary("mp-launcher"), "play", f"ws://127.0.0.1:{WS_PORT}", "--name", "Carl \"C\"",
                                  "--no-game", "--relay-port", str(LAUNCH_RELAY_PORT)], env=env)
     try:
         check(H.wait(15, lambda: launcher.has("[ready]") or launcher.has("error:")), "launcher ready")
-        check(lua_files(mods) == lua_files(H.LUA_DIR), "the server's mod installed (stale file removed)")
+        check(launcher.has("Using the installed mod") and os.listdir(mods) == ["SWS2_Multiplayer_v1.pak"], "the installed pak used, nothing added")
         launch_text = open(os.path.join(game_dir, "MP_Launch.lua"), encoding="utf-8").read()
         check(f"port = {LAUNCH_RELAY_PORT}" in launch_text and 'mode = "join"' in launch_text, "MP_Launch.lua written")
 
@@ -136,7 +136,7 @@ def password_checks():
         for c in used:
             f.write(f'\n[repaints."{c}"]\n"Repaint_{c}" = 1\n')
     server = H.Proc("pw-server", [H.binary("mp-server"), "--config", cfg, "--port", str(PW_UDP), "--ws-port", str(PW_WS),
-                                "--data-dir", H.DATA_DIR, "--mod-dir", H.LUA_DIR,
+                                "--data-dir", H.DATA_DIR,
                                 "--date", "2026-12-16", "--time", "07:00", "--timescale", "10"])
     relays = []
     try:
@@ -197,7 +197,7 @@ def password_checks():
         out = subprocess.run([H.binary("mp-launcher"), "play", f"127.0.0.1:{PW_WS}", "--name", "L", "--no-game",
                               "--relay-port", "47901"], capture_output=True, text=True, timeout=30,
                              env={**os.environ, "MP_GAME_DIR": tmp, "MP_PASSWORD": ""})
-        check("needs a password" in out.stdout, "launcher without a password stops before installing anything")
+        check("needs a password" in out.stdout, "launcher without a password stops before starting anything")
         for c in (c3, c4):
             c.ex("MP_Session:stop('test')")
     finally:
@@ -210,7 +210,7 @@ def password_checks():
 def main():
     check = H.check
     server = H.Proc("server", [H.binary("mp-server"), "--name", "Rust test", "--port", str(UDP_PORT), "--ws-port", str(WS_PORT),
-                             "--data-dir", H.DATA_DIR, "--mod-dir", H.LUA_DIR, "--map", "Berlin",
+                             "--data-dir", H.DATA_DIR, "--map", "Berlin",
                              "--date", "2026-12-16", "--time", "07:00", "--timescale", "10", "--max-players", "4"])
     relay = None
     try:

@@ -13,15 +13,15 @@
 //!
 //! Launcher queries: a WebSocket text message is a JSON request, answered with one JSON
 //! text message on the same connection (`{"type": "info"}`: server, map, players, world
-//! time, trains; `{"type": "mod"}`: the mod's Lua files the server was made for, see
-//! mp_proto::modfiles). A connection may use both kinds of messages.
+//! time, trains). A connection may use both kinds of messages. The server never hands out
+//! the mod: players install its pak from the GitHub releases.
 //!
 //! Browsers: a plain HTTP request on the WebSocket port gets the live map's page, which
 //! asks with `{"type": "map"}` and `{"type": "live"}` (see `web`; only with web_map).
 //!
 //! Password (config file): a WebSocket connection must log in first (`challenge` and
-//! `auth` requests, see mp_proto::auth) before the server takes its datagrams, hands
-//! out the mod or shows the live map; `info` stays open and says `"password": true`. A connection that sends
+//! `auth` requests, see mp_proto::auth) before the server takes its datagrams
+//! or shows the live map; `info` stays open and says `"password": true`. A connection that sends
 //! datagrams without logging in gets `{"type": "error"}` and is closed. Over UDP only the
 //! game on the server's own PC gets through (its broadcast comes from one of this PC's
 //! addresses, not loopback); LAN players use the launcher.
@@ -37,7 +37,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, StreamExt};
-use mp_proto::modfiles::{self, ModFiles};
 use mp_proto::version;
 use mp_proto::{decode, encode, msg, seq_diff, unframe, Data, Val, PROTOCOL_VERSION};
 use serde_json::{json, Value};
@@ -171,8 +170,6 @@ pub struct Config {
     pub ws_port: u16,
     pub max_players: usize,
     pub map_name: String,
-    /// the mod's Lua files for launchers (empty: none)
-    pub mod_files: ModFiles,
     /// players must log in with it (None: open server)
     pub password: Option<String>,
     /// serve the live map (see `web`) on the WebSocket port
@@ -851,7 +848,6 @@ impl Server {
             "name": self.cfg.name,
             "map": self.cfg.map_name,
             "protocol": PROTOCOL_VERSION,
-            "mod": if self.cfg.mod_files.is_empty() { String::new() } else { modfiles::version(&self.cfg.mod_files) },
             "players": players.len(),
             "maxPlayers": self.cfg.max_players,
             "playerNames": players.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
@@ -971,12 +967,6 @@ impl Server {
                 json!({"type": "challenge", "nonce": nonce})
             }
             Some("auth") => self.on_auth(id, &request),
-            Some("mod") if !self.logged_in(id) => json!({"type": "error", "error": "this server needs a password"}),
-            Some("mod") => json!({
-                "type": "mod",
-                "version": if self.cfg.mod_files.is_empty() { String::new() } else { modfiles::version(&self.cfg.mod_files) },
-                "files": self.cfg.mod_files,
-            }),
             _ => json!({"type": "error", "error": "unknown request"}),
         };
         if let Some(p) = self.ws.get(&id) {
@@ -1015,15 +1005,6 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
             .await
             .map_err(|e| format!("Could not open WebSocket port {}: {e}", cfg.ws_port))?;
         log(format!("WebSocket (mp-relay, launcher) on ws://{ws_addr}"));
-        if cfg.mod_files.is_empty() {
-            log("No mod files (--mod-dir): launchers cannot install the mod from this server.");
-        } else {
-            log(format!(
-                "Mod for launchers: {} files, version {}",
-                cfg.mod_files.len(),
-                modfiles::version(&cfg.mod_files)
-            ));
-        }
         if cfg.web_map {
             log(format!("Live map for browsers on http://{ws_addr}/"));
         }
