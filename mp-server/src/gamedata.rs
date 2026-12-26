@@ -79,6 +79,9 @@ impl Detour {
 #[derive(Debug, Clone)]
 pub struct Stop {
     pub station: String,
+    /// the station whose platforms these are (detectorStation): in Hamburg BK and BA are one, with
+    /// a name for each end of the U3
+    pub track_station: String,
     pub platform: Option<String>,
     pub departure: f64,
     pub arrival: Option<f64>,
@@ -121,6 +124,7 @@ impl Stop {
         };
         Stop {
             station: station.to_string(),
+            track_station: station.to_string(),
             platform: obj_get(v, "platform").filter(|p| !p.is_null()).map(value_text),
             departure: as_f64(obj_get(v, "departure")).unwrap_or(0.0),
             arrival: as_f64(obj_get(v, "arrival")),
@@ -140,6 +144,13 @@ impl Stop {
             fast_turn_around: truthy(obj_get(v, "fastTurnAround")),
             off_map: false,
         }
+    }
+
+    /// Does a train that stands at `platform` of the stop `last` already stand where this one is? As
+    /// the game takes over an alternative platform for the next trip (ControlCenterTrip).
+    pub fn is_where(&self, last: &Stop, platform: &str) -> bool {
+        self.track_station == last.track_station
+            && (self.platform.as_deref() == Some(platform) || self.alt_platforms.iter().any(|p| p == platform))
     }
 
     pub fn is_virtual(&self) -> bool {
@@ -461,11 +472,23 @@ impl GameData {
             return Err(format!("unsupported game data version {version:?} (expected {FORMAT_VERSION})"));
         }
         let stop_lists = obj_get(v, "stopLists").and_then(|s| s.as_object());
+        let mut track_stations: HashMap<&str, &str> = HashMap::new();
+        for (name, station) in obj_get(v, "stations").and_then(|s| s.as_object()).into_iter().flatten() {
+            if let Some(tracks) = obj_get(station, "detectorStation").and_then(|d| as_str(obj_get(d, "$station"))) {
+                track_stations.insert(name, tracks);
+            }
+        }
         let mut timetables = HashMap::new();
         if let Some(m) = obj_get(v, "timetables").and_then(|t| t.as_object()) {
             for (k, t) in m {
                 if let Ok(id) = k.parse::<i64>() {
-                    timetables.insert(id, Arc::new(Timetable::parse(id, t, stop_lists)));
+                    let mut timetable = Timetable::parse(id, t, stop_lists);
+                    for stop in &mut timetable.stops {
+                        if let Some(tracks) = track_stations.get(stop.station.as_str()) {
+                            stop.track_station = tracks.to_string();
+                        }
+                    }
+                    timetables.insert(id, Arc::new(timetable));
                 }
             }
         }

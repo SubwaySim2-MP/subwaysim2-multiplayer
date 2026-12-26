@@ -66,6 +66,8 @@ struct IlRoute {
     free_until: Option<String>,
     aspect: Option<String>,
     upgrade: bool,
+    /// its aspect also shows with a train on the way to the target
+    allow_occupied: bool,
 }
 
 /// The interlocking route a signal takes its aspect from.
@@ -131,6 +133,7 @@ impl SignalSpeeds {
                         free_until: as_str(obj_get(route, "freeUntil")).map(str::to_string),
                         aspect: as_str(obj_get(route, "aspect")).map(str::to_string),
                         upgrade: data.interlocking_upgrades.contains(interlocking),
+                        allow_occupied: obj_get(route, "allowOccupied").and_then(|b| b.as_bool()) == Some(true),
                     });
                 }
             }
@@ -170,7 +173,7 @@ impl SignalSpeeds {
             if let Some(target) = &route.target {
                 // _isTargetFree
                 match self.way_to(router, switches, from, target) {
-                    Some((_, way)) if self.vias_on(&route.via, &way) && is_free(&pieces(router, &way)) => {}
+                    Some((_, way)) if self.vias_on(&route.via, &way) && (route.allow_occupied || is_free(&pieces(router, &way))) => {}
                     _ => return false,
                 }
             }
