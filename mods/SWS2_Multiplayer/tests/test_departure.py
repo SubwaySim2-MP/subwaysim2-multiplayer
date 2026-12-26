@@ -40,6 +40,7 @@ TT_B = setmetatable({ name = "B", rev = true }, TT)
 TT_A = setmetatable({ name = "A", followupTimetable = TT_B }, TT)
 COMP = { mpTrainId = 1, timetable = TT_A }
 function TT:modifyPlatform(i, p) self.moved = self.moved or {}; self.moved[i] = p end
+function TT:getUniqueFollowupTimetable() return self.followupTimetable end
 function TT:getLastPassengerStopIndex() return 4 end
 function TT:continueToFollowupWithPassengers() return self.followupTimetable ~= nil end
 g_controlCenter = { getActiveRouteSection = function(cc, segment) return sections and sections[segment] end }
@@ -129,6 +130,14 @@ def lua_part():
     check(ev("told") is None and ev("#MP_World.trains[1].platforms") == 1, "no timetable yet: it waits")
     ex("MP_Puppets.findTimetable = find; MP_World:writePlatforms(MP_World.trains[1])")
     check(ev("TT_A.moved[3]") == "2" and ev("MP_World.trains[1].platforms") is None, "until the train's trip is known")
+    # the game takes the next timetable along if it left from the same platform before
+    ex("""modify = TT_A.modifyPlatform
+      TT_A.modifyPlatform = function(self, i, p) modify(self, i, p); TT_B.moved = TT_B.moved or {}; TT_B.moved[1] = p end
+      platform("b", 1, "1"); platform("a", 4, "2")""")
+    check(ev("TT_A.moved[4]") == "2" and ev("TT_B.moved[1]") == "1", "a track the server has given the next trip stays")
+    ex('MP_World.toldPlatforms[TT_B] = nil; platform("a", 4, "1"); platform("a", 4, "2")')
+    check(ev("TT_B.moved[1]") == "2", "else it goes along, as in the game")
+    ex('TT_A.modifyPlatform = nil; platform("a", 4, "1"); TT_B.moved = nil')
     ex("MP_Takeover = nil")
     print("== a turn in the siding behind a terminus")
     ex('COMP.timetable = RUN; clock = 4; PB.platforms["2"].compositions[COMP] = true; '

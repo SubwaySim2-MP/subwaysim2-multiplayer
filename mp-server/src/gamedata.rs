@@ -176,6 +176,9 @@ pub struct Timetable {
     pub is_service_run: bool,
     /// stands in a depot track until the next trip
     pub is_parking: bool,
+    /// its first or last stop is a parking space the dispatching chose (Depot.linkServices)
+    pub starts_in_depot: bool,
+    pub ends_in_depot: bool,
     pub hidden: bool,
     pub run_ai_service: bool,
     pub density_priority: Option<i64>,
@@ -215,6 +218,8 @@ impl Timetable {
             compositions,
             is_service_run: truthy(obj_get(v, "isServiceRun")),
             is_parking: truthy(obj_get(v, "_isParking")),
+            starts_in_depot: truthy(obj_get(v, "startsInDepot")),
+            ends_in_depot: truthy(obj_get(v, "endsInDepot")),
             hidden: truthy(obj_get(v, "hidden")),
             run_ai_service: obj_get(v, "runAIService").map(|b| truthy(Some(b))).unwrap_or(true),
             density_priority: as_i64(obj_get(v, "_densityPriority")),
@@ -238,6 +243,13 @@ impl Timetable {
     fn last_index(&self) -> usize {
         let n = self.last_stop_index.filter(|&i| i > 0).unwrap_or(self.stops.len() as i64) as usize;
         n.min(self.stops.len()).saturating_sub(1)
+    }
+
+    /// The stops (indexes into `real`) in a depot, at a space that each game gives out itself.
+    pub fn depot_stops(&self) -> Vec<usize> {
+        let first = (self.starts_in_depot && self.real.first() == Some(&0)).then_some(0);
+        let last = (self.ends_in_depot && self.real.last().is_some_and(|&s| s == self.last_index())).then(|| self.real.len() - 1);
+        first.into_iter().chain(last).collect()
     }
 
     /// Is the stop (index into `real`) the last passenger stop or behind it

@@ -475,6 +475,45 @@ fn check_signals(name: &str, change: impl Fn(&mut MapData)) -> Option<(Arc<MapDa
     Some((map.clone(), check_map(map, Arc::new(data), 3, threads)))
 }
 
+/// The games of the players give out the depot tracks themselves, and other ones: the clients are
+/// told ours when a train appears, and those that join later too.
+#[test]
+fn clients_know_the_depot_tracks() {
+    for name in maps_with_data() {
+        let Some(mut tr) = traffic(&name, "2026-12-21", 14.0 * 60.0) else { continue };
+        let (mut told, mut expected) = (0, 0);
+        for _ in 0..(20 * 60) {
+            step(&mut tr, 1.0);
+            let events = std::mem::take(&mut tr.events);
+            for (i, (_, d)) in events.iter().enumerate().filter(|(_, e)| e.0 == msg::TRAIN_SPAWN) {
+                let id = d.int("trainId");
+                let Some(t) = tr.trains.get(&(id as u16)) else { continue };
+                let joins = tr.platform_messages(t);
+                for (k, trip) in t.chain.iter().enumerate() {
+                    for (real, in_depot) in [(0, trip.starts_in_depot), (trip.real.len() - 1, trip.ends_in_depot)] {
+                        let stop = trip.real_stop(real);
+                        if !in_depot || !trip.depot_stops().contains(&real) {
+                            continue;
+                        }
+                        let ours = |m: &mp_proto::Data| {
+                            m.int("trainId") == id
+                                && m.str("tripKey") == trip.game_key()
+                                && m.int("stopIndex") == trip.real[real] as i64 + 1
+                                && Some(m.str("platform")) == stop.platform.as_deref()
+                        };
+                        expected += 1;
+                        assert!(events[i..].iter().any(|e| e.0 == msg::TRAIN_PLATFORM && ours(&e.1)), "{name}: {} {}", trip.game_key(), stop.station);
+                        assert!(k < t.trip_index || joins.iter().any(ours), "{name}: joined later: {}", trip.game_key());
+                        told += 1;
+                    }
+                }
+            }
+        }
+        println!("{name}: {told} of {expected} depot tracks");
+        assert!(told > 0, "{name}");
+    }
+}
+
 /// On every map: whatever run a player drives, no signal on the way stays at stop.
 #[test]
 fn every_signal_clears_for_a_driver() {

@@ -946,6 +946,22 @@ impl Traffic {
         }
     }
 
+    /// Tell the clients the depot tracks of a new train's trips. Each game gives them out in its
+    /// own dispatching, which starts with empty depots a few days ago: other ones than ours.
+    fn notify_depot_tracks(&mut self, train: &mut Train) {
+        for (trip, timetable) in train.chain.iter().enumerate() {
+            for real in timetable.depot_stops() {
+                if let Some(platform) = &timetable.real_stop(real).platform {
+                    train.platforms.push((StopKey { trip, real }, platform.clone()));
+                }
+            }
+        }
+        for (key, platform) in &train.platforms {
+            let d = self.platform_message(train, *key, platform);
+            self.events.push((msg::TRAIN_PLATFORM, d));
+        }
+    }
+
     fn platform_message(&self, train: &Train, key: StopKey, platform: &str) -> Data {
         let trip = &train.chain[key.trip];
         Data::new()
@@ -1510,6 +1526,7 @@ impl Traffic {
             train.cars = self.draw_cars(&train.composition, &train.base_composition);
             let m = self.spawn_message(&train);
             self.emit(msg::TRAIN_SPAWN, m);
+            self.notify_depot_tracks(&mut train);
             if train.boards_at_stop() {
                 self.open_doors(&mut train, false);
             } else {

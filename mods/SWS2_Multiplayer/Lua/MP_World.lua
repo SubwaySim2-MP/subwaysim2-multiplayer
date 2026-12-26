@@ -297,13 +297,30 @@ end;
 --- drives it. What has no timetable here yet waits for the train's next trip (MP_Puppets).
 function MP_World:writePlatforms(train)
 	local later = {};
+	self.toldPlatforms = self.toldPlatforms or setmetatable({}, { __mode = "k" });
+	local told = self.toldPlatforms;
 	for _, change in ipairs(train.platforms or {}) do
 		local timetable = MP_Puppets:findTimetable(change.tripKey, change.tripDay);
 		local stop = timetable ~= nil and timetable:getStop(change.stopIndex) or nil;
+		if stop ~= nil then
+			told[timetable] = told[timetable] or {};
+			told[timetable][change.stopIndex] = change.platform;
+		end;
 		if timetable == nil then
 			table.insert(later, change);
 		elseif stop ~= nil and tostring(stop.platform) ~= change.platform then
 			timetable:modifyPlatform(change.stopIndex, change.platform, true);
+			-- the game takes the timetables that go on from this platform along: not where the
+			-- server has given another one (our depots link other trips than the server's)
+			local nextTimetable = timetable:getUniqueFollowupTimetable();
+			for _ = 1, 3 do
+				for index, platform in pairs(nextTimetable ~= nil and told[nextTimetable] or {}) do
+					if tostring(nextTimetable:getStop(index).platform) ~= platform then
+						nextTimetable:modifyPlatform(index, platform, true);
+					end;
+				end;
+				nextTimetable = nextTimetable ~= nil and nextTimetable:getUniqueFollowupTimetable() or nil;
+			end;
 			if MP_Takeover ~= nil then
 				MP_Takeover:onPlatformChanged(train.id, timetable, change.stopIndex);
 			end;
