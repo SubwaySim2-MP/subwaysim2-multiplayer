@@ -494,6 +494,12 @@ impl Train {
         self.next_leg.is_some() || !self.ahead.is_empty()
     }
 
+    /// Is the way on planned to a stop somewhere else? The next trip starting where the train
+    /// stands is no way on: it may leave the other way.
+    fn drives_on(&self) -> bool {
+        self.next_leg.is_some() || self.ahead.iter().any(|l| !l.stays())
+    }
+
     /// The first leg planned behind the stop becomes the next one.
     fn take_next(&mut self) {
         if self.next_leg.is_none() && self.ahead.front().is_some_and(|l| !l.stays()) {
@@ -3287,7 +3293,7 @@ impl Traffic {
                     self.drop_ahead(train, 0.0);
                 }
                 self.schedule_preclear(train);
-                train.turn_pending = !train.has_way_on() && self.needs_turn(train); // the next trip may leave the other way
+                train.turn_pending = !train.drives_on() && self.needs_turn(train); // the next trip may leave the other way
                 if train.boards_at_stop() {
                     train.ready_at = train.ready_at.max(self.clock.minutes + MIN_DWELL / 60.0); // it boards anew
                 }
@@ -3565,7 +3571,9 @@ impl Traffic {
         train.stop_odo = train.odo + train.target.unwrap_or(0.0).max(0.0);
         train.take_next(); // the way on, planned and perhaps set already
         self.schedule_preclear(train);
-        train.turn_pending = !train.has_way_on() && self.needs_turn(train);
+        // the AI changes ends before its next trip starts; players do it when they like
+        let goes_on = if train.driver.is_some() { train.has_way_on() } else { train.drives_on() };
+        train.turn_pending = !goes_on && self.needs_turn(train);
     }
 
     /// Blocked for a while: another platform of the stop, or another way to the same one.
@@ -3838,7 +3846,7 @@ impl Traffic {
             let now = self.clock.minutes;
             self.arrive(&mut train, now); // stopped at the platform: dwell there
         } else if train.state == State::Dwell {
-            train.turn_pending = !train.has_way_on() && self.needs_turn(&train);
+            train.turn_pending = !train.drives_on() && self.needs_turn(&train);
         }
         self.trains.insert(train_id, train);
         true
@@ -5274,6 +5282,7 @@ mod tests {
         const DT: f64 = 0.5;
         let [mut closed, mut turned, mut fast, mut changed, mut waiting] = [0; 5];
         let mut closing: HashMap<u16, f64> = HashMap::new();
+        let mut started: HashMap<u16, bool> = HashMap::new(); // its next trip started where it stands: which way round it stood
         for _ in 0..minutes * 120 {
             let before: HashMap<u16, (StopKey, f64, Doors)> =
                 tr.trains.values().filter(|t| t.state == State::Dwell).map(|t| (t.id, (t.stop_key(), t.turning_until, t.doors))).collect();
@@ -5294,6 +5303,13 @@ mod tests {
                     waiting += 1;
                 }
                 let Some(&(key, turning, doors)) = before.get(&t.id) else { continue };
+                if t.state != State::Dwell {
+                    started.remove(&t.id);
+                } else if t.stop_key().trip > key.trip {
+                    started.insert(t.id, t.rear_leads);
+                } else if let Some(&rear_leads) = started.get(&t.id) {
+                    assert_eq!(t.rear_leads, rear_leads, "train {} ({}) changed its ends after its trip", t.id, t.describe());
+                }
                 if t.turning_until > turning {
                     let quick = t.stop().unwrap().fast_turn_around;
                     let walk = (t.length / WALK_SPEED).min(if quick { 3.0 } else { f64::INFINITY });

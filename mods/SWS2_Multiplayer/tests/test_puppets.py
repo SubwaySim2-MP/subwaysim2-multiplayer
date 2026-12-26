@@ -432,13 +432,16 @@ def main():
     send()
     run(2)
     c = g.puppet()
-    check(c.activeDirection == -1 and g.MP_Puppets.stats.reversed == 1, "puppet drives the other way")
+    check(L.eval("puppet().aiController.direction") == -1 and g.MP_Puppets.stats.reversed == 1, "puppet drives the other way")
+    check(c.activeDirection == 1, "the train looks the old way until the driver is there (lights of some trains follow it)")
     check(c.activeCab is None and c.cabLog.endswith("-cab1"), "the cab in front is switched off (driver leaves it)")
     check(L.eval("puppet().aiController.currentStopIndex") is not None and L.eval("puppet().aiController.timetable") is not None,
           "controller has timetable and current stop like the game's AI (announcements)")
     run(30)
     c = g.puppet()
-    check(c.activeCab is None, "the driver is still walking through the train (60 m at 5 km/h)")
+    check(c.activeCab is None and c.activeDirection == 1, "the driver is still walking through the train (60 m at 5 km/h)")
+    L.execute("puppet().aiController:onTimetableChanged(puppet().timetable, 1)")
+    check(g.puppet().activeCab is None, "a trip that comes meanwhile switches no cab on")
     check(L.eval("puppet().vehicles[1].dm.unlockedSide") is None, "no announcement of the new trip before a cab is in use")
     run(15)
     c = g.puppet()
@@ -450,6 +453,41 @@ def main():
     c = g.puppet()
     check(abs((c.x - 60) - server["x"]) < 3.0, f"rear end follows the server ({c.x - 60:.1f} vs {server['x']:.1f})")
     check(g.MP_Puppets.stats.respawned == 0, "no respawn needed")
+
+    print("== changing ends: turning back on the way, a fast stop, a player's train, a take-over meanwhile")
+    walk = L.eval('''function(direction, prepare, byPlayer)
+      local c = puppet()
+      local ctl = MP_PuppetController.new(5, c)
+      c.aiController, c.activeCab, c.cabLog = ctl, "cab" .. c.activeDirection, ""
+      if prepare then prepare(ctl) end
+      ctl:changeEnds(direction, byPlayer)
+      return ctl
+    end''')
+    old = L.eval("{ c = puppet().aiController, d = puppet().activeDirection, cab = puppet().activeCab, log = puppet().cabLog, r = MP_Puppets.stats.reversed }")
+    ctl = walk(1, None, False)
+    first = ctl.cabChangeAt
+    ctl.changeEnds(ctl, -1, False)
+    check(ctl.direction == -1 and ctl.cabChangeAt is not None and ctl.cabChangeAt >= first and c.activeDirection == -1,
+          "turned back on the way: the driver walks back")
+    L.globals().clock += 100
+    ctl.updateCab(ctl, 0)
+    check(c.activeCab == "cab-1" and c.activeDirection == -1 and ctl.cabChangeAt is None, "and switches the first cab on again")
+    ctl = walk(1, L.eval("function(ctl) ctl.currentStop = { fastTurnAround = true } end"), False)
+    check(abs(ctl.cabChangeAt - L.globals().clock - 3) < 1e-6, "fastTurnAround: 3 s at most, as the game's AI")
+    c.activeDirection = -1
+    ctl = walk(1, None, True)
+    ctl.updateCab(ctl, 0)
+    check(c.activeCab == "cab1" and c.activeDirection == 1, "another player's train: the cab they switched on, at once")
+    ctl = walk(-1, None, False)
+    puppet = L.eval("MP_Puppets.puppets[5]")
+    before = puppet.controller
+    puppet.controller = ctl
+    handlers = L.eval("{ puppet().onPassedStopSignal, puppet().onIllegalTurnaroundDetected, puppet().onCollided, puppet().onDerailed }")
+    g.MP_Puppets.release(g.MP_Puppets, 5)
+    check(c.activeDirection == -1, "taken over while the driver walks: the train looks the way it leads")
+    puppet.driven, puppet.controller = False, before
+    c.onPassedStopSignal, c.onIllegalTurnaroundDetected, c.onCollided, c.onDerailed = handlers[1], handlers[2], handlers[3], handlers[4]
+    c.aiController, c.activeDirection, c.activeCab, c.cabLog, g.MP_Puppets.stats.reversed = old.c, old.d, old.cab, old.log, old.r
 
     print("== a train that appeared in platform direction 2: its rear leads, as in the game")
     L.execute("MP_World.trains[5].rearLeads = true")

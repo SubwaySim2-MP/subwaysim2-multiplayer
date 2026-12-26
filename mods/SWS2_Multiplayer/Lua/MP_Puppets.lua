@@ -99,6 +99,7 @@ local DOOR_STOP_GAP		= 3.0;		-- m from the server's position: close enough to op
 local DOOR_UNLOCK_GIVE_UP = 10.0;	-- s trying to find the platform side
 local DOORS_WARNING		= 2.0;		-- s of closing warning (TrainAIController.DOORS_CLOSING_WARNING_TIME)
 local DOORS_CLOSE_MAX	= 10.0;		-- s at most holding for the doors to close
+local WALK_FAST			= 3.0;		-- s the walk to the other cab takes at most at stops with fastTurnAround
 local PARKED_CAB_OFF	= 10.0;		-- s until the driver of a parked train switches the cab off (deactivateCabTimer)
 local PARKED_CAB_ON		= 5;		-- min before the departure the driver comes back (updateWalkToOtherCab)
 local PIS_AFTER			= 30;		-- m after departure: displays show the next stop
@@ -231,7 +232,7 @@ function MP_PuppetController:lookUp(state)
 	end;
 
 	if bestDirection ~= self.direction then
-		self:changeEnds(bestDirection);
+		self:changeEnds(bestDirection, state.driverId ~= nil);
 	end;
 	setSwitches(bestPath);
 	self.gap		= best;
@@ -320,12 +321,16 @@ end;
 --- (TrainAIController.updateDeactivateCab / updateWalkToOtherCab): the cab in front is
 --- switched off (its driver figure goes), the driver walks through the train, and the cab
 --- at the other end is switched on (driver figure, lights, displays, announcements). The
---- server reverses its trains early in the dwell and leaves them the same time to walk.
-function MP_PuppetController:changeEnds(direction)
+--- composition's active direction changes only then as well: the lights of some trains
+--- follow it instead of the cab. The server reverses its trains early in the dwell and
+--- leaves them the same time to walk.
+---@param byPlayer boolean another player drives: their train turns when they switch the other cab on
+function MP_PuppetController:changeEnds(direction, byPlayer)
 	local composition = self.trainComposition;
 	local activeCab = composition:getActiveCab();
 	local walk = composition:getLength() or 0;
 	local newCab = composition:getCabForDirection(direction);
+	local walks = activeCab ~= nil or self.cabChangeAt ~= nil;		-- or turns back on the way
 	if activeCab ~= nil then
 		if newCab ~= nil and not composition.isVirtual then
 			local ok, distance = pcall(function()
@@ -337,11 +342,32 @@ function MP_PuppetController:changeEnds(direction)
 		end;
 		composition:deactivateCab(activeCab);
 	end;
-	self.direction = direction;
-	composition:setActiveDirection(direction);		-- the leading end, for signals and lights
-	-- a train without an active cab (no trip yet) gets one with its timetable
-	self.cabChangeAt = activeCab ~= nil and newCab ~= nil and now() + walk / WALK_SPEED or nil;
+	self.direction = direction;		-- the leading end: following the server, signals
 	MP_Puppets.stats.reversed = MP_Puppets.stats.reversed + 1;
+	if walks then
+		local time = walk / WALK_SPEED;
+		if byPlayer then
+			time = 0;
+		elseif self.currentStop ~= nil and self.currentStop.fastTurnAround then
+			time = math.min(time, WALK_FAST);
+		end;
+		self.cabChangeAt = now() + time;
+	elseif not self.cabOff then
+		-- no driver on board yet: the cab comes with the timetable (parked: with the driver)
+		composition:setActiveDirection(direction);
+	end;
+end;
+
+--- The driver is at the leading end: its cab is switched on, the train looks that way.
+function MP_PuppetController:activateLeadingCab()
+	local composition = self.trainComposition;
+	local cab = composition:getCabForDirection(self.direction);
+	if cab ~= nil and composition:getActiveCab() == nil then
+		composition:activateCab(cab);
+	end;
+	if composition:getActiveDirection() ~= self.direction then
+		composition:setActiveDirection(self.direction);	-- no cab there, or its reverser says otherwise
+	end;
 end;
 
 --- Switches the cab at the leading end on once the driver got there, or at once when the
@@ -351,16 +377,8 @@ function MP_PuppetController:updateCab(serverSpeed)
 		return;
 	end;
 	self.cabChangeAt = nil;
-	local composition = self.trainComposition;
-	if composition:getActiveCab() ~= nil then
-		return;
-	end;
-	local cab = composition:getCabForDirection(self.direction);
-	if cab ~= nil then
-		composition:activateCab(cab);
-	end;
-	if composition:getActiveDirection() ~= self.direction then
-		composition:setActiveDirection(self.direction);	-- the cab's reverser may say otherwise
+	if self.trainComposition:getActiveCab() == nil then
+		self:activateLeadingCab();
 	end;
 end;
 
@@ -1070,12 +1088,9 @@ end;
 function MP_PuppetController:onTimetableChanged(timetable, stopIndex)
 	self.timetablePIS = timetable ~= nil and timetable:getTimetablePIS() or nil;
 	self.shownPIS = nil;
-	local composition = self.trainComposition;
-	if timetable ~= nil and composition:getActiveCab() == nil then
-		local cab = composition:getCabForDirection(composition:getActiveDirection());
-		if cab ~= nil then
-			composition:activateCab(cab);		-- lights and displays, as the game's AI does
-		end;
+	-- lights and displays, as the game's AI does; not while the driver walks to the other end
+	if timetable ~= nil and self.trainComposition:getActiveCab() == nil and self.cabChangeAt == nil then
+		self:activateLeadingCab();
 	end;
 	self.pisStop = nil;
 	self:showStop(stopIndex or 1, false);		-- a train appearing doesn't announce
@@ -1176,6 +1191,9 @@ function MP_Puppets:release(trainId)
 	end;
 	puppet.driven = true;
 	local composition = puppet.composition;
+	if puppet.controller ~= nil and composition:getActiveDirection() ~= puppet.controller.direction then
+		composition:setActiveDirection(puppet.controller.direction);	-- taken over while its driver walks to the other cab
+	end;
 	composition.onPassedStopSignal, composition.onIllegalTurnaroundDetected = nil, nil;
 	composition.onCollided, composition.onDerailed = nil, nil;
 end;
