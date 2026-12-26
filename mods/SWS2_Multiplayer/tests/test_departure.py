@@ -48,7 +48,16 @@ function names(list) local t = {} for _, d in ipairs(list) do t[#t + 1] = d.time
 MP_Puppets = { puppets = { [1] = { composition = COMP } }, findTimetable = function(self, key, day)
   if key == "a" then return TT_A end
   if key == "b" then return TT_B end
+  if key == "run" then return RUN end
 end }
+-- a turn behind a terminus: platform 2, siding 3 (no platform side), platform 1
+PB = { platforms = { ["1"] = { platformSide = 1, compositions = {}, centerSegment = 1 }, ["2"] = { platformSide = 1, compositions = {}, centerSegment = 2 }, ["3"] = { compositions = {}, centerSegment = 3 } } }
+RUN = setmetatable({ name = "R", stops = {} }, { __index = function(_, k) return k ~= "moved" and TT[k] or nil end })
+for i, p in ipairs({ "2", "3", "1" }) do RUN.stops[i] = { station = PB, platform = p } end
+function RUN:getStop(i) return self.stops[i] end
+function RUN:modifyPlatform(i, p) self.stops[i].platform = p end
+function runPlatforms() return RUN.stops[1].platform .. RUN.stops[2].platform .. RUN.stops[3].platform end
+function atPB() return names(MP_World:nextDepartures(PB, function() return {} end)) end
 function send(msgType, data) MP_World:onReliableMessage(MP_Msg[msgType], data) end
 '''
 
@@ -106,6 +115,17 @@ def lua_part():
     ex("clock = 2")
     check(ev("MP_World:hasDeparted(TT_B, 1)") is False and ev("MP_World:hasDeparted(TT_A, 4)") is None,
           "next trip: its timetable now, the old one is the game's again")
+    print("== a turn in the siding behind a terminus")
+    ex('COMP.timetable = RUN; clock = 4; PB.platforms["2"].compositions[COMP] = true; '
+       'send("TRAIN_STOP", { trainId = 1, doors = 0, load = 0, tripKey = "run", tripDay = 1, stopIndex = 2 })')
+    check(ev("atPB()") == "R1/2" and ev("runPlatforms()") == "231",
+          "on its way to the siding, its rear still at platform 2: the siding stays its next stop")
+    ex('PB.platforms["2"].compositions[COMP] = nil; PB.platforms["3"].compositions[COMP] = true; sections = { [1] = { mpTrainId = 1 } }')
+    check(ev("atPB()") == "R3/1" and ev("runPlatforms()") == "231",
+          "in the siding, the route to platform 1 set: the siding stays its stop")
+    ex('RUN.stops[1].platform = "4"; sections = { [2] = { mpTrainId = 1 } }')
+    check(ev("atPB()") == "R3/2" and ev("runPlatforms()") == "432",
+          "sent back to another platform than planned: only the stop after the siding changes")
 
 
 if __name__ == "__main__":

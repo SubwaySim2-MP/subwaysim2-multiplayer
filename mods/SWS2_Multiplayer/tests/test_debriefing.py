@@ -243,7 +243,7 @@ def main():
         local function add(name, tt, i, assign) local t = Task:new(); t.name, t.timetable, t.waits = name, tt, true
           if assign then t.firstStopIndex = 1 else t.stopIndex, t.class = i, TaskStopAtPlatform end
           if #self.tasks > 0 then self.tasks[#self.tasks]:setNextTask(t) end; table.insert(self.tasks, t) end
-        for _, x in ipairs(last ~= tt and { tt, last } or { tt }) do add("assign " .. x.id, x, 1, true); add("stop " .. x.id, x, 2); if x == run then add("back " .. x.id, x, 3) end end
+        for _, x in ipairs(last ~= tt and { tt, last } or { tt }) do add("assign " .. x.id, x, 1, true); add("stop " .. x.id, x, 2); if x == run then if turnTask then add("turn"); end; add("back " .. x.id, x, 3) end end
         return last
       end
       function names() local n = {}; for _, t in ipairs(scenario.tasks.tasks) do n[#n + 1] = t.name or "summary" end; return table.concat(n, ", ") end
@@ -270,7 +270,19 @@ def main():
     ex("scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival); sent = {}")
     ex("scenario.currentTask = scenario.tasks.tasks[4]; nextTask(); actions.UI_Back.run(); for i = 1, 3 do frame() end")
     check(ev("handedBack()") == 1 and ev("g_GUI.activeScreen") is None, "or released in the siding")
-    ex("siding.turnAround = false; takeOver(arrival); scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)")
+    ex("""siding.platform = "3"; siding.station = { nameShort = "PB", detectorStation = {
+        isAtPlatform = function(_, c, platform, share) return there and platform == "3" and share == 1 end } }
+      takeOver(arrival)""")
+    ex("turnTask = true; scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)")
+    ex("there = true; scenario.currentTask = scenario.tasks.tasks[4]; nextTask()")
+    ex("actions.UI_Select.run(); nextTask()")
+    check(ev("scenario.currentTask.name") == "turn", "in the siding: the change of ends next")
+    ex("""scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)
+      there = false; scenario.currentTask = scenario.tasks.tasks[4]; nextTask(); actions.UI_Select.run(); nextTask()""")
+    check(ev("scenario.currentTask.name") == "back run", "shown only at the next platform: no change of ends any more")
+    ex("actions.UI_Select = { run = function() end }; MP_Debriefing.current = nil; g_GUI.activeScreen = nil")
+    ex("MP_Debriefing:open(scenario, arrival, Task:new()); actions.UI_Back.run(); for i = 1, 5 do frame() end; there = false")
+    ex("turnTask = nil; siding.turnAround = false; takeOver(arrival); scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)")
     check(ev("names()") == "assign arrival, stop arrival, summary, assign run, stop run, back run", "a run without a change of ends: at the terminus")
     ex("siding.turnAround = true; MP_Takeover:handBack('test'); for i = 1, 5 do frame() end")
     ex("takeOver(arrival); GameplaySettings.skipDebrief = true")

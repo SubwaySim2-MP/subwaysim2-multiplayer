@@ -337,7 +337,10 @@ end;
 --- finds its own trains there (route sections in ControlCenter:getNextDepartures). A train
 --- the server sends to another platform than planned gets it written into its timetable (and
 --- the next trip's, if that starts there), as the game does (ControlCenterTrip): otherwise
---- all departures of a terminus show at the planned platform.
+--- all departures of a terminus show at the planned platform. A service run that turns behind
+--- a terminus stops there three times (platform, siding, platform): the stop planned at this
+--- platform is the one, and the stop in the siding is never moved to a platform. The player's
+--- tasks lead to where the timetable says.
 ---@return table departure infos, table timetables listed
 function MP_World:trainsAtPlatforms(station)
 	local infos, listed = {}, {};
@@ -350,19 +353,31 @@ function MP_World:trainsAtPlatforms(station)
 		end;
 		-- the stop it stands at, heads for, or has just left (a player's train)
 		local current = train.stopIndex or 0;
+		local planned, moved = nil, nil;
 		for _, index in ipairs({ current, current + 1, current - 1 }) do
 			local stop = index >= 1 and timetable:getStop(index) or nil;
 			if stop ~= nil and isSameStation(stop.station, station) then
-				if tostring(stop.platform) ~= key then
-					timetable:modifyPlatform(index, key, true);
+				local platform = (station.platforms or {})[tostring(stop.platform)];
+				if tostring(stop.platform) == key then
+					planned = planned or index;
+				elseif platform == nil or platform.platformSide ~= nil then		-- not a siding
+					moved = moved or index;
 				end;
-				local timeUntil, departure = timetable:getTimeUntilDeparture(index);
-				listed[timetable] = true;
-				table.insert(infos, { isAtPlatform = true, timetable = timetable, stopIndex = index,
-					departure = departure, timeUntilDeparture = timeUntil, platform = key });
-				return;
 			end;
 		end;
+		local index = planned or moved;
+		if index == nil then
+			return;
+		end;
+		if planned == nil then
+			MP_Net.log("Train %d: platform %s instead of %s at %s", trainId, key,
+				tostring(timetable:getStop(index).platform), tostring(station.nameShort));
+			timetable:modifyPlatform(index, key, true);
+		end;
+		local timeUntil, departure = timetable:getTimeUntilDeparture(index);
+		listed[timetable] = true;
+		table.insert(infos, { isAtPlatform = true, timetable = timetable, stopIndex = index,
+			departure = departure, timeUntilDeparture = timeUntil, platform = key });
 	end;
 	local platforms = {};
 	for key, platform in pairs(station.platforms or {}) do

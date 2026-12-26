@@ -31,6 +31,8 @@
 
 MP_Debriefing = MP_Debriefing or {};
 
+local SIDING_RANGE	= 3.5;		-- m from the stop point: its rear is clear of the signal it leaves by
+
 MP_Debriefing.current	= nil;		-- { driving, freePlay, blackbox, name, nextTimetable, screen, task }
 
 local function T(...)
@@ -78,6 +80,9 @@ local function newSummaryTask(scenario, completed)
 			return;			-- drove past the stop before it: once the train stands
 		end;
 		t.opened = true;
+		if t.siding ~= nil and driving ~= nil then
+			MP_Debriefing.skipTurn(scenario, driving, t);
+		end;
 		if not MP_Debriefing:open(scenario, completed, t) then
 			t.done = true;
 		end;
@@ -99,13 +104,13 @@ function MP_Debriefing.addSummary(scenario, timetable)
 		return false;
 	end;
 	local tasks = scenario.tasks.tasks;
-	local at = nil;			-- the task before the summary
+	local at, stopIndex = nil, nil;			-- the task before the summary; the stop in the siding
 	for i, task in ipairs(tasks) do
 		if task.timetable == run then
 			if task.firstStopIndex ~= nil then			-- TaskAssignTimetable
 				at = i - 1;
 			elseif task.stopIndex ~= nil and run:getStop(task.stopIndex).turnAround and task:cast(TaskStopAtPlatform) ~= nil then
-				at = i;
+				at, stopIndex = i, task.stopIndex;
 				break;
 			end;
 		end;
@@ -118,7 +123,66 @@ function MP_Debriefing.addSummary(scenario, timetable)
 	tasks[at]:setNextTask(summary);
 	summary:setNextTask(tasks[at + 1]);
 	table.insert(tasks, at + 1, summary);
+	summary.siding = stopIndex ~= nil and { run = run, stopIndex = stopIndex } or nil;
 	return true;
+end;
+
+--- Does the train stand at the stop? The game's own answer, or close to its stop point.
+---@return boolean
+local function standsAt(composition, stop)
+	local ok, there = pcall(function()
+		return stop.station.detectorStation:isAtPlatform(composition, stop.platform, 1);
+	end);
+	if ok and there then
+		return true;
+	end;
+	local ok2, metres = pcall(function()
+		local segment, distance = composition:getTrainFront(false, true);
+		local aim, aimDistance = CCUtils.getPlatformAimSegment(stop, composition:getLength());
+		local connected, length = RailwaySystem.getDistanceBetweenSegments(segment, distance, aim, aimDistance, 20);
+		if not connected or length == nil then
+			connected, length = RailwaySystem.getDistanceBetweenSegments(aim, aimDistance, segment, distance, 20);
+		end;
+		return connected and length or nil;
+	end);
+	return ok2 and metres ~= nil and math.abs(metres) <= SIDING_RANGE;
+end;
+
+local function taskName(task)
+	local ok, name = pcall(function()
+		local stop = task.stopIndex ~= nil and task.timetable ~= nil and task.timetable:getStop(task.stopIndex) or nil;
+		return task:className() .. (stop ~= nil and string.format(" %s/%s", stop.station.nameShort, tostring(stop.platform)) or "");
+	end);
+	return ok and name or "?";
+end;
+
+--- The summary comes, but not in the siding: the train has left it, so the player changed ends
+--- there already. The tasks for that are left out, on with the run's next stop.
+---@param summary table with siding = { run, stopIndex }
+function MP_Debriefing.skipTurn(scenario, driving, summary)
+	local run, stopIndex = summary.siding.run, summary.siding.stopIndex;
+	if standsAt(driving.composition, run:getStop(stopIndex)) then
+		return;
+	end;
+	for _, task in ipairs(scenario.tasks.tasks) do
+		if task.timetable == run and task.stopIndex ~= nil and task.stopIndex > stopIndex then
+			summary:setNextTask(task);
+			log("Train %d has left the siding: on with %s", driving.trainId, taskName(task));
+			return;
+		end;
+	end;
+end;
+
+--- For the log: what the player's tasks are doing.
+local lastTask = nil;
+local function logTask(driving)
+	local task = driving.freePlay ~= nil and driving.freePlay.scenario ~= nil and driving.freePlay.scenario.currentTask or nil;
+	if task ~= lastTask then
+		lastTask = task;
+		if task ~= nil then
+			log("Train %d: task %s", driving.trainId, taskName(task));
+		end;
+	end;
 end;
 
 --- A new drive: the record of speeds and stops starts again.
@@ -271,6 +335,10 @@ function MP_Debriefing:update()
 end;
 
 function MP_Debriefing:updateNoPause(dt)
+	local driving = MP_Takeover.driving;
+	if driving ~= nil and driving.mode == "player" then
+		logTask(driving);
+	end;
 	self:update();
 end;
 
