@@ -31,10 +31,12 @@ MP_Gate = { addListener = function() end }
 active = true
 MP_Puppets = { puppets = {}, isActive = function() return active end }
 
--- one straight track (segment 1), distances in metres
+-- one straight track (segment 1), distances in metres; `ring` (m): its end leads back to its
+-- start, and the search goes all the way round, whatever `hops` says
 RailwaySystem = {
   getDistanceBetweenSegments = function(s1, d1, s2, d2, hops)
     if s1 == 1 and s2 == 1 and d2 >= d1 then return true, d2 - d1, { 1 } end
+    if s1 == 1 and s2 == 1 and ring then return true, ring - d1 + d2, { 1 } end
     return false
   end,
 }
@@ -328,7 +330,10 @@ def main():
     ex("step()")
     ex("waiting = last()")
     check(ev("waiting.hasClearance and not waiting.isRouteSet"), "waits while its path is occupied locally")
-    ex("MP_Puppets.puppets[5].controller.front = 520")     # the puppet already drove past signal A (500 m)
+    ex("MP_Puppets.puppets[5].controller.front = 549; step(); step(61); MP_Signals.stats.slow, logs = nil, {}")     # signal A is at 500 m
+    check(not ev("waiting.destroyed") and stat("passedFirst") == 0 and ev("MP_World.routeCount") == 1,
+          "less than 50 m past the signal: it still gets its route, as in the game")
+    ex("MP_Puppets.puppets[5].controller.front = 551")
     ex("step()")
     check(ev("waiting.destroyed") and stat("passedFirst") == 1 and ev("MP_World.routeCount") == 0,
           "the train passed the signal first: given up")
@@ -339,8 +344,13 @@ def main():
     check(not ev("waiting.destroyed"), "still waiting after 59 s")
     check(stat("slow") == 1 and any("not set after" in l and "track occupied" in l for l in ev("logs").values()),
           "a route not set after 5 s is logged once, with the reason")
-    ex("step(2)")
-    check(ev("waiting.destroyed") and stat("gaveUp") == 1, "given up after a minute")
+    ex("step(121)")
+    check(not ev("waiting.destroyed") and stat("gaveUp") == 0 and ev("MP_World.routeCount") == 1,
+          "kept as long as its train is on the way to the signal: the server sends it only once")
+    ex("MP_Puppets.puppets[5].controller.getLeadingEnd = function() return 2, 10 end; step(61)")
+    check(ev("waiting.destroyed") and stat("gaveUp") == 1 and any("given up: not set for 60 s" in l for l in ev("logs").values()),
+          "its train is somewhere else: given up after a minute, and logged")
+    ex("puppet(5, 200)")
     ex("blocked = false")
     ex("""saved_cc = g_controlCenter
 lockedBy = { mpTrainId = 49, sourceTrigger = { signal = { name = "Signal" } } }
@@ -352,6 +362,105 @@ g_controlCenter = saved_cc""")
     check(ev("lockText") == "route of train 49 from Signal (segment 77 40-60 m, protection, train gone, no puppet)",
           "a locked track names the route holding it: " + str(ev("lockText")))
     check(ev("bothProtection") == "not found", "two protection locks don't block each other")
+
+    print("== a ring line: the track behind the signal leads round to the train before it (Hamburg U3)")
+    ex("ring = 17000; MP_Takeover = { isDriving = function(id) return id == 5 end }; logs = {}")
+    passed, up = stat("passedFirst"), stat("gaveUp")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(); ringRoute = last(); step(1)')
+    check(ev("ringRoute.isRouteSet and not ringRoute.destroyed") and stat("passedFirst") == passed and ev("MP_World.routeCount") == 1,
+          "it has not passed the signal: the route stays and is set")
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step(); blocked = true')
+    ex('MP_Puppets.puppets[5].controller.front = 560; send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step()')
+    check(stat("passedFirst") == passed + 1 and ev("MP_World.routeCount") == 0 and any("given up: the train passed" in l for l in ev("logs").values()),
+          "60 m past it: given up, and logged for the player's train")
+    ex("MP_Puppets.puppets[5].controller.front = 4000")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(61)')
+    check(stat("gaveUp") == up + 1 and ev("MP_World.routeCount") == 0, "a whole round from it: not on its way there, given up after a minute")
+    ex("ring, MP_Takeover, blocked = nil, nil, false; puppet(5, 200)")
+
+    print("== a train that takes long to its signal keeps the route")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(); slowRoute = last()')
+    ex("step(1000)")
+    check(ev("slowRoute.isRouteSet and not slowRoute.destroyed") and stat("gaveUp") == up + 1, "the set route of a train on the way stays")
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step()')
+
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" })')
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_B", route = 1, target = "SIG_C" }); step(); onward = last()')
+    ex("connected = RailwaySystem.getDistanceBetweenSegments; RailwaySystem.getDistanceBetweenSegments = function() return false end")
+    ex("for _, a in pairs(MP_Signals.applied) do if a.route.signal == 'SIG_A' then a.routeSection._hasTrainEntered = true end end; step(1000)")
+    check(ev("not onward.destroyed"), "also while a switch before it is set for another train: its route before leads there")
+    ex("RailwaySystem.getDistanceBetweenSegments = connected")
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_B" }); send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step()')
+
+    print("== the player's train is put back before a signal it passed at stop")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" })')
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_B", route = 1, target = "SIG_C" }); step(); outB = last()')
+    ex("""for _, a in pairs(MP_Signals.applied) do if a.route.signal == "SIG_A" then intoB = a.routeSection end end
+          intoB._hasTrainEntered = true; intoB.isKilled = true; step()""")
+    check(ev("MP_World.routeCount") == 1 and "released, the train passed the signal" in ev("MP_Signals:describeRoute(5, A)"),
+          "it used up its route: " + ev("MP_Signals:describeRoute(5, A)"))
+    n = ev("count()")
+    ex("MP_Signals:onPutBack(5, A); step()")
+    ex("""intoB, outB2 = nil, nil
+          for _, a in pairs(MP_Signals.applied) do if a.route.signal == "SIG_A" then intoB = a.routeSection else outB2 = a.routeSection end end""")
+    check(ev("count()") == n + 2 and ev("MP_World.routeCount") == 2 and ev("intoB.isRouteSet and outB.destroyed and outB2.previousSection == intoB"),
+          "it gets the route again, and the one after it linked to that")
+    ex("MP_Signals:onPutBack(5, E); step()")
+    check(ev("count()") == n + 2, "a signal it had no route from: nothing to give back, the server's is still to come")
+    check(ev("MP_Signals:describeRoute(5, E)").endswith("no route from the server"), "and the log says so")
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_B" }); send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step()')
+    n = ev("count()")
+    ex("MP_Signals:onPutBack(5, A); step()")
+    check(ev("count()") == n and ev("MP_World.routeCount") == 0, "nor one the server took away")
+
+    print("== what became of a route is known for each signal")
+    ex("""send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" })
+          send("ROUTE_SET", { trainId = 5, signal = "SIG_E", route = 1, target = "SIG_C" }); step()
+          for _, id in ipairs({ "SIG_A", "SIG_E" }) do
+            for _, a in pairs(MP_Signals.applied) do if a.route.signal == id then a.routeSection.isKilled = true end end; step()
+          end""")
+    check("is gone" in ev("MP_Signals:describeRoute(5, A)") and "is gone" in ev("MP_Signals:describeRoute(5, E)"),
+          "also after the train lost another one: " + ev("MP_Signals:describeRoute(5, A)"))
+
+    print("== on sight")
+    ex("function RouteSection:setForceOnSight(on) self.forceOnSight = on end")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", onSight = 1 }); step()')
+    check(ev("last().forceOnSight") is True, "the stop asks for it: so does the route section")
+    ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B", onSight = 0 }); step()')
+    check(ev("last().forceOnSight") is None and ev("MP_World.routeCount") == 1, "no longer: a new route section without")
+    ex("Signal_AspectType = { Clear = 1, Stop = 2, OnSight = 4, Override = 5 }")
+    check([ev(f"MP_Signals.isForOnSight({{ aspects = {{ X = {{ aspect = {t} }} }} }}, 'X')") for t in (1, 2, 4, 5)] == [False, False, True, True],
+          "an aspect lets a train run on sight by its type, whatever the map calls it")
+
+    print("== a signal back at stop although its route is set and its train not there yet")
+    ex("""route5 = last(); route5.onRouteSetCalled = true; A.currentAspect = "H1"; told = 0
+          A.getShowsStopAspect = function() return A.currentAspect == "H1" end
+          A.onRouteSet = function(s, section) told = told + 1; shownFor5 = section; A.currentAspect = "H2" end; step(1)""")
+    check(ev("told") == 0, "not at once: the game may be about to change it")
+    ex("step(2)")
+    check(ev("told == 1 and shownFor5 == route5 and A.currentAspect == 'H2'") and any("shown again, now H2" in l for l in ev("logs").values()),
+          "shown again, and logged")
+    ex("A.onRouteSet = function() told = told + 1 end; A.currentAspect = 'H1'; step(30)")
+    check(ev("told") == 3, "a signal that insists on stop is left alone after three times")
+    ex("told = 0; route5._hasTrainEntered = true; step(10)")
+    check(ev("told") == 0, "nor once the train has passed it")
+
+    print("== the player waits at a signal at stop: why, for the log")
+    ex("""route5._hasTrainEntered = false
+          ownTrain = { getCurrentSpeed = function() return speed5 end }; speed5 = 0; A.name = "A BO"
+          MP_Takeover = { driving = { trainId = 5, composition = ownTrain } }
+          function g_controlCenter:getNextSignalTriggersForComposition() return {}, { A } end
+          logs = {}; step(9)""")
+    check(ev("#logs") == 0, "not within the first seconds")
+    ex("step(3)")
+    check(ev("#logs") == 1 and "waits at signal A BO (SIG_A): at H1; route from the server" in ev("logs[1]") and "set and shown" in ev("logs[1]"),
+          str(ev("logs[1]")))
+    ex("step(30)")
+    check(ev("#logs") == 1, "once a minute at most")
+    ex("speed5 = 5; step(60)")
+    check(ev("#logs") == 1, "not while it runs")
+    ex("MP_Takeover, g_controlCenter.getNextSignalTriggersForComposition, A.onRouteSet, A.getShowsStopAspect, Signal_AspectType = nil, nil, nil, nil, nil")
+    ex('send("ROUTE_CANCEL", { trainId = 5, signal = "SIG_A" }); step()')
 
     print("== a train's routes are linked one after the other")
     ex('train9 = puppet(9, 100)')

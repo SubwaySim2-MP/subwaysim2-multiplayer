@@ -66,6 +66,8 @@ fn loads_and_queries_the_export() {
     for (aspect, v) in [("Hp1", 70.0), ("Hp2", 40.0), ("Hp3", 25.0), ("Hp4", 25.0)] {
         assert_eq!(rs.interlocking_limit(aspect), Some(Some(v)), "interlocking aspect {aspect}");
     }
+    assert_eq!(rs.on_sight, Some(("Hp4".to_string(), Some(25.0))), "for a train on sight");
+    assert_eq!([&a.routes[0].on_sight, &a.routes[1].on_sight], [&None, &Some(("Hp4".to_string(), Some(15.0)))], "the route that always is");
     assert!(rs.one_block.is_none(), "no self-block answers for a signal without self-block");
 
     // stations and stop points

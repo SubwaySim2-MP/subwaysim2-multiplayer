@@ -767,6 +767,7 @@ def main():
     play(1, 10.0)
     before = reports()[-1]
     signal = g.puppet().x
+    L.execute("MP_Signals = { describeRoute = function() return 'at H1' end, onPutBack = function(_, id, signal) givenAgain = { id = id, signal = signal, x = puppet().x } end }")
     L.execute("sent = {}; puppet().speedLimits[1] = 0; puppet():onPassedStopSignal('S2'); puppet():onPassedStopSignal('S2')")
     check(g.puppet().currentSpeed == 0 and L.eval("table.concat(fades, ',')") == "1" and g.puppet().passedRed == "S2",
           "the train stops, the screen goes dark; the game's own handler runs too")
@@ -778,6 +779,8 @@ def main():
     check(abs(g.puppet().x - (signal - 5)) < 0.1 and g.puppet().located == g.puppet().x and g.puppet().signalsReset is not None
           and L.eval("table.concat(fades, ',')") == "1", "put back 5 m before the signal while it is dark")
     check(L.eval("puppet().speedLimits[1]") == 50, "with the speed limit it had before the signal")
+    check(L.eval("givenAgain.id == 5 and givenAgain.signal == 'S2' and givenAgain.x == puppet().x"), "and gets its route from there again")
+    L.execute("MP_Signals = nil")
     play(1.5)
     check(L.eval("table.concat(fades, ',')") == "1,0" and L.eval("MP_Takeover.putBack") is None
           and L.eval("lastMessage()") == "You passed a red signal. Your train is back in front of it.", "then the screen is back, the player is told")

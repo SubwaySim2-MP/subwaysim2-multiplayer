@@ -187,12 +187,12 @@ local function isMethodName(k)
 		or k:match("^on%u") or k:match("^update%u") or k:match("^can%u")) ~= nil;
 end;
 
---- a RouteSection stand-in: the route's signal speed, no timetable limit, no on-sight
-local function probeSection(speed)
+--- a RouteSection stand-in: the route's signal speed, no timetable limit, on sight or not
+local function probeSection(speed, onSight)
 	local methods = {
 		getSignalSpeedLimit		= function() return speed; end,
 		getTimetableSpeedLimit	= function() return nil; end,
-		getRequiresOnSight		= function() return false; end,
+		getRequiresOnSight		= function() return onSight == true; end,
 	};
 	return setmetatable({ isMPProbe = true }, { __index = function(_, k)
 		return methods[k] or (isMethodName(k) and NOOP or nil);
@@ -209,11 +209,11 @@ local function probeInterlocking(aspectName)
 end;
 
 --- {aspect name, speed limit} the signal shows for a route, or nil if it showed nothing
-local function probeCase(signal, probe, speed, aspectName, freeBlocks)
+local function probeCase(signal, probe, speed, aspectName, freeBlocks, onSight)
 	probe.interlocking = aspectName ~= nil and probeInterlocking(aspectName) or nil;
 	probe.freeBlocks = freeBlocks;
 	probe.shown = nil;
-	pcall(signal.onRouteSet, signal, probeSection(speed));
+	pcall(signal.onRouteSet, signal, probeSection(speed, onSight));
 	if probe.shown == nil then
 		return nil;
 	end;
@@ -232,10 +232,34 @@ local function probeSpeeds(signal, probe, speeds, freeBlocks)
 	return probeCase(signal, probe, nil, nil, freeBlocks), rows;
 end;
 
+--- Does the game run this departing route on sight whatever the train? Its own RouteSection
+--- answers: the route's signals and the markers on it decide (RouteSection.initialize,
+--- getRequiresOnSight). Never registered, so nothing is set or locked.
+---@return boolean onSight, number|nil speed the route's signal speed then
+function MPX_MapExport.isOnSight(route)
+	if RouteSection == nil or route.sourceTrigger == nil or route.targetTrigger == nil then
+		return false;
+	end;
+	local ok, onSight, speed = pcall(function()
+		local section = RouteSection:new(route.sourceTrigger, route.targetTrigger, nil, route.route);
+		if not section:initialize(true) then
+			return false;
+		end;
+		section.useOnSight = section.forceOnSight;		-- as canSetRoute
+		if not section:getRequiresOnSight() then
+			return false;
+		end;
+		return true, section:getSignalSpeedLimit();
+	end);
+	return ok and onSight == true, ok and tonumber(speed) or nil;
+end;
+
 --- the route speeds of a main signal: { free = {aspect, limit} (no route speed),
 --- speeds = { {route speed, aspect, limit}, ... }, interlocking = { aspect = limit },
---- oneBlock = { free, speeds } (self-block signal with one free block, if different) }
-function MPX_MapExport.probeRouteSpeeds(signal, speeds)
+--- oneBlock = { free, speeds } (self-block signal with one free block, if different),
+--- onSight = {aspect, limit} for a train on sight }
+---@param onSightRoutes table|nil route index -> { speed }: gets `shown` = {aspect, limit}
+function MPX_MapExport.probeRouteSpeeds(signal, speeds, onSightRoutes)
 	if type(signal.onRouteSet) ~= "function" or type(signal.showAspect) ~= "function"
 		or type(signal.getSpeedLimit) ~= "function" or type(signal.aspects) ~= "table" then
 		return nil;
@@ -279,6 +303,10 @@ function MPX_MapExport.probeRouteSpeeds(signal, speeds)
 		end;
 		if next(interlocking) ~= nil then
 			result.interlocking = interlocking;
+		end;
+		result.onSight = probeCase(signal, probe, nil, nil, 2, true);
+		for _, route in pairs(onSightRoutes or {}) do
+			route.shown = probeCase(signal, probe, route.speed, nil, 2, true);
 		end;
 		if realFreeBlocks ~= nil and signal.getIsAutoBlockEnabled ~= nil and signal:getIsAutoBlockEnabled() then
 			local free, rows = probeSpeeds(signal, probe, speeds, 1);
@@ -374,8 +402,12 @@ function MPX_MapExport:exportSignals(state)
 		if signal.canTerminateRoute ~= nil then
 			entry.terminatesRoute = try(state, "canTerminateRoute", signal.canTerminateRoute, signal) and true or false;
 		end;
-		local routes = {};
-		for _, route in ipairs(signal.departingRoutes or {}) do
+		local routes, onSightRoutes = {}, {};
+		for i, route in ipairs(signal.departingRoutes or {}) do
+			local onSight, speed = MPX_MapExport.isOnSight(route);
+			if onSight then
+				onSightRoutes[i] = { speed = speed };
+			end;
 			local target = route.targetTrigger and route.targetTrigger.signal;
 			table.insert(routes, {
 				target		= target and tostring(target.persistentId) or nil,
@@ -389,10 +421,13 @@ function MPX_MapExport:exportSignals(state)
 		entry.routes = routes;
 		if #routes > 0 then
 			-- no yield while the signal and the control center are patched
-			local ok, probed, err = MPX_Job.atomic(MPX_MapExport.probeRouteSpeeds, signal, speeds);
+			local ok, probed, err = MPX_Job.atomic(MPX_MapExport.probeRouteSpeeds, signal, speeds, onSightRoutes);
 			if ok and probed ~= nil then
 				entry.routeSpeeds = probed;
 				state.probed = state.probed + 1;
+				for i, route in pairs(onSightRoutes) do
+					routes[i].onSight = route.shown;
+				end;
 			elseif not ok or err ~= nil then
 				state.probeFailed = state.probeFailed + 1;
 				if state.probeFailed <= 10 then

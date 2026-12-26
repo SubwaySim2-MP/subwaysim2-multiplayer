@@ -97,7 +97,7 @@ const SECTIONS_AHEAD: usize = 10; // a trip plans the way to one more stop while
 const PLAYER_LEFT: f64 = 15.0; // m behind the stop point a player's train has left the stop, whatever the timetable
 const PLAYER_PASSED: f64 = 60.0; // m behind the stop point a player's train that moves on has passed the stop
 const PLAYER_BACK: f64 = 3.0; // m: a player's train this far behind its front here has moved back
-const PLAYER_BACK_SIGNAL: f64 = 0.2; // m: already this far, when that is back before a signal it has no route from
+const PLAYER_BACK_SIGNAL: f64 = 0.2; // m: already this far, when that is back before a signal
 const PLAYER_BACK_MAX: f64 = 50.0; // m: the furthest it can (the client puts it back 5 m before a red signal it passed)
 const PLAYER_BACK_SPEED: f64 = 3.0; // m/s: and no faster
 pub const IDLE_TAKEOVER: f64 = 180.0; // s (real time) a player's train may stand although it may go (idle_takeover)
@@ -228,6 +228,8 @@ pub struct RouteEntry {
     pub clear_at: f64,
     /// km/h: timetable speed limit of the stop the route leads to
     pub tt: Option<f64>,
+    /// the stop asks for on sight, and the signal has an aspect for it
+    pub on_sight: bool,
     /// km/h the signal shows, None: no limit
     pub speed: Option<f64>,
     /// self-block signal: (speed with free blocks, speed with one free block)
@@ -898,6 +900,7 @@ impl Traffic {
             .with("target", &e.target)
             .with("speed", e.tt.map(|v| round_half_even(v) as i64).unwrap_or(0))
             .with("aspectRoute", e.aspect.as_ref().map(|c| c.route.as_str()).unwrap_or(""))
+            .with("onSight", e.on_sight as i64)
     }
 
     fn notify_stop(&mut self, train: &Train) {
@@ -2491,6 +2494,18 @@ impl Traffic {
         limit.filter(|v| *v > 0.0 && *v < 999.0)
     }
 
+    /// Is the route of the signal at route distance s on sight because of the stop it leads to
+    /// (Timetable::on_sight)? A signal of an interlocking has its aspect from
+    /// there (one for on sight, where the map wants that); one without an aspect for it would
+    /// hold the train for good.
+    fn on_sight(&self, train: &Train, s: f64, sig: usize) -> bool {
+        if self.signal_speeds.in_interlocking(&self.map.signals[sig]) || SignalSpeeds::on_sight_limit(&self.map.signals[sig]).is_none() {
+            return false;
+        }
+        let points = train.stop_points();
+        points.iter().find(|p| p.s > s).or(points.last()).is_some_and(|stop| train.chain[stop.key.trip].on_sight(stop.key.real))
+    }
+
     /// The stop a train makes after another one, also of its next trip.
     fn key_after(train: &Train, key: StopKey) -> Option<StopKey> {
         let trip = &train.chain[key.trip];
@@ -2558,6 +2573,7 @@ impl Traffic {
                     segment: seg,
                     clear_at: self.shown_at(train, sig),
                     tt: self.timetable_limit(train, sd),
+                    on_sight: self.on_sight(train, sd, sig),
                     speed: None,
                     self_block: None,
                     aspect: self.choose_aspect(train, sig, index, odo, s_to, &train.recent_signals),
@@ -2667,7 +2683,7 @@ impl Traffic {
     fn route_speed(&mut self, entry: &mut RouteEntry, sig: usize, path: &[usize]) {
         let map = self.map.clone();
         let aspect = entry.aspect.as_ref().and_then(|c| c.aspect.as_deref());
-        let (mut speed, mut one) = self.signal_speeds.speeds(&map.signals[sig], entry.route, path, aspect);
+        let (mut speed, mut one) = self.signal_speeds.speeds(&map.signals[sig], entry.route, path, aspect, entry.on_sight);
         if let Some(tt) = entry.tt {
             // the stop's timetable speed limit (RouteSection.getTimetableSpeedLimit): the
             // signal shows at most that much (MainSignal.getSpeedLimit)
@@ -3781,6 +3797,7 @@ impl Traffic {
                 route: index,
                 target: map.signals[si].routes[index - 1].target.clone().unwrap_or_default(),
                 tt: self.timetable_limit(train, e.odo - train.odo),
+                on_sight: self.on_sight(train, e.odo - train.odo, si),
                 clear_at: self.chained_clear_at(train), // a new route section on the clients
                 ..e
             };
@@ -3908,29 +3925,25 @@ impl Traffic {
         None
     }
 
-    /// The first signal within d metres ahead of the train that it holds no route from. After
-    /// moving back that is one it stood past, e.g. since it changed ends there: its way on
-    /// starts at this signal again.
-    fn signal_without_route(&self, train: &Train, d: f64) -> Option<f64> {
+    /// The first signal within d metres ahead of the train. After moving back by d that is the
+    /// one it stood past: its way on starts at this signal again. Also if it had a route from
+    /// there: the signal went back to stop when the train passed it, and only shows a new one.
+    fn first_signal_within(&self, train: &Train, d: f64) -> Option<f64> {
         let mut s = -train.front.1;
         for &seg in &train.route {
             if s > d {
                 break;
             }
-            for &(at, sig) in self.route_signals.get(&seg).map_or(&[][..], |v| v.as_slice()) {
-                let (sd, odo) = (s + at, train.odo + s + at);
-                let id = &self.map.signals[sig].id;
-                if sd > 0.0 && sd <= d && !train.signal_routes.iter().any(|e| e.signal == *id && (e.odo - odo).abs() < 1.0) {
-                    return Some(sd);
-                }
+            let signals = self.route_signals.get(&seg).map_or(&[][..], |v| v.as_slice());
+            if let Some(sd) = signals.iter().map(|x| s + x.0).filter(|&sd| sd > 0.0 && sd <= d).reduce(f64::min) {
+                return Some(sd);
             }
             s += self.router.length(seg);
         }
         None
     }
 
-    /// Does moving back by d metres, less than PLAYER_BACK, take the train back before a
-    /// signal it needs a route from?
+    /// Does moving back by d metres, less than PLAYER_BACK, take the train back before a signal?
     fn back_before_signal(&self, train: &Train, d: f64) -> bool {
         if d < PLAYER_BACK_SIGNAL {
             return false;
@@ -3943,12 +3956,8 @@ impl Traffic {
             at -= 1;
             let seg = train.trail[at];
             let lo = (hi - left).max(0.0);
-            for &(x, sig) in self.route_signals.get(&seg).map_or(&[][..], |v| v.as_slice()) {
-                let odo = train.odo - (d - left) - (hi - x);
-                let id = &self.map.signals[sig].id;
-                if lo < x && x <= hi && !train.signal_routes.iter().any(|e| e.signal == *id && (e.odo - odo).abs() < 1.0) {
-                    return true;
-                }
+            if self.route_signals.get(&seg).is_some_and(|v| v.iter().any(|&(x, _)| lo < x && x <= hi)) {
+                return true;
             }
             left -= hi - lo;
             if at > 0 {
@@ -3977,9 +3986,10 @@ impl Traffic {
             *t += moved;
         }
         let passed = train.passed_end.take().filter(|&end| end > train.odo);
-        let end = passed.into_iter().chain(self.signal_without_route(train, moved).map(|s| train.odo + s)).reduce(f64::min);
+        let end = passed.into_iter().chain(self.first_signal_within(train, moved).map(|s| train.odo + s)).reduce(f64::min);
         if let Some(end) = end {
-            // before the signal again: whatever it got behind it is void
+            // before the signal again: whatever it got from there on is void, and is given (and
+            // sent) again once the way is free
             self.cancel_routes(train, &mut |_, e| e.odo < end - 0.5);
             train.reserved.retain(|p| p.3 <= end + 0.01);
             train.locks.retain(|l| l.1 <= end + 0.01);
@@ -5241,7 +5251,6 @@ mod tests {
             t.driver = Some(n as u16 + 1);
             let ds = signal + 0.6 - t.odo;
             tr.advance(&mut t, ds);
-            assert!(!tr.back_before_signal(&t, 1.0), "train {id}: it has a route from the signal");
             // as after changing ends here: no route, and the authority given without one
             tr.cancel_all_routes(&mut t);
             t.signal_routes.clear();
@@ -5276,6 +5285,128 @@ mod tests {
         }
         println!("{} trains, {routed} with a new route", found.len());
         assert!(found.len() >= 5 && routed * 2 > found.len(), "{routed} of {}", found.len());
+    }
+
+    /// The same with a route: the train used it up when it passed the signal (its client may have
+    /// shown stop there all the same), so it is cancelled and sent again. On any map.
+    #[test]
+    fn trains_put_back_get_their_route_again() {
+        for name in ["Berlin", "Hamburg"] {
+            let Some(mut tr) = city(name, 14.5 * 60.0) else {
+                println!("SKIP: no {name} data");
+                continue;
+            };
+            let step = |tr: &mut Traffic| {
+                tr.clock.advance(0.2);
+                tr.update(0.2);
+            };
+            for _ in 0..600 {
+                step(&mut tr);
+            }
+            let found: Vec<(u16, String, f64)> = tr
+                .trains
+                .values()
+                .filter(|t| t.state == State::Running && t.target.is_some_and(|x| x > 150.0))
+                .filter_map(|t| t.signal_routes.iter().find(|e| e.odo > t.odo + 1.0 && t.eoa > e.odo + 1.0).map(|e| (t.id, e.signal.clone(), e.odo)))
+                .collect();
+            let mut again = 0;
+            for (n, (id, signal, odo)) in found.iter().enumerate() {
+                let (id, back) = (*id, if n % 2 == 0 { 1.0 } else { 5.0 }); // m: less and more than PLAYER_BACK
+                let mut t = tr.trains.remove(&id).unwrap();
+                t.driver = Some(n as u16 + 1);
+                let ds = odo + 0.6 - t.odo;
+                tr.advance(&mut t, ds);
+                let player = t.driver.unwrap();
+                let (mut left, mut place) = (back, t.front);
+                for &(seg, lo, hi) in &tr.router.tail_of(t.front, &t.trail, t.length) {
+                    if left <= hi - lo {
+                        place = (seg, hi - left);
+                        break;
+                    }
+                    left -= hi - lo;
+                }
+                tr.trains.insert(id, t);
+                tr.events.clear();
+                tr.player_report(id, player, place.0, place.1, 0.0, false);
+                let mut told = Vec::new();
+                for _ in 0..600 {
+                    step(&mut tr);
+                    for (kind, d) in std::mem::take(&mut tr.events) {
+                        if d.int("trainId") as u16 == id && (kind == msg::ROUTE_SET || kind == msg::ROUTE_CANCEL) && d.str("signal") == signal {
+                            told.push(kind);
+                        }
+                    }
+                    if told.contains(&msg::ROUTE_SET) {
+                        break;
+                    }
+                    tr.player_report(id, player, place.0, place.1, 0.0, false);
+                }
+                assert_eq!(told.first(), Some(&msg::ROUTE_CANCEL), "{name}, train {id}: the used route is taken away");
+                again += told.contains(&msg::ROUTE_SET) as usize;
+            }
+            println!("{name}: {} trains, {again} with the route again", found.len());
+            assert!(found.len() >= 5 && again * 4 >= found.len() * 3, "{name}: {again} of {}", found.len());
+        }
+    }
+
+    /// Routes to a stop with forceOnSight are on sight where the signal has an aspect for that,
+    /// with this aspect's speed.
+    #[test]
+    fn stops_that_ask_for_on_sight() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
+        let (Some(map), Some(data)) = (crate::maps::find_export("Hamburg", &dir), crate::maps::find_data("Hamburg", &dir)) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        let (mut map, mut data) = (MapData::load(&map).unwrap(), GameData::load(&data).unwrap());
+        // the signals' answers as a new export has them: half of them stay at stop
+        for (i, s) in map.signals.iter_mut().enumerate() {
+            if let Some(p) = s.route_speeds.as_mut() {
+                p.on_sight = Some(if i % 2 == 0 { ("H4".into(), Some(20.0)) } else { ("H1".into(), Some(0.0)) });
+            }
+        }
+        // none of its regular trips has such a stop: every fourth one gets some
+        for t in data.timetables.values_mut().filter(|t| t.id % 4 == 0) {
+            for s in Arc::make_mut(t).stops.iter_mut().skip(2).step_by(2) {
+                s.force_on_sight = true;
+            }
+        }
+        let off_map = data.mark_off_map(&map);
+        let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), 12.0 * 60.0, 1.0);
+        let mut tr = Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map);
+        let (mut forced, mut plain, mut stop) = (0, 0, 0);
+        for _ in 0..(10 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            for (kind, d) in std::mem::take(&mut tr.events) {
+                if kind != msg::ROUTE_SET {
+                    continue;
+                }
+                let Some(t) = tr.trains.get(&(d.int("trainId") as u16)) else { continue };
+                let Some(e) = t.signal_routes.iter().find(|e| e.signal == d.str("signal")) else { continue };
+                let points = t.stop_points();
+                let Some(p) = points.iter().find(|p| p.s > e.odo - t.odo).or(points.last()) else { continue };
+                let asks = t.stop_at(p.key).force_on_sight;
+                let clears = tr.map.signal_index[&e.signal] % 2 == 0;
+                assert_eq!(d.int("onSight") == 1, asks && clears, "train {} at {}", t.id, e.signal);
+                if asks && clears {
+                    assert_eq!(e.speed, Some(e.tt.unwrap_or(20.0).min(20.0)));
+                    forced += 1;
+                } else if asks {
+                    stop += 1;
+                } else {
+                    plain += 1;
+                }
+            }
+        }
+        println!("{forced} routes on sight, {stop} at signals that would stay at stop, {plain} others");
+        assert!(forced > 20 && stop > 20 && plain > 100);
+
+        // shuntingMode counts from its stop on, until a stop ends it
+        let mut trip = tr.data.timetables.values().find(|t| t.real.len() > 4 && t.stops.iter().all(|s| !s.force_on_sight)).unwrap().as_ref().clone();
+        let real = trip.real.clone();
+        (trip.stops[real[1]].shunting_mode, trip.stops[real[3]].shunting_mode) = (Some(true), Some(false));
+        assert_eq!([0, 1, 2, 3, 4].map(|i| trip.on_sight(i)), [false, true, true, false, false]);
     }
 
     fn drive_as_the_game(mut tr: Traffic, minutes: usize) -> [usize; 5] {

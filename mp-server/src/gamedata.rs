@@ -83,6 +83,10 @@ pub struct Stop {
     pub departure: f64,
     pub arrival: Option<f64>,
     pub speed_limit: Option<f64>,
+    /// the routes here are on sight (forceOnSight)
+    pub force_on_sight: bool,
+    /// from this stop's routes on the trip is shunting (on sight too), or no longer
+    pub shunting_mode: Option<bool>,
     pub open_doors: bool,
     /// false: the train passes (unless it turns around here)
     pub stop_at_station: bool,
@@ -121,6 +125,8 @@ impl Stop {
             departure: as_f64(obj_get(v, "departure")).unwrap_or(0.0),
             arrival: as_f64(obj_get(v, "arrival")),
             speed_limit: as_f64(obj_get(v, "speedLimit")),
+            force_on_sight: truthy(obj_get(v, "forceOnSight")),
+            shunting_mode: obj_get(v, "shuntingMode").and_then(|b| b.as_bool()),
             open_doors: obj_get(v, "openDoors").map(|b| truthy(Some(b))).unwrap_or(true),
             stop_at_station: obj_get(v, "stopAtStation").map(|b| truthy(Some(b))).unwrap_or(true),
             pass_by_speed: as_f64(obj_get(v, "passBySpeed")).unwrap_or(DEFAULT_PASS_BY_SPEED),
@@ -266,6 +272,13 @@ impl Timetable {
 
     pub fn real_stop(&self, i: usize) -> &Stop {
         &self.stops[self.real[i]]
+    }
+
+    /// Are the routes to a stop on the map on sight: forceOnSight, or the trip is shunting since
+    /// this stop or an earlier one (ControlCenterTrip.executeCurrentCommand, addRouteSection)?
+    pub fn on_sight(&self, i: usize) -> bool {
+        let i = self.real[i];
+        self.stops[i].force_on_sight || self.stops[..=i].iter().rev().find_map(|s| s.shunting_mode) == Some(true)
     }
 
     /// Time of a stop on the map (index into `real`).

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 21;
+pub const PROTOCOL_VERSION: u16 = 22;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -252,7 +252,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         ],
         msg::TRAIN_DEPART => &[("trainId", U16), ("load", U8)],
         // speed: timetable speed limit of the stop the route leads to (km/h, 0 none; v9)
-        msg::ROUTE_SET => &[("trainId", U16), ("signal", Str), ("route", U8), ("target", Str), ("speed", U16), ("aspectRoute", Str)],
+        // onSight: 1 if that stop asks for on sight (v22)
+        msg::ROUTE_SET => &[("trainId", U16), ("signal", Str), ("route", U8), ("target", Str), ("speed", U16), ("aspectRoute", Str), ("onSight", U8)],
         msg::ROUTE_CANCEL => &[("trainId", U16), ("signal", Str)],
         msg::TRAIN_PLATFORM => &[("trainId", U16), ("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("platform", Str)],
         msg::TAKEOVER_REQUEST => &[("trainId", U16)],

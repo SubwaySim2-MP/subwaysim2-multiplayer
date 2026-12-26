@@ -89,7 +89,13 @@ pub struct Route {
     pub priority: f64,
     pub shunting: bool,
     pub target_distance: Option<f64>,
+    /// the game runs this route on sight whatever the train (RouteSection.getRequiresOnSight):
+    /// (aspect, limit) its signal shows for it
+    pub on_sight: Option<Shown>,
 }
+
+/// An aspect and its speed limit (0: the signal stays at stop).
+pub type Shown = (String, Option<f64>);
 
 /// What a probed signal shows for a route (MPX_MapExport.probeRouteSpeeds).
 #[derive(Debug, Clone, Default)]
@@ -102,15 +108,19 @@ pub struct RouteSpeeds {
     pub interlocking: Vec<(String, Option<f64>)>,
     /// the same for a self-block signal with only one free block, where that differs
     pub one_block: Option<Box<RouteSpeeds>>,
+    /// what it shows for a train on sight (exports since 2026-12-26)
+    pub on_sight: Option<Shown>,
+}
+
+fn parse_shown(v: Option<&Value>) -> Option<Shown> {
+    let a = v?.as_array()?;
+    Some((as_str(a.first()).unwrap_or("").to_string(), as_f64(a.get(1))))
 }
 
 impl RouteSpeeds {
     fn parse(v: &Value) -> Option<RouteSpeeds> {
         let o = v.as_object()?;
-        let free = o.get("free").and_then(|f| {
-            let a = f.as_array()?;
-            Some((as_str(a.first()).unwrap_or("").to_string(), as_f64(a.get(1))))
-        });
+        let free = parse_shown(o.get("free"));
         let speeds = arr(o.get("speeds"))
             .iter()
             .filter_map(|r| {
@@ -127,7 +137,7 @@ impl RouteSpeeds {
             .map(|m| m.iter().map(|(k, v)| (k.clone(), as_f64(Some(v)))).collect())
             .unwrap_or_default();
         let one_block = o.get("oneBlock").and_then(RouteSpeeds::parse).map(Box::new);
-        Some(RouteSpeeds { free, speeds, interlocking, one_block })
+        Some(RouteSpeeds { free, speeds, interlocking, one_block, on_sight: parse_shown(o.get("onSight")) })
     }
 
     pub fn interlocking_limit(&self, aspect: &str) -> Option<Option<f64>> {
@@ -326,6 +336,7 @@ impl MapData {
                     priority: as_f64(obj_get(r, "priority")).unwrap_or(0.0),
                     shunting: obj_get(r, "shunting").and_then(|b| b.as_bool()).unwrap_or(false),
                     target_distance: as_f64(obj_get(r, "targetDistance")),
+                    on_sight: parse_shown(obj_get(r, "onSight")),
                 })
                 .collect();
             let aspects = obj_get(s, "aspects").and_then(|a| a.as_object()).map(|m| {

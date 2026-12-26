@@ -42,6 +42,19 @@ function MP_World:removeRoute(key)
 	end;
 end;
 
+--- Wants a route again, as if the server had just sent it (MP_Signals:onPutBack).
+function MP_World:renewRoute(route)
+	local new = {};
+	for k, v in pairs(route) do
+		new[k] = v;
+	end;
+	self:removeRoute(route.key);
+	self.routeSeq = (self.routeSeq or 0) + 1;
+	new.seq, new.receivedAt = self.routeSeq, MP_Net.now();
+	self.routes[route.key] = new;
+	self.routeCount = self.routeCount + 1;
+end;
+
 --- Current world time, extrapolated from the last WORLD_CLOCK.
 ---@return number|nil day days since 1970-01-01
 ---@return number|nil minute minute of the day (fractional)
@@ -211,7 +224,8 @@ function MP_World:onReliableMessage(msgType, data)
 	elseif msgType == MP_Msg.ROUTE_SET then
 		local key = routeKey(data.trainId, data.signal);
 		local known = self.routes[key];
-		if known ~= nil and known.route == data.route and known.target == data.target then
+		local onSight = data.onSight == 1;
+		if known ~= nil and known.route == data.route and known.target == data.target and known.onSight == onSight then
 			known.aspectRoute = data.aspectRoute;		-- the same route, the signal shows more now (MP_Signals)
 			return true;
 		end;
@@ -220,7 +234,8 @@ function MP_World:onReliableMessage(msgType, data)
 		end;
 		self.routeSeq = (self.routeSeq or 0) + 1;
 		self.routes[key] = { key = key, trainId = data.trainId, signal = data.signal, route = data.route, target = data.target,
-							 speed = (data.speed or 0) > 0 and data.speed or nil, aspectRoute = data.aspectRoute, receivedAt = MP_Net.now(), seq = self.routeSeq };
+							 speed = (data.speed or 0) > 0 and data.speed or nil, aspectRoute = data.aspectRoute, onSight = onSight,
+							 receivedAt = MP_Net.now(), seq = self.routeSeq };
 		return true;
 
 	elseif msgType == MP_Msg.TRAIN_CONTROL then

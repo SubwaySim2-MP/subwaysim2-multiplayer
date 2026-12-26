@@ -166,7 +166,7 @@ local function standsAt(composition, stop)
 		local segment, distance = composition:getTrainFront(false, true);
 		local aim, aimDistance = CCUtils.getPlatformAimSegment(stop, composition:getLength());
 		local connected, length = RailwaySystem.getDistanceBetweenSegments(segment, distance, aim, aimDistance, 20);
-		if not connected or length == nil then
+		if not connected or length == nil or length > SIDING_RANGE then		-- (a ring line: all the way round)
 			connected, length = RailwaySystem.getDistanceBetweenSegments(aim, aimDistance, segment, distance, 20);
 		end;
 		return connected and length or nil;

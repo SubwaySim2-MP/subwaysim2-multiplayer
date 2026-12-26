@@ -373,6 +373,13 @@ def main():
     ex("there = true; scenario.currentTask = scenario.tasks.tasks[4]; nextTask()")
     ex("actions.UI_Select.run(); nextTask()")
     check(ev("scenario.currentTask.name") == "turn", "in the siding: the change of ends next")
+    ex("""CCUtils = { getPlatformAimSegment = function() return 53, 10 end }
+      search = RailwaySystem.getDistanceBetweenSegments      -- 1 m past the stop point, on a ring line of 17 km
+      RailwaySystem.getDistanceBetweenSegments = function(from) return true, from == 1 and 16999 or 1 end
+      scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)
+      there = false; scenario.currentTask = scenario.tasks.tasks[4]; nextTask(); actions.UI_Select.run(); nextTask()
+      RailwaySystem.getDistanceBetweenSegments, CCUtils = search, nil""")
+    check(ev("scenario.currentTask.name") == "turn", "1 m past the stop point on a ring line: still in the siding")
     ex("""scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)
       there = false; scenario.currentTask = scenario.tasks.tasks[4]; nextTask(); actions.UI_Select.run(); nextTask()""")
     check(ev("scenario.currentTask.name") == "back run", "shown only at the next platform: no change of ends any more")

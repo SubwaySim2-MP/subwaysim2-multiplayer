@@ -137,6 +137,10 @@ end
 function FakeMain:updateRouteIndicators(rs) self.indicator = rs:getTargetSignal() or "none" end
 function FakeMain:onRouteSet(rs)
   local speed = rs:getSignalSpeedLimit()
+  if rs:getRequiresOnSight() then
+    self:showAspect(self.noOnSight and "Hp0" or "Hp4", speed)
+    return
+  end
   local il = g_controlCenter:getInterlocking()
   local ilAspect = il ~= nil and il:hasRoutes(self) and il:getAspectForSection(rs) or nil
   if ilAspect ~= nil and self.aspects[ilAspect] ~= nil then
@@ -175,6 +179,17 @@ sigA.departingRoutes = {
   { targetTrigger = { signal = sigC, distance = 45 }, route = { 1, 2 }, routeLength = 135, routePriority = 1, isShunting = false },
   { targetTrigger = { signal = sigD, distance = 70 }, route = { 1, 3 }, routeLength = 160, routePriority = 2, isShunting = true },
 }
+for _, route in ipairs(sigA.departingRoutes) do route.sourceTrigger = { signal = sigA } end
+-- the game's route section: the route to D is on sight, with 15 km/h then
+RouteSection = {}
+RouteSection.__index = RouteSection
+function RouteSection:new(source, target, composition, path)
+  return setmetatable({ sourceTrigger = source, targetTrigger = target, path = path, forceOnSight = false }, RouteSection)
+end
+function RouteSection:initialize() self.forceOnSight = self.targetTrigger.signal == sigD; return self.path ~= nil end
+function RouteSection:register() error("the export must not register a route") end
+function RouteSection:getRequiresOnSight() return self.useOnSight end
+function RouteSection:getSignalSpeedLimit() return self.useOnSight and 15 or nil end
 signalsRegistered = false
 ControlCenterClass = { getInterlocking = function() return "the real interlocking" end }
 g_controlCenter = setmetatable({
@@ -297,6 +312,8 @@ def main():
     check(rows.get(25) == ("Hp3", 25) and rows.get(30) == ("Hp2", 30) and rows.get(40) == ("Hp2", 40)
           and rows.get(45) == ("Hp1", 45), "by route speed: aspect and the speed passed on")
     check(rs.get("interlocking") == {"Hp1": 70, "Hp2": 40, "Hp3": 25, "Hp4": 25}, f"interlocking aspects {rs.get('interlocking')}")
+    check(rs.get("onSight") == ["Hp4", 25], f"on sight: Hp4 25 ({rs.get('onSight')})")
+    check([r.get("onSight") for r in a["routes"]] == [None, ["Hp4", 15]], "the route the game runs on sight, with what the signal shows for it")
     check("oneBlock" not in rs, "no self-block answers for a signal without self-block")
     sig_a = g.sigA_ref
     check(sig_a.currentAspect == "Hp0" and sig_a.getSpeedLimit(sig_a) == 0, "the signal shows its old aspect again")
@@ -309,6 +326,9 @@ def main():
     check(list(res.free.values()) == ["Hp1", 70] and list(res.oneBlock.free.values()) == ["Hp2", 40],
           "self-block signal: Hp1 with free blocks, Hp2 with one free block")
     check(auto.currentAspect == "Hp0" and lua.eval("rawget(g_controlCenter, 'getInterlocking') == nil"), "self-block signal restored")
+    stays = lua.eval("newMain({ name = 'NoOnSight' }, { noOnSight = true })")
+    res = export.probeRouteSpeeds(stays, lua.eval("{ 30 }"))
+    check(list(res.onSight.values()) == ["Hp0", 0], "a signal that stays at stop on sight says so")
     plain = lua.eval("{ name = 'NoScript', aspects = {}, showAspect = function() end, getSpeedLimit = function() return 0 end }")
     check(export.probeRouteSpeeds(plain, lua.eval("{ 30 }")) is None, "a signal without onRouteSet is not probed")
     broken = lua.eval("newMain({ name = 'Broken' }, { onRouteSet = function() error('boom') end })")

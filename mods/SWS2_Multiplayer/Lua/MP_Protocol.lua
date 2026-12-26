@@ -94,7 +94,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.TRAIN_DEPART]	= { {"trainId", "u16"}, {"load", "u8"} },
 	-- speed: timetable speed limit of the stop the route leads to (km/h, 0 none)
 	[MP_Msg.ROUTE_SET]		= { {"trainId", "u16"}, {"signal", "str"}, {"route", "u8"}, {"target", "str"}, {"speed", "u16"},
-								{"aspectRoute", "str"} },	-- the interlocking route the signal takes its aspect from ("": none)
+								{"aspectRoute", "str"},		-- the interlocking route the signal takes its aspect from ("": none)
+								{"onSight", "u8"} },		-- 1: that stop asks for on sight
 	[MP_Msg.ROUTE_CANCEL]	= { {"trainId", "u16"}, {"signal", "str"} },
 	[MP_Msg.TRAIN_PLATFORM]	= { {"trainId", "u16"}, {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"platform", "str"} },
 	[MP_Msg.TAKEOVER_REQUEST]	= { {"trainId", "u16"} },

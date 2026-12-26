@@ -26,8 +26,11 @@
 --     what the same trip has locked; these routes have no trip, so their own locks would
 --     hold the signal at its lowest aspect (Hp4, Hp2). See installOwnLocks
 -- ROUTE_CANCEL (the server's train took another path) and TRAIN_REMOVE take routes away
--- again. A route that cannot be set locally within a minute, or whose train already
--- passed the signal, is given up.
+-- again. A route whose train already passed the signal is given up, and one that isn't
+-- set or used for a while if its train isn't on the way to the signal (any more). As long
+-- as it is, the route stays: the server sends it only once.
+-- A player's train that is put back before a signal gets its routes from there again
+-- (onPutBack): the signal went back to stop when the train passed it.
 --
 --
 -- Author:	divadsn
@@ -41,11 +44,23 @@ local MANAGE_INTERVAL	= 0.25;		-- s between checks
 local SET_GIVE_UP		= 60.0;		-- s a route may wait to be set locally (its path still occupied)
 local ENTER_GIVE_UP		= 300.0;	-- s a set route may wait for its train
 local PASSED_HOPS		= 8;		-- segments to search for a puppet that already passed the signal
+local OVERRUN			= 50;		-- m: up to here past a signal a train still gets its route (InterlockingManager.APPROACH_OVERRUN_TOLERANCE)
+local PASSED_RANGE		= 1000;		-- m: ... and this close behind it. The game's search may not keep to the segments: on a
+									-- ring line it goes all the way round, to a train that is still before the signal
+local COMING_HOPS		= 50;		-- segments a train on the way to a signal may be away from it
+local COMING_RANGE		= 5000;		-- m: ... and at most this far (once past it, a ring line leads there again)
+local DROPPED_KEEP		= 600.0;	-- s a route the train lost is remembered
+local STOP_AGAIN		= 2.0;		-- s a signal may show stop although its route is shown and its train not there yet
+local MAX_SHOW_AGAIN	= 3;		-- times it is told to show the route then
+local WAIT_RANGE		= 100;		-- m: the driver stands this close to a signal at stop ...
+local WAIT_LOG			= 10.0;		-- ... for this many s: the state of its route goes to the log
+local WAIT_LOG_AGAIN	= 60.0;		-- s until the next time
 local SLOW_SET			= 5.0;		-- s: a route not set this long after its turn came (the train's previous one is set) is logged once with the reason
 
 MP_Signals.applied	= MP_Signals.applied or {};		-- route key -> { routeSection, route, appliedAt, signal }
 MP_Signals.stats	= MP_Signals.stats or { set = 0, released = 0, cancelled = 0, failed = 0, gaveUp = 0, passedFirst = 0 };
 MP_Signals.warned	= MP_Signals.warned or {};
+MP_Signals.dropped	= MP_Signals.dropped or {};		-- trainId -> signal id -> { route, why, at }: the routes it lost
 MP_Signals.passed	= MP_Signals.passed or {};		-- trainId -> the signal its puppet passed last, with the aspect it showed (for the log)
 
 local function now()
@@ -111,6 +126,19 @@ function MP_Signals.compositionOf(trainId)
 		return nil, nil;
 	end;
 	return puppet.composition, puppet.controller;
+end;
+
+--- Does this aspect of a signal let a train run on sight? By its type, as each map names its
+--- aspects itself (Hp4: the game's own signals ask for that name).
+function MP_Signals.isForOnSight(signal, name)
+	local aspect = signal ~= nil and signal.aspects ~= nil and signal.aspects[name] or nil;
+	return name == "Hp4" or aspect ~= nil and Signal_AspectType ~= nil
+		and (aspect.aspect == Signal_AspectType.OnSight or aspect.aspect == Signal_AspectType.Override);
+end;
+
+--- Does this client drive the train itself?
+local function isOwn(trainId)
+	return MP_Takeover ~= nil and MP_Takeover.isDriving ~= nil and MP_Takeover.isDriving(trainId);
 end;
 
 ---------------------------------------------------------------------------------------
@@ -198,8 +226,9 @@ function MP_Signals.installOwnLocks(controlCenter)
 						MP_Signals.compareChoice(routeSection, route, function()
 							return getAspectForSection(manager, routeSection);
 						end);
-						if route.aspect ~= "Hp4" and routeSection.getRequiresOnSight ~= nil and routeSection:getRequiresOnSight() then
-							break;		-- the signal would stay at stop: only Hp4 lets a train run on sight
+						if routeSection.getRequiresOnSight ~= nil and routeSection:getRequiresOnSight()
+								and not MP_Signals.isForOnSight(routeSection.sourceTrigger.signal, route.aspect) then
+							break;		-- the signal would stay at stop: this aspect lets no train run on sight
 						end;
 						return route.aspect, route;
 					end;
@@ -315,6 +344,9 @@ function MP_Signals:apply(wanted)
 		-- the timetable speed limit of the stop the route leads to, as ControlCenterTrip sets
 		-- it for the game's trains: the signal shows it (getSpeedLimit) and passes it on
 		routeSection:setTimetableSpeedLimit(wanted.speed);
+	end;
+	if wanted.onSight and routeSection.setForceOnSight ~= nil then
+		routeSection:setForceOnSight(true);		-- the stop asks for it, as ControlCenterTrip does
 	end;
 	if not routeSection:initialize(true) then
 		return nil, "route section could not be initialized";
@@ -485,16 +517,215 @@ function MP_Signals:onPuppetGone(trainId)
 	end;
 end;
 
---- Has the train's puppet already driven past the signal (the route came too late)?
-function MP_Signals.hasPassed(applied)
+--- Where the front of a train and the signal are: segment, distance, the signal's trigger; nil
+--- without a puppet.
+local function frontAndSignal(applied)
 	local composition, controller = MP_Signals.compositionOf(applied.route.trainId);
 	local trigger = applied.signal ~= nil and applied.signal.triggerVisual or nil;
 	if composition == nil or controller == nil or trigger == nil then
+		return nil;
+	end;
+	local direction = controller.direction or 1;
+	if isOwn(applied.route.trainId) and composition.getActiveDirection ~= nil then
+		direction = composition:getActiveDirection() == -1 and -1 or 1;		-- its driver may have changed ends
+	end;
+	local segment, distance = controller:getLeadingEnd(direction);
+	return segment, distance, trigger;
+end;
+
+--- Metres along the track from one place to another, nil if there is no way or a longer one.
+local function metresTo(segment, distance, toSegment, toDistance, hops, range)
+	local connected, length = RailwaySystem.getDistanceBetweenSegments(segment, distance, toSegment, toDistance, hops);
+	return connected == true and length ~= nil and length <= range and length or nil;
+end;
+
+--- Metres the front of the train's puppet is before the signal (negative: past it), nil if it is
+--- neither. On a ring line it is both: the shorter way counts.
+local function metresBefore(applied)
+	local segment, distance, trigger = frontAndSignal(applied);
+	if segment == nil then
+		return nil;
+	end;
+	local behind = metresTo(trigger.segmentId, trigger.distance, segment, distance, PASSED_HOPS, PASSED_RANGE);
+	local before = metresTo(segment, distance, trigger.segmentId, trigger.distance, COMING_HOPS, COMING_RANGE);
+	if behind ~= nil and behind > 0 and (before == nil or before < 0 or behind < before) then
+		return -behind;
+	end;
+	return before;
+end;
+
+--- Has the train's puppet already driven past the signal (the route came too late)? As in the
+--- game it still gets its route up to OVERRUN past it (InterlockingManager.allowsClearance).
+function MP_Signals.hasPassed(applied)
+	local metres = metresBefore(applied);
+	return metres ~= nil and metres <= -OVERRUN;
+end;
+
+--- Is the train still on its way to the signal, or does it stand before it (or just past it)?
+function MP_Signals.isComing(applied)
+	if frontAndSignal(applied) == nil then
 		return false;
 	end;
-	local segment, distance = controller:getLeadingEnd(controller.direction or 1);
-	local connected, length = RailwaySystem.getDistanceBetweenSegments(trigger.segmentId, trigger.distance, segment, distance, PASSED_HOPS);
-	return connected == true and length ~= nil and length > 1.0;
+	if MP_Signals:previousOf(applied.route.trainId, applied.signal) ~= nil then
+		return true;		-- its route before this one leads there (the switches may be set for another train now)
+	end;
+	local metres = metresBefore(applied);
+	return metres ~= nil and metres > -OVERRUN;
+end;
+
+--- A route is gone here: remembered per train and signal, for the log and for onPutBack.
+function MP_Signals:noteDropped(route, why, cancelled)
+	local id, time = route.trainId, now();
+	if MP_World.trains[id] == nil and MP_Signals.compositionOf(id) == nil then
+		self.dropped[id] = nil;		-- the train is gone too
+		return;
+	end;
+	local dropped = self.dropped[id] or {};
+	self.dropped[id] = dropped;
+	for signal, other in pairs(dropped) do
+		if time - other.at > DROPPED_KEEP then
+			dropped[signal] = nil;
+		end;
+	end;
+	dropped[route.signal] = { route = route, why = why, at = time, cancelled = cancelled };
+end;
+
+--- The route from this signal the train lost here, or nil.
+function MP_Signals:droppedRoute(trainId, signalId)
+	local dropped = self.dropped[trainId];
+	return dropped ~= nil and dropped[signalId] or nil;
+end;
+
+--- "at H1; route from the server 160 s ago; not set: track occupied by 25": what a signal shows
+--- and what became of the train's route from there. For the log.
+function MP_Signals:describeRoute(trainId, signal)
+	local ok, text = pcall(function()
+		local id = tostring(signal.persistentId);
+		local parts = { "at " .. tostring(signal.currentAspect) };
+		local wanted;
+		for _, route in pairs(MP_World.routes) do
+			if route.trainId == trainId and route.signal == id then
+				wanted = route;
+			end;
+		end;
+		if wanted == nil then
+			local dropped = self:droppedRoute(trainId, id);
+			if dropped ~= nil then
+				table.insert(parts, string.format("its route from the server is gone since %.0f s: %s", now() - dropped.at, dropped.why));
+			else
+				table.insert(parts, "no route from the server");
+			end;
+			return table.concat(parts, "; ");
+		end;
+		table.insert(parts, string.format("route from the server %.0f s ago", now() - (wanted.receivedAt or now())));
+		local applied = self.applied[wanted.key];
+		local section = applied ~= nil and applied.routeSection or nil;
+		if section == nil then
+			table.insert(parts, "not built yet");
+		elseif not section.isRouteSet then
+			table.insert(parts, "not set: " .. MP_Signals.whyNotSet(section));
+		elseif section.isKilled then
+			table.insert(parts, "released");
+		else
+			table.insert(parts, section.onRouteSetCalled and "set and shown" or "set, not shown yet (routing time)");
+			if section._hasTrainEntered then
+				table.insert(parts, "a train has entered it");
+			end;
+		end;
+		if section ~= nil and section.getRequiresOnSight ~= nil and section:getRequiresOnSight() then
+			table.insert(parts, "on sight");
+		end;
+		return table.concat(parts, "; ");
+	end);
+	return ok and text or ("? " .. tostring(text));
+end;
+
+--- The player's train passed `signal` at stop and stands before it again (MP_Takeover). If it
+--- had a route from there, the signal went back to stop for it, and the server, which may
+--- never have seen the train behind the signal, sends no other: the train gets this route
+--- and those after it again.
+function MP_Signals:onPutBack(trainId, signal)
+	local id = tostring(signal ~= nil and signal.persistentId or nil);
+	local first;
+	for _, route in pairs(MP_World.routes) do
+		if route.trainId == trainId and route.signal == id then
+			first = route;
+		end;
+	end;
+	local dropped = self:droppedRoute(trainId, id);
+	if first == nil and dropped ~= nil and not dropped.cancelled then
+		first = dropped.route;
+	end;
+	if first == nil then
+		return;		-- the server let it no further: its route is still to come
+	end;
+	local again = { first };
+	for _, route in pairs(MP_World.routes) do
+		local applied = self.applied[route.key];
+		if route.trainId == trainId and route ~= first and (route.seq or 0) > (first.seq or 0)
+				and (applied == nil or not applied.routeSection._hasTrainEntered) then
+			table.insert(again, route);
+		end;
+	end;
+	table.sort(again, function(a, b) return (a.seq or 0) < (b.seq or 0); end);
+	for _, route in ipairs(again) do
+		self:destroy(route.key);
+		MP_World:renewRoute(route);
+	end;
+	if dropped ~= nil then
+		self.dropped[trainId][id] = nil;
+	end;
+	self.stats.again = (self.stats.again or 0) + 1;
+	log("Route of signal %s for train %d set again: the train was put back before it", id, trainId);
+end;
+
+--- Shows a route again whose signal went back to stop although its train isn't there yet: the
+--- route is still set and locked for it.
+function MP_Signals:keepShown(applied, time)
+	local section, signal = applied.routeSection, applied.signal;
+	if not section.onRouteSetCalled or section._hasTrainEntered or signal.getShowsStopAspect == nil or signal.onRouteSet == nil
+			or not signal:getShowsStopAspect() or section.getRequiresOnSight ~= nil and section:getRequiresOnSight() then
+		applied.stopSince = nil;
+		return;
+	end;
+	applied.stopSince = applied.stopSince or time;
+	if time - applied.stopSince < STOP_AGAIN or (applied.shownAgain or 0) >= MAX_SHOW_AGAIN then
+		return;
+	end;
+	applied.stopSince = nil;
+	applied.shownAgain = (applied.shownAgain or 0) + 1;
+	self.stats.shownAgain = (self.stats.shownAgain or 0) + 1;
+	local before = tostring(signal.currentAspect);
+	signal:onRouteSet(section);
+	if self.stats.shownAgain <= 20 or isOwn(applied.route.trainId) then
+		log("Signal %s was at stop (%s) although the route of train %d is set: shown again, now %s", tostring(applied.route.signal),
+			before, applied.route.trainId, tostring(signal.currentAspect));
+	end;
+end;
+
+--- The player waits at a signal at stop: what became of the route goes to the log.
+function MP_Signals:watchDriver(time)
+	local driving = MP_Takeover ~= nil and MP_Takeover.driving or nil;
+	local composition = driving ~= nil and driving.composition or nil;
+	if composition == nil or g_controlCenter.getNextSignalTriggersForComposition == nil or composition.getCurrentSpeed == nil
+			or math.abs(composition:getCurrentSpeed(true) or 0) > 0.5 then
+		self.waiting = nil;
+		return;
+	end;
+	local _, signals = g_controlCenter:getNextSignalTriggersForComposition(composition, WAIT_RANGE);
+	local signal = signals ~= nil and signals[1] or nil;
+	if signal == nil or not signal:getShowsStopAspect() then
+		self.waiting = nil;
+		return;
+	end;
+	local waiting = self.waiting;
+	if waiting == nil or waiting.signal ~= signal then
+		self.waiting = { signal = signal, logAt = time + WAIT_LOG };
+	elseif time >= waiting.logAt then
+		waiting.logAt = time + WAIT_LOG_AGAIN;
+		log("Train %d waits at signal %s (%s): %s", driving.trainId, tostring(signal.name), tostring(signal.persistentId),
+			self:describeRoute(driving.trainId, signal));
+	end;
 end;
 
 --- Brings the game's routes in line with the wanted ones.
@@ -523,6 +754,7 @@ function MP_Signals:manage()
 				self.stats.failed = self.stats.failed + 1;
 				warnOnce(wanted.signal, "Cannot set the route of signal %s: %s", tostring(wanted.signal),
 					tostring(ok and signalOrReason or routeSection));
+				self:noteDropped(wanted, "it could not be built: " .. tostring(ok and signalOrReason or routeSection));
 				MP_World:removeRoute(key);
 			end;
 		end;
@@ -532,11 +764,13 @@ function MP_Signals:manage()
 		local routeSection = applied.routeSection;
 		if MP_World.routes[key] ~= applied.route then
 			self.stats.cancelled = self.stats.cancelled + 1;
+			self:noteDropped(applied.route, "cancelled by the server", true);
 			self:destroy(key);
 		elseif routeSection.isKilled then
 			-- released by the game: the train has passed
 			self.applied[key] = nil;
 			self.stats.released = self.stats.released + 1;
+			self:noteDropped(applied.route, "released, the train passed the signal");
 			MP_World:removeRoute(key);
 		else
 			-- follow the puppet (it may have been respawned)
@@ -552,14 +786,15 @@ function MP_Signals:manage()
 				end;
 			end;
 			self:noteAspect(applied);
+			self:keepShown(applied, time);
 			if applied.turnAt == nil and MP_Signals.isItsTurn(routeSection) then
 				applied.turnAt = time;
 			end;
-			local giveUp = false;
+			local giveUp;		-- why
 			if not routeSection.isRouteSet and not applied.slowLogged and applied.turnAt ~= nil and time - applied.turnAt > SLOW_SET then
 				applied.slowLogged = true;
 				self.stats.slow = (self.stats.slow or 0) + 1;
-				if self.stats.slow <= 20 then
+				if self.stats.slow <= 20 or isOwn(applied.route.trainId) then
 					local ok, why = pcall(MP_Signals.whyNotSet, routeSection);
 					log("Route of signal %s for train %d not set after %.0f s: %s", tostring(applied.route.signal),
 						applied.route.trainId, SLOW_SET, tostring(ok and why or ("? " .. tostring(why))));
@@ -568,21 +803,32 @@ function MP_Signals:manage()
 			if not routeSection.isRouteSet then
 				if MP_Signals.hasPassed(applied) then
 					self.stats.passedFirst = self.stats.passedFirst + 1;
-					giveUp = true;
-				elseif time - applied.appliedAt > SET_GIVE_UP then
-					self.stats.gaveUp = self.stats.gaveUp + 1;
-					giveUp = true;
+					giveUp = "the train passed the signal before the route was set";
+					if self.stats.passedFirst <= 20 or isOwn(applied.route.trainId) then
+						log("Route of signal %s for train %d given up: %s", tostring(applied.route.signal), applied.route.trainId, giveUp);
+					end;
 				end;
-			elseif not routeSection._hasTrainEntered and time - applied.appliedAt > ENTER_GIVE_UP then
-				self.stats.gaveUp = self.stats.gaveUp + 1;
-				giveUp = true;
 			end;
-			if giveUp then
+			local patience = routeSection.isRouteSet and ENTER_GIVE_UP or SET_GIVE_UP;
+			if giveUp == nil and not routeSection._hasTrainEntered and time - (applied.waitsFrom or applied.appliedAt) > patience then
+				if MP_Signals.isComing(applied) then
+					applied.waitsFrom = time;		-- it may take its time: the server sends the route only once
+				else
+					self.stats.gaveUp = self.stats.gaveUp + 1;
+					giveUp = string.format("%s for %.0f s, and the train is not on its way to the signal", routeSection.isRouteSet and "not used" or "not set", patience);
+					if self.stats.gaveUp <= 20 then
+						log("Route of signal %s for train %d given up: %s", tostring(applied.route.signal), applied.route.trainId, giveUp);
+					end;
+				end;
+			end;
+			if giveUp ~= nil then
+				self:noteDropped(applied.route, giveUp);
 				self:destroy(key);
 				MP_World:removeRoute(key);
 			end;
 		end;
 	end;
+	self:watchDriver(time);
 end;
 
 function MP_Signals:updateNoPause(dt)
@@ -591,7 +837,7 @@ function MP_Signals:updateNoPause(dt)
 			self:destroyAll();
 		end;
 		self.applied = {};
-		self.passed = {};
+		self.passed, self.dropped, self.waiting = {}, {}, nil;
 		return;
 	end;
 
@@ -616,8 +862,8 @@ function MP_Signals:getStatusText()
 		end;
 	end;
 	local s = self.stats;
-	return string.format("routes %d (%d set), wanted %d; total set %d, released %d, cancelled %d, failed %d, given up %d, too late %d, slow %d, set behind the train %d",
-		count, set, MP_World.routeCount or 0, s.set, s.released, s.cancelled, s.failed, s.gaveUp, s.passedFirst, s.slow or 0, s.setBehind or 0);
+	return string.format("routes %d (%d set), wanted %d; total set %d, released %d, cancelled %d, failed %d, given up %d, too late %d, slow %d, set behind the train %d, set again %d, shown again %d",
+		count, set, MP_World.routeCount or 0, s.set, s.released, s.cancelled, s.failed, s.gaveUp, s.passedFirst, s.slow or 0, s.setBehind or 0, s.again or 0, s.shownAgain or 0);
 end;
 
 MP_Gate.addListener(MP_Signals);

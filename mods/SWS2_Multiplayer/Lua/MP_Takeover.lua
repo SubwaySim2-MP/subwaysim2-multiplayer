@@ -400,7 +400,7 @@ function MP_Takeover:watchRedSignals(composition)
 		if SettingsManager ~= nil and SettingsManager.getIsRedSignalAllowed ~= nil and SettingsManager.getIsRedSignalAllowed() then
 			return;		-- the game's developer setting
 		end;
-		self:onPassedRed(c);
+		self:onPassedRed(c, signal);
 	end;
 end;
 
@@ -412,15 +412,16 @@ end;
 
 --- The player's train has just passed a red signal with its front: it stops, the screen
 --- goes dark. updatePutBack does the rest.
-function MP_Takeover:onPassedRed(composition)
+function MP_Takeover:onPassedRed(composition, signal)
 	local driving = self.driving;
 	if not MP_Takeover.isDrivingComposition(composition) or driving.mode ~= "player" or self.putBack ~= nil then
 		return;
 	end;
-	self.putBack = { driving = driving, since = now(), limit = driving.signalLimit };
+	self.putBack = { driving = driving, since = now(), limit = driving.signalLimit, signal = signal };
 	composition:setCurrentSpeed(0);
 	fade(1, FADE_OUT);
-	log("Train %d passed a red signal: it is put back before it", driving.trainId);
+	log("Train %d passed a red signal: it is put back before it%s", driving.trainId, MP_Signals ~= nil and MP_Signals.describeRoute ~= nil
+		and string.format(". %s %s", tostring(type(signal) == "table" and signal.persistentId or signal), MP_Signals:describeRoute(driving.trainId, signal)) or "");
 end;
 
 --- The train stands until the screen is back; in the dark it is put back. Also when the
@@ -447,6 +448,12 @@ function MP_Takeover:updatePutBack()
 				-- the signal's "stop" is no limit yet, the one before it counts again
 				if SpeedLimitType ~= nil and putBack.limit ~= nil then
 					composition:setSpeedLimit(SpeedLimitType.Signal, putBack.limit);
+				end;
+				if MP_Signals ~= nil and MP_Signals.onPutBack ~= nil then
+					local done, err = pcall(MP_Signals.onPutBack, MP_Signals, driving.trainId, putBack.signal);
+					if not done then
+						log("Train %d: its route could not be set again: %s", driving.trainId, tostring(err));
+					end;
 				end;
 			else
 				log("Train %d: cannot be put back: %s", driving.trainId, tostring(placed));

@@ -81,7 +81,7 @@ impl Speeds {
     fn look_up(&mut self, sig: &str, path: &[&str], aspect: Option<&str>) -> (Option<f64>, Option<f64>) {
         let sig = self.map.signal(sig).unwrap().clone();
         let path: Vec<usize> = path.iter().map(|id| self.map.signal_index[*id]).collect();
-        self.ss.speeds(&sig, 1, &path, aspect)
+        self.ss.speeds(&sig, 1, &path, aspect, false)
     }
     fn speed(&mut self, sig: &str, path: &[&str]) -> Option<f64> {
         self.both(sig, path).0
@@ -163,6 +163,41 @@ fn route_speeds() {
     let small = map(vec![main_signal("B", "Z#B", "N", None), main_signal("A", "Y#A", "N", Some(berlin_like())), route_speed("C", 35.)], json!([]));
     let counted = SignalSpeeds::new(small, Some(&gd));
     assert_eq!((counted.unprobed, counted.route_signals), (1, 2), "route signals without probe data are counted");
+}
+
+/// The route the game always runs on sight, and a train whose stop asks for it.
+#[test]
+fn on_sight_speeds() {
+    let gd = game(json!([{ "signal": "X#I", "name": "i", "aspect": "Hp3" }]), Value::Null);
+    let probe = |mut p: Value, shown: Value| {
+        p["onSight"] = shown;
+        p
+    };
+    let route = |mut s: Value, shown: Value| {
+        s["routes"][0]["onSight"] = shown;
+        s
+    };
+    let h4 = || probe(hamburg_like(), json!(["H4", 20]));
+    let m = map(
+        vec![
+            main_signal("A", "X#A", "N", Some(h4())),
+            route(main_signal("B", "X#B", "N", Some(h4())), json!(["H4", 15])),
+            route(main_signal("C", "X#C", "N", Some(probe(hamburg_like(), json!(["H1", 0])))), json!(["H1", 0])),
+            route(main_signal("I", "X#I", "N", Some(probe(berlin_like(), json!(["Hp4", 15])))), json!(["Hp4", 15])),
+            main_signal("O", "X#O", "N", Some(hamburg_like())),
+            main_signal("N", "X#N", "Z", None),
+        ],
+        json!([]),
+    );
+    let mut s = Speeds::new(m.clone(), &gd);
+    let plain = s.speed("O", &["N"]);
+    let mut asked = |id: &str| s.ss.speeds(m.signal(id).unwrap(), 1, &[], None, true).0;
+    assert_eq!([asked("A"), asked("B")], [Some(20.), Some(20.)], "the stop asks for it");
+    assert_eq!([asked("C"), asked("O")], [plain, plain], "it would stay at stop, or an old export: as without");
+    assert_eq!(s.speed("A", &["N"]), plain, "not on sight");
+    assert_eq!(s.speed("B", &["N"]), Some(15.), "always on sight");
+    assert_eq!(s.speed("C", &["N"]), plain, "always on sight, but the signal would stay at stop");
+    assert_eq!(s.with("I", "Hp3", &["N"]).0, Some(25.), "the interlocking gives the aspect");
 }
 
 #[test]

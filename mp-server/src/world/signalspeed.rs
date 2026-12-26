@@ -16,6 +16,12 @@
 //! answers. The timetable speed limit of the stop a route leads to is applied on top by
 //! traffic.rs.
 //!
+//! On sight (RouteSection.getRequiresOnSight) most signals show another aspect. Whether a route
+//! always is, is in the export too (Route::on_sight: its target or a marker on it says so);
+//! for a stop that asks for it, traffic.rs says so. Where a signal would stay at stop on sight
+//! (some of Hamburg's show their yellow stop aspect), the game's trains could not leave: the
+//! server lets them go with the speed they'd have otherwise.
+//!
 //! Without probe data (map exported before the probe existed) the core rules apply: the
 //! interlocking aspect's speed, else the route's signal speed, else no limit.
 //!
@@ -37,7 +43,7 @@ use super::routing::{Piece, Pos, Router, Switches};
 
 use crate::gamedata::GameData;
 use crate::json::{arr, as_str, obj_get};
-use crate::mapdata::{MapData, RouteSpeeds, Signal};
+use crate::mapdata::{MapData, RouteSpeeds, Shown, Signal};
 
 /// InterlockingManager.MATCH_LOOKAHEAD_SECTIONS
 pub const MATCH_LOOKAHEAD_SECTIONS: usize = 4;
@@ -76,6 +82,7 @@ pub struct SpeedStats {
     pub interlocking: u64,
     pub signal_speed: u64,
     pub free: u64,
+    pub on_sight: u64,
     pub unprobed: u64,
 }
 
@@ -91,6 +98,11 @@ pub struct SignalSpeeds {
 
 pub fn limit(v: Option<f64>) -> Option<f64> {
     v.filter(|v| *v > 0.0 && *v < NO_LIMIT)
+}
+
+/// The limit of an aspect that lets a train pass.
+fn proceeds(shown: Option<&Shown>) -> Option<f64> {
+    shown.map(|s| s.1.unwrap_or(NO_LIMIT)).filter(|v| *v > 0.0)
 }
 
 fn texts(route: &Value, key: &str) -> Vec<String> {
@@ -128,6 +140,11 @@ impl SignalSpeeds {
         let n = route_signals.len();
         let by_name = map.signals.iter().enumerate().filter_map(|(i, s)| Some((s.name.clone()?, i))).collect();
         Self { map: map.clone(), routes_by_signal, by_name, unprobed, route_signals: n, stats: SpeedStats::default() }
+    }
+
+    /// Does an interlocking have routes for this signal?
+    pub fn in_interlocking(&self, sig: &Signal) -> bool {
+        sig.name.as_ref().is_some_and(|name| self.routes_by_signal.contains_key(name))
     }
 
     /// The first interlocking route of `sig` that fits, as InterlockingManager.
@@ -251,11 +268,16 @@ impl SignalSpeeds {
         }
     }
 
+    /// The limit a signal shows for a train on sight, None: it stays at stop, or isn't known.
+    pub fn on_sight_limit(sig: &Signal) -> Option<f64> {
+        proceeds(sig.route_speeds.as_ref()?.on_sight.as_ref())
+    }
+
     /// (speed, one_block): the speed (km/h) the signal shows for its route `route_index`
     /// (1-based) with the train's `path` ahead (signals after `sig`), and for a self-block
     /// signal the speed it shows with only one free block ahead, else the same speed.
-    /// `aspect`: of the interlocking route chosen for it.
-    pub fn speeds(&mut self, sig: &Signal, route_index: usize, path: &[usize], aspect: Option<&str>) -> (Option<f64>, Option<f64>) {
+    /// `aspect`: of the interlocking route chosen for it. `on_sight`: the train's stop asks for it.
+    pub fn speeds(&mut self, sig: &Signal, route_index: usize, path: &[usize], aspect: Option<&str>, on_sight: bool) -> (Option<f64>, Option<f64>) {
         let probe = sig.route_speeds.as_ref();
         if let Some(aspect) = aspect {
             // an interlocking route: no self-block aspect (getInterlockingAspect ~= nil)
@@ -271,12 +293,14 @@ impl SignalSpeeds {
                 return (v, v);
             }
         }
+        let route = route_index.checked_sub(1).and_then(|i| sig.routes.get(i));
+        let shown = if on_sight { Self::on_sight_limit(sig) } else { route.and_then(|r| proceeds(r.on_sight.as_ref())) };
+        if let Some(v) = shown {
+            self.stats.on_sight += 1;
+            return (limit(Some(v)), limit(Some(v)));
+        }
         // the route section: signals up to the route's target
-        let target = if route_index >= 1 && route_index <= sig.routes.len() {
-            sig.routes[route_index - 1].target.clone()
-        } else {
-            None
-        };
+        let target = route.and_then(|r| r.target.clone());
         let mut section = Vec::new();
         for &i in path {
             section.push(i);
@@ -321,7 +345,7 @@ mod tests {
             };
             speeds.push((v, a.to_string(), Some(l)));
         }
-        RouteSpeeds { free: Some(("Hp1".into(), Some(70.0))), speeds, interlocking: vec![], one_block: None }
+        RouteSpeeds { free: Some(("Hp1".into(), Some(70.0))), speeds, interlocking: vec![], one_block: None, on_sight: None }
     }
 
     #[test]
