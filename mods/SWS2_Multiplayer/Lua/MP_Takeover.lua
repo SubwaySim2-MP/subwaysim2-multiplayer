@@ -279,6 +279,7 @@ function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
 	driving.ai = nil;
 	self:watchRedSignals(composition);
 	keepFromControlCenter(composition);
+	MP_Debriefing.keepLogin(freePlay.scenario.tasks);		-- WORKAROUND, see there
 	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
 	if not ok or not started then
 		log("Train %d: taking control failed: %s", driving.trainId, tostring(ok and reason or started));

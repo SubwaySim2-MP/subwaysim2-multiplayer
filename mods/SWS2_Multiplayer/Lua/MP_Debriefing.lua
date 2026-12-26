@@ -93,6 +93,32 @@ local function newSummaryTask(scenario, completed)
 	return task;
 end;
 
+--- WORKAROUND for a bug of the game (also in its singleplayer sandbox): it ends each task list
+--- with switching off the train radio, also behind a run that turns in a siding. There the player
+--- has just logged in for the next service, and isn't asked to do so again. So this one logout is
+--- left out.
+--- Can be removed (with its call in MP_Takeover:startPlayer) once SSB_TaskStack:
+--- generateFromTimetable no longer adds a logout at the end when turnaroundRunLoginDone is set.
+---@param tasks table the scenario's SSB_TaskStack
+function MP_Debriefing.keepLogin(tasks)
+	tasks.addGenericTasks = nil;			-- the class's
+	local addGenericTasks = tasks.addGenericTasks;
+	tasks.addGenericTasks = function(self, taskType, ...)
+		if taskType == EGenericTaskType.Logout and self._loggedInForTimetable ~= nil then
+			for i = #self.tasks, 1, -1 do
+				local timetable = self.tasks[i].timetable;
+				if timetable ~= nil then
+					if isRun(timetable) and timetable:getPassengerServiceForSetup() == self._loggedInForTimetable then
+						return;
+					end;
+					break;
+				end;
+			end;
+		end;
+		return addGenericTasks(self, taskType, ...);
+	end;
+end;
+
 --- Puts the summary into the player's new task list when it has a service and the service run
 --- after it: behind the stop where the run changes ends (the siding), so before the cab is
 --- switched off. A run that doesn't change ends: before it begins, at the terminus.
@@ -148,14 +174,6 @@ local function standsAt(composition, stop)
 	return ok2 and metres ~= nil and math.abs(metres) <= SIDING_RANGE;
 end;
 
-local function taskName(task)
-	local ok, name = pcall(function()
-		local stop = task.stopIndex ~= nil and task.timetable ~= nil and task.timetable:getStop(task.stopIndex) or nil;
-		return task:className() .. (stop ~= nil and string.format(" %s/%s", stop.station.nameShort, tostring(stop.platform)) or "");
-	end);
-	return ok and name or "?";
-end;
-
 --- The summary comes, but not in the siding: the train has left it, so the player changed ends
 --- there already. The tasks for that are left out, on with the run's next stop.
 ---@param summary table with siding = { run, stopIndex }
@@ -167,20 +185,7 @@ function MP_Debriefing.skipTurn(scenario, driving, summary)
 	for _, task in ipairs(scenario.tasks.tasks) do
 		if task.timetable == run and task.stopIndex ~= nil and task.stopIndex > stopIndex then
 			summary:setNextTask(task);
-			log("Train %d has left the siding: on with %s", driving.trainId, taskName(task));
 			return;
-		end;
-	end;
-end;
-
---- For the log: what the player's tasks are doing.
-local lastTask = nil;
-local function logTask(driving)
-	local task = driving.freePlay ~= nil and driving.freePlay.scenario ~= nil and driving.freePlay.scenario.currentTask or nil;
-	if task ~= lastTask then
-		lastTask = task;
-		if task ~= nil then
-			log("Train %d: task %s", driving.trainId, taskName(task));
 		end;
 	end;
 end;
@@ -335,10 +340,6 @@ function MP_Debriefing:update()
 end;
 
 function MP_Debriefing:updateNoPause(dt)
-	local driving = MP_Takeover.driving;
-	if driving ~= nil and driving.mode == "player" then
-		logTask(driving);
-	end;
 	self:update();
 end;
 

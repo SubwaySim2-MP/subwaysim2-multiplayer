@@ -175,11 +175,20 @@ function listAt(direction)
   }
   local stack = SSB_TaskStack:new()
   stack:setMainVehicle({ getTrainComposition = function() return composition end }, false)
+  if MP_Debriefing.keepLogin then MP_Debriefing.keepLogin(stack); MP_Debriefing.keepLogin(stack) end
   local s = { tasks = stack }
   s.lastPlayerTimetable = stack:generateFromTimetable(arrival, MP_Debriefing.followupCount(arrival), true, 1, true)
   MP_Debriefing.addSummary(s, arrival)
   local out, t = {}, stack.tasks[1]
   while t ~= nil do out[#out + 1] = t.text or "summary"; t = t.nextTask end
+  -- the next service from platform 1, as continueWithPlayer does
+  stack:clear()
+  stack:setMainVehicle({ getTrainComposition = function() return composition end }, false)
+  stack:setPreviousTimetable(run)
+  stack:generateFromTimetable(leaving, 0, true, 1, false)
+  nextService, t = {}, stack.tasks[1]
+  while t ~= nil do nextService[#nextService + 1] = t.text; t = t.nextTask end
+  nextService = table.concat(nextService, ", ")
   return table.concat(out, ", ")
 end
 '''
@@ -314,7 +323,9 @@ def main():
         for direction, text in expected.items():
             got = ev(f"listAt({direction})")
             check(text in got, f"train the {'other' if direction < 0 else 'one'} way round: the summary in the siding, then the cab change there")
-            if text not in got:
+            check(got.endswith("stop 1, wait 1"), "back at the platform: still logged in for the next service, no logout")
+            check("Login" not in ev("nextService") and ev("nextService").endswith("Logout"), "which needs no login, and logs out at its own end")
+            if text not in got or not got.endswith("wait 1"):
                 print("     ", got)
 
     print("== release")

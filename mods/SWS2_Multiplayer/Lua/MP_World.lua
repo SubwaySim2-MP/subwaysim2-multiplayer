@@ -370,8 +370,6 @@ function MP_World:trainsAtPlatforms(station)
 			return;
 		end;
 		if planned == nil then
-			MP_Net.log("Train %d: platform %s instead of %s at %s", trainId, key,
-				tostring(timetable:getStop(index).platform), tostring(station.nameShort));
 			timetable:modifyPlatform(index, key, true);
 		end;
 		local timeUntil, departure = timetable:getTimeUntilDeparture(index);
