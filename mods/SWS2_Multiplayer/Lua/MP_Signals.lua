@@ -351,8 +351,11 @@ function MP_Signals:apply(wanted)
 	if not routeSection:initialize(true) then
 		return nil, "route section could not be initialized";
 	end;
-	local previous = self:previousOf(wanted.trainId, signal);
+	local previous, turned = self:previousOf(wanted.trainId, signal);
 	if previous ~= nil then
+		if turned and previous.setTurnaround ~= nil then
+			previous:setTurnaround(true);		-- as ControlCenterTrip does: this one may be set once the rear is past the signal
+		end;
 		routeSection:setPreviousSection(previous);
 	end;
 	routeSection:register();
@@ -364,16 +367,21 @@ function MP_Signals:apply(wanted)
 	return routeSection, signal;
 end;
 
---- The train's route that ends at `signal` (the one before a route from there), or nil.
+--- The train's route before one from `signal`, or nil: the one that ends there, or (second result
+--- true) the one it came in on, if the train turns and leaves by that signal.
 function MP_Signals:previousOf(trainId, signal)
+	local turned;
 	for _, applied in pairs(self.applied) do
 		local section = applied.routeSection;
-		if applied.route.trainId == trainId and not section.isKilled and section.targetTrigger ~= nil
-				and section.targetTrigger.signal == signal then
-			return section;
+		if applied.route.trainId == trainId and not section.isKilled then
+			if section.targetTrigger ~= nil and section.targetTrigger.signal == signal then
+				return section, false;
+			elseif section.reverseTrigger ~= nil and section.reverseTrigger.signal == signal then
+				turned = section;
+			end;
 		end;
 	end;
-	return nil;
+	return turned, turned ~= nil;
 end;
 
 --- May the game set this route now, as far as the train's previous one goes?
@@ -518,8 +526,8 @@ function MP_Signals:onPuppetGone(trainId)
 end;
 
 --- Where the front of a train and the signal are: segment, distance, the signal's trigger; nil
---- without a puppet.
-local function frontAndSignal(applied)
+--- without a puppet. `rear`: the other end, which leads once the driver has changed ends.
+local function frontAndSignal(applied, rear)
 	local composition, controller = MP_Signals.compositionOf(applied.route.trainId);
 	local trigger = applied.signal ~= nil and applied.signal.triggerVisual or nil;
 	if composition == nil or controller == nil or trigger == nil then
@@ -529,7 +537,7 @@ local function frontAndSignal(applied)
 	if isOwn(applied.route.trainId) and composition.getActiveDirection ~= nil then
 		direction = composition:getActiveDirection() == -1 and -1 or 1;		-- its driver may have changed ends
 	end;
-	local segment, distance = controller:getLeadingEnd(direction);
+	local segment, distance = controller:getLeadingEnd(rear and -direction or direction);
 	return segment, distance, trigger;
 end;
 
@@ -541,8 +549,8 @@ end;
 
 --- Metres the front of the train's puppet is before the signal (negative: past it), nil if it is
 --- neither. On a ring line it is both: the shorter way counts.
-local function metresBefore(applied)
-	local segment, distance, trigger = frontAndSignal(applied);
+local function metresBefore(applied, rear)
+	local segment, distance, trigger = frontAndSignal(applied, rear);
 	if segment == nil then
 		return nil;
 	end;
@@ -561,7 +569,8 @@ function MP_Signals.hasPassed(applied)
 	return metres ~= nil and metres <= -OVERRUN;
 end;
 
---- Is the train still on its way to the signal, or does it stand before it (or just past it)?
+--- Is the train still on its way to the signal, or does it stand before it (or just past it)? Also
+--- one that turns, whose driver is still at the other end.
 function MP_Signals.isComing(applied)
 	if frontAndSignal(applied) == nil then
 		return false;
@@ -569,8 +578,13 @@ function MP_Signals.isComing(applied)
 	if MP_Signals:previousOf(applied.route.trainId, applied.signal) ~= nil then
 		return true;		-- its route before this one leads there (the switches may be set for another train now)
 	end;
-	local metres = metresBefore(applied);
-	return metres ~= nil and metres > -OVERRUN;
+	for _, rear in ipairs({ false, true }) do
+		local metres = metresBefore(applied, rear);
+		if metres ~= nil and metres > -OVERRUN then
+			return true;
+		end;
+	end;
+	return false;
 end;
 
 --- A route is gone here: remembered per train and signal, for the log and for onPutBack.

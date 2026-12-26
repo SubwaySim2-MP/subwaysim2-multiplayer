@@ -366,6 +366,12 @@ pub struct Train {
     /// the end the game counts the cars from last is in front: a train that appeared in
     /// platform direction 2, until it changes ends (ControlCenter._spawn_spawnTrainCompositionInternal)
     pub rear_leads: bool,
+    /// The same for the end the driver is at, which the clients see: a train that turns is routed
+    /// the other way as soon as it stands (RouteSection.canSetNextSection only looks at the track),
+    /// the driver changes ends later
+    pub cab_rear_leads: bool,
+    /// when an AI driver leaves the cab for the other one (world minutes)
+    pub cab_change_at: f64,
     pub route: Vec<SegId>,
     pub target: Option<f64>,
     /// stops it passes on the way to the target, with the odo there
@@ -1017,6 +1023,8 @@ impl Traffic {
                 front: (0, 0.0),
                 trail: vec![],
                 rear_leads: false,
+                cab_rear_leads: false,
+                cab_change_at: 0.0,
                 route: vec![],
                 target: None,
                 vias: vec![],
@@ -1463,8 +1471,10 @@ impl Traffic {
             if train.stop().is_some_and(|s| s.turn_around) && train.stop_index + 1 < train.n_real() {
                 train.turn_pending = self.needs_turn(&train); // changes ends at this stop, as after arriving
             } else {
-                self.turn_at_stop(&mut train, now, false); // appears the right way round
+                self.turn_at_stop(&mut train, now); // appears the right way round
+                (train.turning_until, train.ready_at) = (0.0, now);
             }
+            train.cab_rear_leads = train.rear_leads;
             if train.stop_index > 0 && train.carries_on() {
                 // appears under way (server start): people on board
                 train.load = self.boarding(&mut train) * 1.5;
@@ -3488,10 +3498,11 @@ impl Traffic {
         self.plan_leg_to(train, &spec, true, None).is_some_and(|l| l.reverse_first)
     }
 
-    /// Change ends at the stop when the next leg starts the other way: the front goes to
-    /// the other end now (clients switch the cabs) and the train leaves no earlier than the
-    /// driver can walk there and set up the cab.
-    fn turn_at_stop(&mut self, train: &mut Train, now: f64, walk: bool) -> bool {
+    /// Change ends at the stop when the next leg starts the other way: the front goes to the
+    /// other end now, so the routes out can be set. An AI driver leaves the cab TURN_DEACTIVATE
+    /// after arriving (the clients see the turn then), and the train leaves no earlier than the
+    /// driver can walk to the other end and set up the cab. Players do that when they like.
+    fn turn_at_stop(&mut self, train: &mut Train, now: f64) -> bool {
         train.turn_pending = false;
         let Some(key) = self.way_on(train) else { return false };
         let spec = self.spec_of(train, key);
@@ -3501,13 +3512,40 @@ impl Traffic {
         }
         self.reverse(train);
         self.stats.turnarounds += 1;
-        if walk {
-            let fast = train.stop().is_some_and(|s| s.fast_turn_around);
-            let walk = (train.length / WALK_SPEED).min(if fast { WALK_FAST } else { f64::INFINITY });
-            train.turning_until = now + (walk + TURN_ACTIVATE) / 60.0;
-            train.ready_at = train.ready_at.max(train.turning_until);
+        if train.driver.is_none() {
+            let leaves = train.stopped_since.unwrap_or(now) + TURN_DEACTIVATE / 60.0;
+            Self::change_cab(train, now.max(leaves));
         }
         true
+    }
+
+    /// The AI driver leaves the cab at `at` and walks to the other one.
+    fn change_cab(train: &mut Train, at: f64) {
+        let fast = train.stop().is_some_and(|s| s.fast_turn_around);
+        let walk = (train.length / WALK_SPEED).min(if fast { WALK_FAST } else { f64::INFINITY });
+        train.cab_change_at = at;
+        train.turning_until = at + (walk + TURN_ACTIVATE) / 60.0;
+        train.ready_at = train.ready_at.max(train.turning_until);
+    }
+
+    /// Does the rear of the train still stand past a signal of the other direction, at most d
+    /// metres? The game sets no route from there before the rear is past it
+    /// (RouteSection.canTurnAround).
+    fn rear_past_signal(&self, train: &Train, d: f64) -> bool {
+        let mut left = d;
+        for (seg, lo, hi) in self.router.tail_of(train.front, &train.trail, train.length).into_iter().rev() {
+            let Some(rev) = self.router.reverse(seg) else { return false };
+            let end = hi.min(lo + left);
+            let length = self.router.length(seg);
+            if self.route_signals.get(&rev).is_some_and(|v| v.iter().any(|x| lo < length - x.0 && length - x.0 < end)) {
+                return true;
+            }
+            left -= hi - lo;
+            if left <= 0.0 {
+                break;
+            }
+        }
+        false
     }
 
     /// Set the route out of the station before departure: plan the path to the next stops,
@@ -3862,6 +3900,9 @@ impl Traffic {
             self.arrive(&mut train, now); // stopped at the platform: dwell there
         } else if train.state == State::Dwell {
             train.turn_pending = !train.drives_on() && self.needs_turn(&train);
+            if !train.turn_pending && train.cab_rear_leads != train.rear_leads {
+                Self::change_cab(&mut train, self.clock.minutes); // the player had not changed ends yet
+            }
         }
         self.trains.insert(train_id, train);
         true
@@ -3882,6 +3923,13 @@ impl Traffic {
         }
         train.report = Some(Report { segment, distance, speed: speed.max(0.0), doors });
         train.report_new = true;
+        // the end the player drives from: the track looks the way the train does, or the other way
+        let on_way = |seg: SegId| train.route.contains(&seg) || train.trail.contains(&seg);
+        if on_way(segment) {
+            train.cab_rear_leads = train.rear_leads;
+        } else if self.router.reverse(segment).is_some_and(on_way) {
+            train.cab_rear_leads = !train.rear_leads;
+        }
         true
     }
 
@@ -4066,8 +4114,11 @@ impl Traffic {
             }
         } else if train.state == State::Dwell && !train.parked {
             // the routes out as for any train: the game sets them for its player's train too
-            if train.turn_pending && (now - train.stopped_since.unwrap_or(now)) * 60.0 >= TURN_DEACTIVATE {
-                self.turn_at_stop(train, now, false);
+            // (one who stopped short has a moment to move up, before the way out is given)
+            if train.turn_pending
+                && ((now - train.stopped_since.unwrap_or(now)) * 60.0 >= TURN_DEACTIVATE || !self.rear_past_signal(train, PLAYER_STOP_TOLERANCE))
+            {
+                self.turn_at_stop(train, now);
             }
             if !train.turn_pending && (train.has_way_on() || train.preclear_at.is_some_and(|p| now >= p)) {
                 self.preclear(train, occupancy);
@@ -4134,6 +4185,9 @@ impl Traffic {
             self.update_player_train(train, dt, now, occupancy);
             return;
         }
+        if now >= train.cab_change_at || train.state != State::Dwell {
+            train.cab_rear_leads = train.rear_leads;
+        }
         if train.state == State::Dwell {
             if train.doors == Doors::Open && !train.turn_pending && now >= train.turning_until && self.next_trip_boards_here(train) {
                 // as the game's AI (Timetable.dontCloseDoorsAtStop): the doors stay open and
@@ -4141,8 +4195,8 @@ impl Traffic {
                 self.depart(train);
                 self.notify_stop(train);
             }
-            if train.turn_pending && (now - train.stopped_since.unwrap_or(now)) * 60.0 >= TURN_DEACTIVATE {
-                self.turn_at_stop(train, now, true);
+            if train.turn_pending {
+                self.turn_at_stop(train, now);
             }
             if !train.turn_pending && (train.has_way_on() || train.preclear_at.is_some_and(|p| now >= p)) {
                 self.preclear(train, occupancy);
@@ -4262,9 +4316,20 @@ impl Traffic {
 
     // -- reports -------------------------------------------------------------------------
 
-    /// (id, segment, distance, speed, rear_leads) for all trains on the track.
+    /// The rear of the train, looking away from it: its front once it has changed ends.
+    fn rear_end(&self, train: &Train) -> Option<Pos> {
+        let &(seg, lo, _) = self.router.tail_of(train.front, &train.trail, train.length).last()?;
+        Some((self.router.reverse(seg)?, self.router.length(seg) - lo))
+    }
+
+    /// (id, segment, distance, speed, rear_leads) for all trains on the track, as seen from the
+    /// end the driver is at.
     pub fn snapshot(&self) -> Vec<(u16, SegId, f64, f64, bool)> {
-        self.trains.values().map(|t| (t.id, t.front.0, t.front.1, t.speed, t.rear_leads)).collect()
+        let seen = |t: &Train| {
+            let (segment, distance) = if t.cab_rear_leads == t.rear_leads { t.front } else { self.rear_end(t).unwrap_or(t.front) };
+            (t.id, segment, distance, t.speed, t.cab_rear_leads)
+        };
+        self.trains.values().map(seen).collect()
     }
 
     /// Pairs of trains whose occupied track overlaps (should never happen).
@@ -4675,15 +4740,17 @@ mod tests {
                     continue;
                 }
                 let (arrived, current) = tr.spawn_directions(t).expect("a direction");
-                assert_eq!(t.rear_leads, current == 2, "train {}", t.id);
+                // as the clients see it: one that turns here is routed the other way already
+                assert_eq!(t.cab_rear_leads, current == 2, "train {}", t.id);
                 let stop = t.stop().unwrap();
                 let leg = t.leg.as_ref().unwrap();
                 assert_eq!(leg.direction, arrived, "train {}", t.id);
                 let at = tr.router.stop_position(&stop.station, &leg.platform, arrived, Some(t.length)).unwrap();
                 if arrived == current && t.stop_index + 1 < t.n_real() {
-                    assert_eq!(t.front, at, "train {} at its stop point", t.id);
+                    let front = if t.cab_rear_leads == t.rear_leads { t.front } else { tr.rear_end(t).unwrap() };
+                    assert!(front.0 == at.0 && (front.1 - at.1).abs() < 0.01, "train {} at its stop point", t.id);
                 }
-                count[t.rear_leads as usize] += 1;
+                count[t.cab_rear_leads as usize] += 1;
             }
         }
         println!("appeared: {count:?}, {turned} turned");
@@ -5480,7 +5547,8 @@ mod tests {
                 if t.turning_until > turning {
                     let quick = t.stop().unwrap().fast_turn_around;
                     let walk = (t.length / WALK_SPEED).min(if quick { 3.0 } else { f64::INFINITY });
-                    assert!(((t.turning_until - now) * 60.0 - walk - TURN_ACTIVATE).abs() < 0.01, "train {}", t.id);
+                    assert!(((t.turning_until - t.cab_change_at) * 60.0 - walk - TURN_ACTIVATE).abs() < 0.01, "train {}", t.id);
+                    assert!((t.cab_change_at - t.stopped_since.unwrap()) * 60.0 >= TURN_DEACTIVATE - 0.01, "train {}", t.id);
                     turned += 1;
                     fast += quick as usize;
                 }
@@ -5518,6 +5586,83 @@ mod tests {
         assert!(n[0] > 200 && n[1] > 5, "{n:?}");
     }
 
+    /// The routes out of a stop where a train turns only wait for the track, not for the driver
+    /// (RouteSection.canSetNextSection); the clients see the turn when the driver changes ends.
+    #[test]
+    fn turned_trains_get_their_way_out_before_the_driver_walks() {
+        for name in ["Hamburg", "Berlin"] {
+            let Some(mut tr) = city(name, 7.0 * 60.0) else {
+                println!("SKIP: no data of {name}");
+                continue;
+            };
+            let mut seen: HashMap<u16, (Pos, bool)> = HashMap::new();
+            let (mut early, mut changed) = (0, 0);
+            let mut waits: HashMap<&str, usize> = HashMap::new();
+            for _ in 0..(if name == "Berlin" { 15 } else { 40 } * 60 * 2) {
+                tr.clock.advance(0.5);
+                tr.update(0.5);
+                let now = tr.clock.minutes;
+                for (id, segment, distance, _, rear_leads) in tr.snapshot() {
+                    let t = &tr.trains[&id];
+                    let before = seen.insert(id, ((segment, distance), rear_leads));
+                    if t.state != State::Dwell {
+                        continue;
+                    }
+                    if t.cab_rear_leads != t.rear_leads {
+                        assert!(now < t.cab_change_at + 0.5 / 60.0 + 1e-9, "{name}: train {id} hides its turn");
+                        early += t.signal_routes.iter().any(|e| e.odo >= t.odo) as usize;
+                        *waits.entry(t.waiting_for.unwrap_or("-")).or_default() += 1;
+                    }
+                    let Some((at, led)) = before.filter(|b| b.1 != rear_leads) else { continue };
+                    assert!(now >= t.cab_change_at && t.turning_until > now, "{name}: train {id} changed ends too soon");
+                    let back = tr.rear_end(t).unwrap();
+                    assert!(led != t.rear_leads && at.0 == back.0 && (at.1 - back.1).abs() < 0.01, "{name}: train {id} {at:?} {back:?}");
+                    changed += 1;
+                }
+            }
+            println!("{name}: {changed} changed ends, routes out before that in {early} steps, the others wait for {waits:?}");
+            // Berlin's interlocking has a departure signal delay: its routes come just before the departure
+            assert!(changed > 5 && (early > 0) == (name == "Hamburg"), "{name}: {changed} {early} {waits:?}");
+        }
+    }
+
+    /// A player's train is routed the other way at once too; everyone sees it turn when the
+    /// player changes ends.
+    #[test]
+    fn a_player_changes_ends_when_he_likes() {
+        let Some(mut tr) = city("Hamburg", 7.0 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        for _ in 0..(40 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let Some(id) = tr.trains.values().find(|t| t.state == State::Dwell && t.turn_pending && !t.is_hidden() && !tr.rear_past_signal(t, 30.0)).map(|t| t.id) else {
+                continue;
+            };
+            assert!(tr.take_over(id, 7).0);
+            let (front, led) = (tr.trains[&id].front, tr.trains[&id].rear_leads);
+            let shown = |tr: &Traffic| tr.snapshot().into_iter().find(|s| s.0 == id).map(|s| ((s.1, s.2), s.4)).unwrap();
+            for _ in 0..(60 * 2) {
+                tr.player_report(id, 7, front.0, front.1, 0.0, true);
+                tr.clock.advance(0.5);
+                tr.update(0.5);
+                assert_ne!(tr.trains[&id].rear_leads, led, "routed the other way at once");
+                let (at, end) = shown(&tr);
+                assert!(at.0 == front.0 && (at.1 - front.1).abs() < 0.01 && end == led, "still in the old cab: {at:?} {front:?}");
+            }
+            let other = tr.trains[&id].front;
+            tr.player_report(id, 7, other.0, other.1, 0.0, true);
+            assert_eq!(shown(&tr), (other, !led), "now in the other one");
+            tr.player_report(id, 7, front.0, front.1, 0.0, true);
+            assert!(tr.hand_back(id, Some(7)));
+            let t = &tr.trains[&id];
+            assert!(t.cab_rear_leads == led && t.ready_at >= t.turning_until && t.turning_until > tr.clock.minutes, "the AI walks first");
+            return;
+        }
+        panic!("no train changed ends");
+    }
+
     /// Only templates that no day plan uses have stops with fastTurnAround, so set it here.
     #[test]
     fn the_driver_hurries_at_fast_turn_arounds() {
@@ -5534,8 +5679,8 @@ mod tests {
             let mut timetable = (*train.chain[trip]).clone();
             timetable.stops.iter_mut().for_each(|s| s.fast_turn_around = true);
             train.chain[trip] = Arc::new(timetable);
-            assert!(train.length / WALK_SPEED > WALK_FAST && tr.turn_at_stop(&mut train, now, true));
-            assert!(((train.turning_until - now) * 60.0 - WALK_FAST - TURN_ACTIVATE).abs() < 0.01);
+            assert!(train.length / WALK_SPEED > WALK_FAST && tr.turn_at_stop(&mut train, now));
+            assert!(((train.turning_until - train.cab_change_at) * 60.0 - WALK_FAST - TURN_ACTIVATE).abs() < 0.01);
             return;
         }
         panic!("no train changed ends");

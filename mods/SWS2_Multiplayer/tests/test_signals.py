@@ -511,6 +511,25 @@ g_controlCenter = saved_cc""")
     check(ev("choice.mpChoice") == "d1-6 (train 6 Go#D1>Go#A1, train 7 Go#A1>-)", "the route and the sections ahead")
     check(ev("shownFor == d16") and ev("own.mpChoice") is None, "the game's own function still runs; its own trains are left alone")
 
+    print("== a train that turns: the way out by the signal behind it")
+    ex("""for key in pairs(MP_World.routes) do MP_World:removeRoute(key) end; step(); logs = {}; blocked = false
+      puppet(5, 200)
+      RouteSection.setTurnaround = function(rs, turns) rs.doTurnaround = turns end
+      send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" }); step(); arrival = last()
+      arrival._hasTrainEntered, arrival.reverseTrigger = true, E.triggerVisual      -- it leaves again by E
+      MP_Puppets.puppets[5].controller.getLeadingEnd = function(c, direction) if direction == 1 then return 2, 10 end; return 1, 590 end
+      send("ROUTE_SET", { trainId = 5, signal = "SIG_E", route = 2, target = "SIG_B" }); step(); out = last()""")
+    check(ev("out ~= arrival and out.previousSection == arrival and arrival.doTurnaround == true"),
+          "linked to the route it came in on, which is told that the train turns")
+    gone = stat("gaveUp")
+    ex("step(1000)")
+    check(ev("out.isRouteSet and not out.destroyed") and stat("gaveUp") == gone, "the driver stays at the old end for long: the route stays")
+    ex("arrival.isKilled = true; step(1000)")
+    check(ev("not out.destroyed") and stat("gaveUp") == gone, "also without the route it came in on: its other end stands before the signal")
+    ex("""MP_Puppets.puppets[5].controller.getLeadingEnd = function() return 2, 10 end; step(1000)""")
+    check(ev("out.destroyed") and stat("gaveUp") == gone + 1, "neither end does: given up")
+    ex("RouteSection.setTurnaround = nil; puppet(5, 200)")
+
     print("== background traffic (timetable hidden from the menus)")
     n, wanted = ev("count()"), ev("MP_World.routeCount")
     ex('MP_World.trains[11] = { id = 11, hidden = true }')
