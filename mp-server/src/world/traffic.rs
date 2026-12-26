@@ -54,7 +54,7 @@ use super::selfblock::{taken, Occupancy, SelfBlock};
 use super::signalspeed::{Choice, SignalSpeeds, MATCH_LOOKAHEAD_SECTIONS};
 use crate::gamedata::{Detour, Draw, GameData, Stop, Timetable};
 use crate::json::{as_f64, as_str, obj_get};
-use crate::mapdata::{MapData, SegId, Signal};
+use crate::mapdata::{MapData, Route, SegId, Signal};
 
 pub const KMH: f64 = 1.0 / 3.6;
 const ACCEL: f64 = 0.7; // m/s2, as the game's AI (TrainAIController.acceleration)
@@ -1783,7 +1783,7 @@ impl Traffic {
                 s += self.router.length(seg);
                 here
             });
-            let Some((index, _)) = at.and_then(|i| self.match_route(sig, &train.route[i..])) else { continue };
+            let Some((index, _)) = at.and_then(|i| self.match_route(sig, &train.route[i..], Self::shunts_to(train, s_sig))) else { continue };
             track.extend(self.route_pieces(sig, index));
             locks.extend(self.path_locks(&self.map.signals[sig].routes[index - 1].segments).into_iter().map(|l| l.0));
         }
@@ -2466,12 +2466,39 @@ impl Traffic {
 
     /// 1-based index of the signal's route that fits the path `tail` (segments from the
     /// signal's segment on), or None; and whether the path ends before the route does.
-    fn match_route(&self, sig: usize, tail: &[SegId]) -> Option<(usize, bool)> {
+    /// Shunting routes end at a signal that counts for shunting trains only (MainSignal.
+    /// isRelevantForFilter), such as Hamburg's stop sign for trains that turn. Other trains run
+    /// past it on the route to the next main signal, which clears the sign for them; as the
+    /// target of their route it would stay at stop (RoutePathfinding, RouteSection.onRouteSet).
+    /// `shunts_to`: metres to the stop of a train that is shunting; the route may end at such a
+    /// signal behind it.
+    fn match_route(&self, sig: usize, tail: &[SegId], shunts_to: Option<f64>) -> Option<(usize, bool)> {
+        let ends_there = |i: usize| shunts_to.is_some_and(|stop| stop <= self.length_of_route(sig, i + 1) + 0.5);
+        self.best_route(sig, tail, |i, r| r.shunting && tail.starts_with(&r.segments) && ends_there(i))
+            .or_else(|| self.best_route(sig, tail, |_, r| !r.shunting))
+            .or_else(|| self.best_route(sig, tail, |_, _| true))
+    }
+
+    /// Metres from a signal to where its route (1-based) ends.
+    fn length_of_route(&self, sig: usize, index: usize) -> f64 {
+        self.route_pieces(sig, index).iter().map(|p| p.2 - p.1).sum()
+    }
+
+    /// Metres from route distance s to the stop the train goes to from there, if its routes to
+    /// that stop are for shunting (ControlCenterTrip.getCurrentFilter).
+    fn shunts_to(train: &Train, s: f64) -> Option<f64> {
+        let points = train.stop_points();
+        let stop = points.iter().find(|p| p.s > s)?;
+        train.chain[stop.key.trip].on_sight(stop.key.real).then_some(stop.s - s)
+    }
+
+    /// The route of a signal among those that `fits` allows that covers most of the path.
+    fn best_route(&self, sig: usize, tail: &[SegId], fits: impl Fn(usize, &Route) -> bool) -> Option<(usize, bool)> {
         let mut best: Option<(usize, (usize, f64, isize), bool)> = None;
         for (i, route) in self.map.signals[sig].routes.iter().enumerate() {
             let segs = &route.segments;
             let n = segs.len().min(tail.len());
-            if n == 0 || segs[..n] != tail[..n] {
+            if n == 0 || segs[..n] != tail[..n] || !fits(i, route) {
                 continue;
             }
             let key = (n, -route.priority, -(i as isize));
@@ -2567,7 +2594,7 @@ impl Traffic {
                 if train.signal_routes.iter().any(|e| e.signal == sig_id && (e.odo - odo).abs() < 1.0) {
                     continue;
                 }
-                let Some((index, partial)) = self.match_route(sig, &route[i..]) else {
+                let Some((index, partial)) = self.match_route(sig, &route[i..], Self::shunts_to(train, sd)) else {
                     self.stats.routes_unmatched += 1;
                     continue;
                 };
@@ -3802,7 +3829,9 @@ impl Traffic {
                     let pos = train.route.iter().position(|&s| s == e.segment);
                     let sig = map.signal_index.get(&e.signal).copied();
                     let index = match (pos, sig) {
-                        (Some(p), Some(si)) => self.match_route(si, &train.route[p..]).map(|m| m.0),
+                        (Some(p), Some(si)) => {
+                            self.match_route(si, &train.route[p..], Self::shunts_to(train, e.odo - train.odo)).map(|m| m.0)
+                        }
                         _ => None,
                     };
                     if index == Some(e.route) {
@@ -4799,6 +4828,52 @@ mod tests {
         assert!(ahead[2] > 20, "{ahead:?}");
         assert!(tr.stats.route_waits.get("maxBlocksAhead").is_some_and(|&n| n > 0), "{:?}", tr.stats.route_waits);
         assert!(berlin(7.0 * 60.0).is_none_or(|b| b.clearance.max_blocks_ahead.is_none()), "Berlin has an interlocking");
+    }
+
+    /// Routes that end at a signal for shunting trains are for those only: on the others' way the
+    /// sign (Hamburg's "Halt fuer Kehrfahrten" before Roedingsmarkt) would stay at stop.
+    #[test]
+    fn only_shunting_trains_get_shunting_routes() {
+        for (name, start) in [("Hamburg", 14.5 * 60.0), ("Berlin", 7.0 * 60.0)] {
+            let Some(mut tr) = city(name, start) else {
+                println!("SKIP: no {name} data");
+                continue;
+            };
+            // every sign on the way of another route: past it, up to it, and past it to a stop behind
+            let mut signs = 0;
+            for (i, sig) in tr.map.signals.iter().enumerate() {
+                for (n, short) in sig.routes.iter().enumerate().filter(|(_, r)| r.shunting) {
+                    let Some((o, over)) = sig.routes.iter().enumerate().find(|(_, r)| !r.shunting && r.segments == short.segments) else { continue };
+                    let (short, long) = (tr.length_of_route(i, n + 1), tr.length_of_route(i, o + 1));
+                    assert!(short + 1.0 < long, "{}: {short} {long}", sig.id);
+                    let matched = |to: Option<f64>| tr.match_route(i, &over.segments, to);
+                    assert_eq!(matched(None), Some((o + 1, false)), "{}", sig.id);
+                    assert_eq!(matched(Some(long)), Some((o + 1, false)), "{}", sig.id);
+                    assert_eq!(matched(Some(short - 5.0)), Some((n + 1, false)), "{}", sig.id);
+                    signs += 1;
+                }
+            }
+            let (mut past, mut shunting) = (0, 0);
+            for _ in 0..(20 * 60 * 2) {
+                tr.clock.advance(0.5);
+                tr.update(0.5);
+                for (kind, d) in std::mem::take(&mut tr.events) {
+                    let Some(t) = tr.trains.get(&(d.int("trainId") as u16)).filter(|_| kind == msg::ROUTE_SET) else { continue };
+                    let Some(e) = t.signal_routes.iter().find(|e| e.signal == d.str("signal")) else { continue };
+                    let sig = &tr.map.signals[tr.map.signal_index[&e.signal]];
+                    let route = &sig.routes[e.route - 1];
+                    let others = sig.routes.iter().any(|r| !r.shunting && r.segments == route.segments);
+                    if route.shunting && others {
+                        assert!(Traffic::shunts_to(t, e.odo - t.odo).is_some(), "train {} ({}) at {}", t.id, t.describe(), e.signal);
+                        shunting += 1;
+                    } else if sig.routes.iter().any(|r| r.shunting && r.segments == route.segments) {
+                        past += 1;
+                    }
+                }
+            }
+            println!("{name}: {signs} signs, {past} routes past one, {shunting} for shunting trains");
+            assert!(name != "Hamburg" || (signs > 0 && past > 0), "{signs} signs, {past} routes");
+        }
     }
 
     /// The reservation of Nm/4 (signal Nm#N4) counts arrivals, and any train still at the
