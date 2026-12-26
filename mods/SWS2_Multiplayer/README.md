@@ -19,7 +19,8 @@ In the game you start on foot at a station. To take over a train, sit down in it
 while it stands at a platform with open doors and confirm, as in the sandbox. You drive it
 from then on, also its next services, as long as it has one. At the end of each service the
 game's summary of your drive appears, and you choose whether to continue with the train's
-next service or give it back. With the game's setting **Uninterrupted Timetable
+next service or give it back. Where the train turns in a siding, the tasks lead you into
+it first: the summary comes there, before you change ends. With the game's setting **Uninterrupted Timetable
 Transitions** you go on without being asked. The sandbox's **Hand Over
 Service** lets the game's AI drive it for you, until you take control again: **Take
 Control** in the sandbox menu, or sit down in its cab (while the train stands). **Release

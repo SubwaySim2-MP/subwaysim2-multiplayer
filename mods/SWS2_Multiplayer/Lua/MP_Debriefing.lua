@@ -13,8 +13,12 @@
 -- The game shows this summary in its timetable mode; its sandbox, which the multiplayer mode is
 -- built on, goes on with the next service without asking. With the game's setting
 -- "Uninterrupted Timetable Transitions" (GameplaySettings.skipDebrief) it does so here too.
--- As in the timetable mode, a short service run to the other track belongs to the drive after
--- it (followupCount).
+--
+-- A service run (to the siding and back to the other platform) gets no summary of its own. As in
+-- the sandbox it is one task list with the service it follows: at the terminus the player stops,
+-- drives into the siding and changes ends there. The summary is a step of these tasks
+-- (addSummary): it comes in the siding, once the train stands there and before the player
+-- changes ends. After it the tasks just go on, nothing is worked out anew.
 --
 -- The world goes on behind the summary. When the train may leave and nobody decides, the
 -- server lets the AI drive after a while (PLAYER_IDLE, MP_Takeover:onIdle): the summary closes.
@@ -27,9 +31,7 @@
 
 MP_Debriefing = MP_Debriefing or {};
 
-MP_Debriefing.current	= nil;		-- { driving, freePlay, blackbox, name, nextTimetable, screen }
-
-local SHORT_RUN = 6;		-- min: a service run shorter than this gets no summary (SSB_ScenarioTimetableMode)
+MP_Debriefing.current	= nil;		-- { driving, freePlay, blackbox, name, nextTimetable, screen, task }
 
 local function T(...)
 	return MP_Texts.get(...);
@@ -39,16 +41,84 @@ local function log(text, ...)
 	MP_Net.log("[Debriefing] " .. text, ...);
 end;
 
---- How many services the player's tasks go on with after this one without a summary: one
---- after a short service run, else none.
+--- A service run without passengers.
+local function isRun(timetable)
+	if timetable == nil then
+		return false;
+	end;
+	local ok, hidden = pcall(function()
+		return timetable:isHidden();
+	end);
+	return timetable.isServiceRun == true or ok and hidden == true;
+end;
+
+local function skipsSummary()
+	return GameplaySettings ~= nil and GameplaySettings.skipDebrief == true;
+end;
+
+--- How many services the player's task list goes on with after this one: one if either of the
+--- two is a service run, or without summaries (the sandbox's own number), else none.
 function MP_Debriefing.followupCount(timetable)
-	if timetable == nil or MP_Takeover.nextService(timetable) == nil then
+	local nextTimetable = MP_Takeover.nextService(timetable);
+	if nextTimetable == nil then
 		return 0;
 	end;
-	local ok, short = pcall(function()
-		return timetable:isHidden() and timetable:getTravelTime() < SHORT_RUN;
-	end);
-	return ok and short and 1 or 0;
+	return (skipsSummary() or isRun(timetable) or isRun(nextTimetable)) and 1 or 0;
+end;
+
+--- The summary as a step of the player's tasks: done once the player goes on.
+local function newSummaryTask(scenario, completed)
+	local task = Task:new();
+	task.isTaskDisabled = function()
+		return false;
+	end;
+	task.update = function(t)
+		local driving = MP_Takeover.driving;
+		if t.opened or driving ~= nil and not MP_Takeover.isStanding(driving.composition) then
+			return;			-- drove past the stop before it: once the train stands
+		end;
+		t.opened = true;
+		if not MP_Debriefing:open(scenario, completed, t) then
+			t.done = true;
+		end;
+	end;
+	task.isCompleted = function(t)
+		return t.done == true;
+	end;
+	return task;
+end;
+
+--- Puts the summary into the player's new task list when it has a service and the service run
+--- after it: behind the stop where the run changes ends (the siding), so before the cab is
+--- switched off. A run that doesn't change ends: before it begins, at the terminus.
+---@param timetable table the list's first service
+---@return boolean added
+function MP_Debriefing.addSummary(scenario, timetable)
+	local run = scenario.lastPlayerTimetable;		-- the list's last service
+	if isRun(timetable) or not isRun(run) then
+		return false;
+	end;
+	local tasks = scenario.tasks.tasks;
+	local at = nil;			-- the task before the summary
+	for i, task in ipairs(tasks) do
+		if task.timetable == run then
+			if task.firstStopIndex ~= nil then			-- TaskAssignTimetable
+				at = i - 1;
+			elseif task.stopIndex ~= nil and run:getStop(task.stopIndex).turnAround and task:cast(TaskStopAtPlatform) ~= nil then
+				at = i;
+				break;
+			end;
+		end;
+	end;
+	if at == nil or at < 1 or tasks[at + 1] == nil then
+		log("No place for the summary of %s in the player's tasks", MP_Takeover.nameOf(timetable));
+		return false;
+	end;
+	local summary = newSummaryTask(scenario, timetable);
+	tasks[at]:setNextTask(summary);
+	summary:setNextTask(tasks[at + 1]);
+	table.insert(tasks, at + 1, summary);
+	return true;
 end;
 
 --- A new drive: the record of speeds and stops starts again.
@@ -61,25 +131,38 @@ end;
 --- The player's tasks are done (the scenario's onLastTaskCompleted).
 ---@return boolean handled false: the sandbox goes on as always
 function MP_Debriefing:onTasksCompleted(scenario)
+	local completed = scenario.lastPlayerTimetable or scenario.freePlay ~= nil and scenario.freePlay.serviceTimetable or nil;
+	if isRun(completed) then
+		return false;		-- the summary came before it
+	end;
+	return self:open(scenario, completed, nil);
+end;
+
+--- Shows the summary of the drive so far.
+---@param task table|nil the step of the task list it is; nil: the list is done
+---@return boolean opened
+function MP_Debriefing:open(scenario, completed, task)
 	local freePlay, driving = scenario.freePlay, MP_Takeover.driving;
 	if driving == nil or driving.mode ~= "player" or freePlay == nil or freePlay.serviceComposition ~= driving.composition then
 		return false;
 	end;
 	local blackbox = scenario.blackbox;
 	MP_Debriefing.startRecord(scenario);
-	if GameplaySettings ~= nil and GameplaySettings.skipDebrief then
+	if skipsSummary() then
 		return false;
 	end;
 
-	local completed = scenario.lastPlayerTimetable or freePlay.serviceTimetable;
 	local nextTimetable = MP_Takeover.nextService(completed);
-	scenario.currentTask = nil;		-- done; the next one comes with the decision
+	if task == nil then
+		scenario.currentTask = nil;		-- done; the next one comes with the decision
+	end;
 	self.current = {
 		driving			= driving,
 		freePlay		= freePlay,
 		blackbox		= blackbox,
 		name			= MP_Takeover.nameOf(completed, driving.service),
 		nextTimetable	= nextTimetable,
+		task			= task,
 	};
 	log("Train %d: %s completed", driving.trainId, self.current.name);
 	if nextTimetable == nil then
@@ -103,6 +186,12 @@ function MP_Debriefing:decide(goOn)
 		return;
 	end;
 	local freePlay = current.freePlay;
+	if goOn and current.task ~= nil then
+		current.task.done = true;		-- the service run's tasks follow
+		log("Train %d: the player goes on with %s", current.driving.trainId, MP_Takeover.nameOf(current.nextTimetable));
+		freePlay:showMessage(T("$MP_Takeover_NextService", MP_Takeover.nameOf(current.nextTimetable)));
+		return;
+	end;
 	if goOn then
 		local ok, continued = pcall(MP_Takeover.continueWithPlayer, MP_Takeover, freePlay);
 		if ok and continued then

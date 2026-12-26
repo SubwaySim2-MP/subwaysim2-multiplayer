@@ -51,7 +51,7 @@ local REPORT_INTERVAL	= 0.05;		-- s between position reports of a moving train
 local STILL_INTERVAL	= 0.1;		-- s: of a standing one, and between looks at its doors
 local ACCEL_LIMIT		= 4.0;		-- m/s2: more is no driving (a collision, put back)
 local REQUEST_TIMEOUT	= 5.0;		-- s waiting for the server's answer
-local RED_DISTANCE		= 10.0;		-- m before the red signal a train that passed it is put back (the server allows 50)
+local RED_DISTANCE		= 5.0;		-- m before the red signal a train that passed it is put back (the server allows 50; less: MP_Puppets.roomBehind)
 local FADE_OUT			= 0.5;		-- s until the screen is dark
 local DARK				= 1.5;		-- s it stays dark
 local FADE_IN			= 1.0;		-- s until it is back
@@ -256,6 +256,18 @@ function MP_Takeover:startDriving(pending)
 	end;
 end;
 
+--- The ControlCenter doesn't get the train's timetables: its local trip has no route sections
+--- of ours, and with orders it would plan routes and turnarounds from where the player took the
+--- train over (TaskAssignTimetable at each new service). The server sets the routes.
+local function keepFromControlCenter(composition)
+	composition.assignTimetable = nil;		-- the class's
+	local assignTimetable = composition.assignTimetable;
+	composition.assignTimetable = function(c, timetable, isClone, firstStopIndex)
+		c.timetable = nil;			-- nothing to take back there either
+		return assignTimetable(c, timetable, isClone, firstStopIndex, true);
+	end;
+end;
+
 --- The player drives our train: the sandbox's own take-over, from the stop stopIndex.
 ---@return boolean started (if not, nothing drives the train)
 function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
@@ -266,6 +278,7 @@ function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
 	composition:setIsAIControlled(false);
 	driving.ai = nil;
 	self:watchRedSignals(composition);
+	keepFromControlCenter(composition);
 	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
 	if not ok or not started then
 		log("Train %d: taking control failed: %s", driving.trainId, tostring(ok and reason or started));
@@ -275,6 +288,7 @@ function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
 	end;
 	driving.mode, driving.idle = "player", nil;
 	driving.playerTimetable, driving.playerStop = timetable, stopIndex;
+	MP_Debriefing.addSummary(freePlay.scenario, timetable);
 	freePlay:showMessage("$SSB_FreePlay_ServiceTakenOver", serviceName(driving));
 	log("Train %d: the player has control", driving.trainId);
 	return true;
@@ -329,6 +343,9 @@ function MP_Takeover:guard(ai, timetable)
 end;
 
 function MP_Takeover.unguard(composition)
+	if composition ~= nil then
+		rawset(composition, "assignTimetable", nil);		-- keepFromControlCenter
+	end;
 	if composition ~= nil and composition.mpDestroyGuard then
 		rawset(composition, "destroy", nil);		-- the class's again
 		composition.mpDestroyGuard, composition.mpNoDestroy, composition.mpDestroyWarned = nil, nil, nil;
@@ -421,7 +438,9 @@ function MP_Takeover:updatePutBack()
 		composition:setCurrentSpeed(0);
 		if putBack.placed == nil and time > FADE_OUT then
 			local direction = composition:getActiveDirection() == -1 and -1 or 1;
-			local ok, placed = pcall(MP_Puppets.putBack, composition, direction, RED_DISTANCE);
+			local ok, placed = pcall(function()
+				return MP_Puppets.putBack(composition, direction, MP_Puppets.roomBehind(composition, direction, RED_DISTANCE));
+			end);
 			putBack.placed = ok and placed;
 			if putBack.placed then
 				-- the signal's "stop" is no limit yet, the one before it counts again
@@ -503,6 +522,7 @@ function MP_Takeover:continueWithPlayer(freePlay)
 	scenario.lastPlayerVehicle = vehicle;
 	freePlay.serviceTimetable, freePlay.serviceStopIndex = timetable, 1;
 	driving.playerTimetable, driving.playerStop = timetable, 1;
+	MP_Debriefing.addSummary(scenario, timetable);
 	scenario:startTask(scenario.tasks:getTask());
 	log("Train %d: the player goes on with its next service", driving.trainId);
 	return true;
@@ -550,6 +570,10 @@ function MP_Takeover:updatePlayerStop()
 	local driving = self.driving;
 	local task = g_scenario ~= nil and g_scenario.currentTask or nil;
 	if task ~= nil and task.stopIndex ~= nil and task.timetable ~= nil then
+		local freePlay = driving.freePlay;
+		if task.timetable ~= driving.playerTimetable and freePlay ~= nil and freePlay.serviceComposition == driving.composition then
+			freePlay.serviceTimetable, freePlay.serviceStopIndex = task.timetable, task.stopIndex;		-- a service run in the same task list
+		end;
 		driving.playerTimetable, driving.playerStop = task.timetable, task.stopIndex;
 	end;
 	return driving.playerTimetable, driving.playerStop;

@@ -737,16 +737,29 @@ def main():
     check(len(r) >= 3 and all(x.distance == before.distance and x.speed == 0 for x in r) and before.distance <= signal,
           "the others see it stand before the signal")
     play(0.3)
-    check(abs(g.puppet().x - (signal - 10)) < 0.1 and g.puppet().located == g.puppet().x and g.puppet().signalsReset is not None
-          and L.eval("table.concat(fades, ',')") == "1", "put back 10 m before the signal while it is dark")
+    check(abs(g.puppet().x - (signal - 5)) < 0.1 and g.puppet().located == g.puppet().x and g.puppet().signalsReset is not None
+          and L.eval("table.concat(fades, ',')") == "1", "put back 5 m before the signal while it is dark")
     check(L.eval("puppet().speedLimits[1]") == 50, "with the speed limit it had before the signal")
     play(1.5)
     check(L.eval("table.concat(fades, ',')") == "1,0" and L.eval("MP_Takeover.putBack") is None
           and L.eval("lastMessage()") == "You passed a red signal. Your train is back in front of it.", "then the screen is back, the player is told")
-    check(abs(reports()[-1].distance - (signal - 10)) < 0.1 and L.eval("MP_Takeover.getMode()") == "player", "reported from there, the player still drives")
+    check(abs(reports()[-1].distance - (signal - 5)) < 0.1 and L.eval("MP_Takeover.getMode()") == "player", "reported from there, the player still drives")
     x = g.puppet().x
     play(1, 5.0)
     check(abs(g.puppet().x - x - 5) < 0.2, "and can drive on")
+    L.execute('''SignalChannel = { VisualLocation = 1 }
+      behind = 7   -- m from the train's rear to a signal for the other way
+      function g_controlCenter:getNextSignalTriggers(channel, segment, distance, class, relevance, range)
+        local s = { getSegmentAndDistance = function() return segment, distance + behind end }
+        if behind < range then return {}, { s } end
+        return {}, {}
+      end''')
+    for behind, metres in ((7, 4.5), (1, 2), (30, 5)):
+        x = g.puppet().x
+        L.execute(f"behind = {behind}; puppet():onPassedStopSignal('S2')")
+        play(3)
+        check(abs(x - g.puppet().x - metres) < 0.1, f"a signal for the other way {behind} m behind it: put back {metres} m")
+    L.execute("g_controlCenter.getNextSignalTriggers = nil")
     L.execute("fades = {}; noTrack = true; puppet():onPassedStopSignal('S2')")
     x = g.puppet().x
     play(3)

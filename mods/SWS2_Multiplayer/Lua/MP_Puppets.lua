@@ -64,7 +64,9 @@ local PATH_INTERVAL		= 0.2;		-- s between path lookups per train
 local HOP_LIMIT			= 24;		-- segments to search for the server's position
 local MAX_FOLLOW		= 800;		-- m: further ahead, respawn at the server's position
 local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove past it)
-local PUT_BACK			= 5.0;		-- m the train of a player stands behind ours: it was put back
+local PUT_BACK			= 3.0;		-- m the train of a player stands behind ours: it was put back
+local REAR_ROOM			= 2.5;		-- m its rear stays before a signal behind it
+local PUT_BACK_MIN		= 2.0;		-- m a train is put back at least: the signal it passed is ahead of it again
 local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap, clearly behind
 local GAIN_NEAR			= 1.2;		-- 1/s: near the server's train
 local CREEP				= 0.2;		-- m/s: the last centimetres to a standing train
@@ -153,13 +155,16 @@ end;
 
 --- Leading end of the composition when it drives in `direction`, as a position heading
 --- the way it drives.
-function MP_PuppetController:getLeadingEnd(direction)
-	local composition = self.trainComposition;
+local function leadingEnd(composition, direction)
 	if direction > 0 then
 		return composition:getTrainFront(true, true);
 	end;
 	local segment, distance = composition:getTrainRear(true, true);
 	return RailwaySystem.flipSegment(segment, distance);
+end;
+
+function MP_PuppetController:getLeadingEnd(direction)
+	return leadingEnd(self.trainComposition, direction);
 end;
 
 --- Gap from a leading end to the server's front along the track: positive when the
@@ -251,6 +256,29 @@ function MP_PuppetController:updateGap(state, dt)
 	end;
 	self.gap = self.gap - step + (state.distance - self.gapDistance);
 	self.gapDistance = state.distance;
+end;
+
+--- How far a train may be put back without passing a signal behind it that counts for the other
+--- way: in a siding the one the train leaves by after changing ends. Beyond it the train would
+--- get no route from it.
+---@param direction integer the way it was going (its active direction)
+---@return number metres at most `metres`
+function MP_Puppets.roomBehind(composition, direction, metres)
+	local ok, room = pcall(function()
+		local segment, distance = leadingEnd(composition, -direction);
+		local _, signals = g_controlCenter:getNextSignalTriggers(SignalChannel.VisualLocation, segment, distance, nil, nil, metres + REAR_ROOM);
+		if signals == nil or signals[1] == nil then
+			return metres;
+		end;
+		local signalSegment, signalDistance = signals[1]:getSegmentAndDistance();
+		local connected, length = RailwaySystem.getDistanceBetweenSegments(segment, distance, signalSegment, signalDistance, HOP_LIMIT);
+		return connected and length ~= nil and length - REAR_ROOM or metres;
+	end);
+	if not ok then
+		log("Cannot look for signals behind the train: %s", tostring(room));
+		return metres;
+	end;
+	return math.max(PUT_BACK_MIN, math.min(room, metres));
 end;
 
 --- Puts a train back along the track it came on, without driving there: no signals are

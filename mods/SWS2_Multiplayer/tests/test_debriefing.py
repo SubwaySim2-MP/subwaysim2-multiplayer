@@ -3,7 +3,9 @@
 test_puppets.py's track, sandbox and take-over, plus a model of the game's screens
 (g_GUI, SSB_Debriefing, SSB_Legend). The player finishes a service: the game's summary
 shows the drive, "Continue" goes on with the train's next service, "Release Train" gives
-the train back, and nobody leaves the server by it.
+the train back, and nobody leaves the server by it. At a terminus with a siding the summary
+comes in the siding, as a step of the task list the service and the service run to the other
+platform have in common; with the game's Lua (MP_GAME_LUA) that list comes from the game's own SSB_TaskStack.
 
   pip install lupa
   python tests/test_debriefing.py
@@ -17,6 +19,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_puppets as base  # noqa: E402
 
 GAME = r'''
+Task = {}
+Task.__index = Task
+function Task:new() return setmetatable({}, Task) end
+function Task:setNextTask(t) self.nextTask = t end
+function Task:getNextTask() return self.nextTask end
+function Task:onTaskStarted() end
+function Task:update() end
+function Task:cast(class) if self.class == class then return self end end
+TaskStopAtPlatform = {}
+function Task:isCompleted() return self.waits ~= true end
 -- the game's screens
 g_GUI = { closed = 0 }
 function g_GUI:showScreen(s) self.activeScreen = s; return s end
@@ -66,16 +78,15 @@ function freePlay:startService(composition, timetable, ...)
 end
 function freePlay:_clearService() self.service, self.serviceComposition, self.serviceTimetable = nil, nil, nil; scenario.lastPlayerTimetable = nil end
 
-function service(id, hidden, minutes)
+function service(id, hidden)
   local t = setmetatable({ id = id }, TT)
   t.isHidden = function() return hidden == true end
-  t.getTravelTime = function() return minutes or 40 end
   return t
 end
--- first -> second -> (short run) -> third -> parked
-first, second, short, third, depot = service("first"), service("second"), service("short", true, 3), service("third"), service("depot")
+-- first -> second -> third -> parked
+first, second, third, depot = service("first"), service("second"), service("third"), service("depot")
 depot.parks = true
-first.followup, second.followup, short.followup, third.followup = second, short, third, depot
+first.followup, second.followup, third.followup = second, third, depot
 
 -- the player takes over the train and drives the service `timetable`
 function takeOver(timetable)
@@ -97,6 +108,80 @@ function frame()
   MP_Puppets:updateNoPause(1 / 60); MP_Takeover:updateNoPause(1 / 60); MP_Debriefing:updateNoPause(1 / 60)
 end
 function handedBack() return #sentOf(MP_Msg.HANDBACK) end
+'''
+
+# the game's classes around SSB_TaskStack; a task is its name
+TASK_STACK = r'''
+function InitializeClassReference() end
+function include() end
+function Class(name, current, parent)
+  local c = current or {}
+  c.__index = c
+  c.class = function() return c end
+  c.emptyNew = function() return setmetatable({}, c) end
+  return setmetatable(c, { __index = parent })
+end
+TaskStack = {}
+function getNoNil(a, b) if a == nil then return b end return a end
+function ifelse(c, a, b) if c then return a end return b end
+EGenericTaskType = setmetatable({}, { __index = function(_, k) return k end })
+'''
+PARACELSUS_BAD = r'''
+local function kind(class, word)
+  _G[class] = { new = function(_, vehicle, tt, i)
+    local t = Task:new()
+    t.class = _G[class]
+    t.timetable = type(tt) == "table" and tt or nil
+    if class == "TaskAssignTimetable" then t.firstStopIndex, t.text = i, word .. " " .. tt.id
+    elseif type(i) == "number" then t.stopIndex, t.text = i, word .. " " .. tt:getStop(i).platform
+    else t.text = word end
+    return t
+  end }
+end
+kind("TaskAssignTimetable", "assign"); kind("TaskStopAtPlatform", "stop"); kind("TaskWaitForDeparture", "wait")
+kind("TaskTimetableTransition", "transition"); kind("TaskEnterCab", "leave the cab")
+local words = { OpenDoors = "open", CloseDoors = "close" }
+function SSB_TaskStack:shouldAddTask(t) return t ~= false end
+TaskSetManualSwitch = { new = function() return false end }
+function SSB_TaskStack:addGenericTasks(what, vehicle, a, i)
+  local t = Task:new()
+  t.text = (words[what] or what) .. (type(a) == "number" and " " .. a or words[what] and " " .. a:getStop(i).platform or "")
+  self:addTask(t)
+end
+PB = { nameShort = "PB", getPlatform = function(_, n) return { segments = { n }, platformSide = 1, sourceDistance = 0, targetDistance = 1 } end }
+local function stops(tt, ...)
+  tt.isAssignable = true
+  tt.stops = { ... }
+  for _, s in ipairs(tt.stops) do s.station = PB; s.openDoors = not tt.isServiceRun end
+  function tt:getInitialDirection() end
+  function tt:getNumStops() return #self.stops end
+  function tt:getStop(i) return self.stops[i] end
+  function tt:getLastStop() return self.stops[#self.stops] end
+  function tt:dontCloseDoorsAtStop() return false end
+  function tt:getPassengerServiceForSetup() if self.isServiceRun then return self.followup end return self end
+  function tt:getFinalDepartureFromStop(i) return 0, self, i end
+end
+stops(arrival, { platform = "0", direction = 1 }, { platform = "2", direction = 1 })
+stops(run, { platform = "2", direction = 1 }, { platform = "3", direction = 1, turnAround = true }, { platform = "1", direction = 2 })
+stops(leaving, { platform = "1", direction = 2 }, { platform = "0", direction = 2 })
+run.sourceTimetable, leaving.sourceTimetable = arrival, run
+-- the tasks from the arrival on; direction: which way round the train is
+function listAt(direction)
+  local composition = {
+    getActiveDirection = function() return direction end, isAvailableForPassengers = function() return true end,
+    getActiveCab = function() return { getCabOrientation = function() return direction end } end,
+    getCabForDirection = function() return { getVehicle = function() return { contentName = "H" } end } end,
+    occupiesSection = function() return true, direction end,
+  }
+  local stack = SSB_TaskStack:new()
+  stack:setMainVehicle({ getTrainComposition = function() return composition end }, false)
+  local s = { tasks = stack }
+  s.lastPlayerTimetable = stack:generateFromTimetable(arrival, MP_Debriefing.followupCount(arrival), true, 1, true)
+  MP_Debriefing.addSummary(s, arrival)
+  local out, t = {}, stack.tasks[1]
+  while t ~= nil do out[#out + 1] = t.text or "summary"; t = t.nextTask end
+  return table.concat(out, ", ")
+end
 '''
 
 fails = []
@@ -141,13 +226,87 @@ def main():
     ex("for i = 1, 30 do frame() end")
     check(ev("getmode()") == "player" and ev("g_GUI.activeScreen") is None, "the player drives on, once")
     ex("complete()")
-    check(ev("actions.UI_Select.text") == "Continue: U2 (short)", "the next one is a short service run")
-    ex("actions.UI_Select.run()")
-    check(ev("scenario.tasks.generated.timetable == short") and ev("scenario.tasks.generated.count") == 1,
-          "it belongs to the drive after it: no summary in between")
+    check(ev("actions.UI_Select.text") == "Continue: U2 (third)", "and the one after it")
+
+    print("== a service run to the other platform")
+    ex("actions.UI_Back.run(); for i = 1, 5 do frame() end")
+    ex("""function service_(id, run) local t = service(id, run); t.isServiceRun = run; return t end
+      arrival, run, leaving = service_("arrival", false), service_("run", true), service_("leaving", false)
+      siding = { turnAround = true }
+      function run:getStop(i) return i == 2 and siding or {} end
+      arrival.followup, run.followup, leaving.followup = run, leaving, depot
+      -- the list as the game builds it: the service, then the run's timetable and its stops
+      generate = scenario.tasks.generateFromTimetable
+      function scenario.tasks:generateFromTimetable(tt, count, ...)
+        local last = generate(self, tt, count, ...)
+        self.tasks = {}
+        local function add(name, tt, i, assign) local t = Task:new(); t.name, t.timetable, t.waits = name, tt, true
+          if assign then t.firstStopIndex = 1 else t.stopIndex, t.class = i, TaskStopAtPlatform end
+          if #self.tasks > 0 then self.tasks[#self.tasks]:setNextTask(t) end; table.insert(self.tasks, t) end
+        for _, x in ipairs(last ~= tt and { tt, last } or { tt }) do add("assign " .. x.id, x, 1, true); add("stop " .. x.id, x, 2); if x == run then add("back " .. x.id, x, 3) end end
+        return last
+      end
+      function names() local n = {}; for _, t in ipairs(scenario.tasks.tasks) do n[#n + 1] = t.name or "summary" end; return table.concat(n, ", ") end
+      -- the current task is done: BaseScenario.updateTasks
+      function nextTask() local t = scenario.currentTask.nextTask; scenario.currentTask = t; if t ~= nil then t:onTaskStarted(); t:update(0.001) end end""")
+    check([ev(f"MP_Debriefing.followupCount({t})") for t in ("arrival", "run", "leaving", "first")] == [1, 1, 0, 0], "service and run are one list")
+    ex("takeOver(arrival); scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true)")
+    check(ev("MP_Debriefing.addSummary(scenario, arrival)") and ev("names()") == "assign arrival, stop arrival, assign run, stop run, summary, back run",
+          "the summary comes after the stop in the siding")
+    ex("record = scenario.blackbox; scenario.currentTask = scenario.tasks.tasks[4]; puppet().currentSpeed = 3; nextTask()")
+    check(ev("g_GUI.activeScreen") is None and not ev("scenario.currentTask:isCompleted()"), "not while the train moves (it drove past the stop)")
+    ex("puppet().currentSpeed = 0; scenario.currentTask:update(0.02); opened = MP_Debriefing.current; scenario.currentTask:update(0.02)")
+    check(ev("opened ~= nil and MP_Debriefing.current == opened"), "opened once")
+    check(ev("g_GUI.activeScreen.blackbox == record") and ev("texts.TextBlock_Evaluation") == "Service completed: U2 (arrival)"
+          and ev("actions.UI_Select.text") == "Continue: U2 (run)" and not ev("scenario.currentTask:isCompleted()"), "shown in the siding, the tasks wait")
+    ex("generated = scenario.tasks.generated; frame(); actions.UI_Select.run()")
+    check(ev("scenario.currentTask:isCompleted()") and ev("scenario.tasks.generated == generated") and ev("lastMessage()") == "Next service: U2 (run)",
+          "continue: the same tasks go on, none are made anew")
+    ex("scene = g_scenario; g_scenario = scenario; nextTask(); MP_Takeover:updatePlayerStop(); g_scenario = scene; for i = 1, 10 do frame() end")
+    check(ev("scenario.currentTask.name") == "back run" and ev("freePlay.serviceTimetable == run") and ev("getmode()") == "player", "on to the other platform")
+    ex("n = sandboxCompleted; complete(); for i = 1, 5 do frame() end")
+    check(ev("g_GUI.activeScreen") is None and ev("sandboxCompleted") == ev("n") + 1 and ev("freePlay.serviceTimetable == leaving") and ev("names()") == "assign leaving, stop leaving",
+          "no summary after the run: on with the next service")
+    ex("scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival); sent = {}")
+    ex("scenario.currentTask = scenario.tasks.tasks[4]; nextTask(); actions.UI_Back.run(); for i = 1, 3 do frame() end")
+    check(ev("handedBack()") == 1 and ev("g_GUI.activeScreen") is None, "or released in the siding")
+    ex("siding.turnAround = false; takeOver(arrival); scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)")
+    check(ev("names()") == "assign arrival, stop arrival, summary, assign run, stop run, back run", "a run without a change of ends: at the terminus")
+    ex("siding.turnAround = true; MP_Takeover:handBack('test'); for i = 1, 5 do frame() end")
+    ex("takeOver(arrival); GameplaySettings.skipDebrief = true")
+    check(ev("MP_Debriefing.followupCount(first)") == 1, "without summaries the sandbox's own number")
+    ex("scenario.lastPlayerTimetable = scenario.tasks:generateFromTimetable(arrival, 1, true, 1, true); MP_Debriefing.addSummary(scenario, arrival)")
+    ex("scenario.currentTask = scenario.tasks.tasks[4]; nextTask()")
+    check(ev("scenario.currentTask:isCompleted()") and ev("g_GUI.activeScreen") is None, "and the step is skipped")
+    ex("GameplaySettings.skipDebrief = false; scenario.tasks.generateFromTimetable = generate; MP_Takeover:handBack('test'); for i = 1, 5 do frame() end")
+
+    print("== the ControlCenter")
+    ex("""orders = {}
+      function Composition:assignTimetable(tt, isClone, first, dontInform) orders[#orders + 1] = tostring(dontInform); self.timetable = tt end
+      takeOver(first); puppet():assignTimetable(second, true, 1); assigned = puppet().timetable == second; MP_Takeover:handBack('test')""")
+    check(ev("assigned") and ev("orders[1]") == "true" and ev("rawget(puppet(), 'assignTimetable')") is None,
+          "gets no orders for the train the player drives, as long as they do")
+    ex("Composition.assignTimetable = nil; for i = 1, 5 do frame() end")
+
+    print("== the game's task list at a terminus with a siding")
+    game = os.path.join(os.environ.get("MP_GAME_LUA", ""), "..", "..", "Plugins", "SubwaySim_Content", "SubwaySim2_Core", "Content", "Lua", "Scenarios", "SSB_TaskStack.lua")
+    if not os.path.isfile(game):
+        print("SKIP: no game Lua (MP_GAME_LUA)")
+    else:
+        ex(TASK_STACK)
+        with open(game, encoding="utf-8") as f:
+            ex(f.read())
+        ex(PARACELSUS_BAD)
+        expected = {1: "stop 2, open 2, wait 2, close 2, assign run, transition, stop 2, wait 2, stop 3, summary, Logout, DeactivateCab, ActivateCab -1, Login, wait 3, stop 1, wait 1"}
+        expected[-1] = expected[1].replace("ActivateCab -1", "ActivateCab 1")
+        for direction, text in expected.items():
+            got = ev(f"listAt({direction})")
+            check(text in got, f"train the {'other' if direction < 0 else 'one'} way round: the summary in the siding, then the cab change there")
+            if text not in got:
+                print("     ", got)
 
     print("== release")
-    ex("complete(); actions.UI_Back.run()")
+    ex("takeOver(second); complete(); actions.UI_Back.run()")
     check(ev("leftServer") == 0, "the game's way back to the main menu is not taken")
     ex("frame()")
     check(ev("MP_Takeover.driving") is None and ev("handedBack()") == 1 and ev("g_GUI.activeScreen") is None, "the server gets the train back")
@@ -182,15 +341,15 @@ def main():
     ex("for i = 1, 60 do frame() end")
 
     print("== the game's setting for uninterrupted transitions")
-    ex("takeOver(first); GameplaySettings.skipDebrief = true; complete()")
+    ex("sandboxCompleted = 0; takeOver(first); GameplaySettings.skipDebrief = true; complete()")
     check(ev("g_GUI.activeScreen") is None and ev("sandboxCompleted") == 1 and ev("freePlay.serviceTimetable == second"), "no summary, on with the next service")
-    ex("GameplaySettings.skipDebrief = false")
+    ex("GameplaySettings.skipDebrief = false; MP_Takeover:handBack('test'); for i = 1, 5 do frame() end")
 
     print("== the screen does not work")
-    ex("brokenScreen = true; complete(); for i = 1, 5 do frame() end")
-    check(ev("g_GUI.activeScreen") is None and "Do you want to continue with U2 (short)?" in (ev("freePlay.question") or ""), "at least the question")
+    ex("takeOver(second); brokenScreen = true; complete(); for i = 1, 5 do frame() end")
+    check(ev("g_GUI.activeScreen") is None and "Do you want to continue with U2 (third)?" in (ev("freePlay.question") or ""), "at least the question")
     ex("freePlay.yes()")
-    check(ev("freePlay.serviceTimetable == short") and ev("getmode()") == "player", "and its answer")
+    check(ev("freePlay.serviceTimetable == third") and ev("getmode()") == "player", "and its answer")
 
     print("== not our business")
     ex("MP_Takeover:handBack('test')")
