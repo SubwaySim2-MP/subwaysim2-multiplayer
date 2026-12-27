@@ -149,7 +149,45 @@ def run(delay, jitter, loss, seconds=130, near=True, seed=1):
     return errors, accels, respawned, clock_error
 
 
+def names():
+    """The service a train runs, in the player list and the server info, also after its next trip began."""
+    L = client()
+    L.execute('''
+      SSB_BaseScenario, SSB_ScenarioSandboxMode = {}, {}
+      for _, tt in ipairs(timetableList) do tt.line = "U2" end
+      timetableList[3].line = "U1"
+      SSB_FreePlayController.getServiceName = function(tt) return tt.line .. " (" .. tt.id .. ")" end''')
+    for script in ("MP_Takeover", "MP_GameMode"):
+        with open(os.path.join(base.LUA_DIR, script + ".lua"), encoding="utf-8") as f:
+            L.execute(f.read())
+    L.execute('''
+      MP_Session.players = { { id = 3, name = "Ann", rtt = 20 }, { id = 9, name = "Bob", rtt = 30 } }
+      MP_Session.server.serverName = "Test"
+      DAY = math.floor(os.time({ year = 2026, month = 12, day = 16, hour = 12 }) / 86400)
+      function trip(key, doors) MP_World:onReliableMessage(MP_Msg.TRAIN_STOP, { trainId = 5, load = 0, doors = doors or 1, tripKey = key, tripDay = DAY, stopIndex = 1 }) end
+      function service() return MP_World.trains[5].service end
+      function bob() return MP_GameMode.getPlayerListText():match("Bob[^\\n]*") end
+      MP_World:onReliableMessage(MP_Msg.TRAIN_REMOVE, { trainId = 5 })
+      MP_World:onReliableMessage(MP_Msg.TRAIN_SPAWN, { trainId = 5, line = "U2", service = "U2 07:30 Zo->MB", composition = "C", length = 60,
+        hidden = 0, load = 0, tripKey = "Zo:0450_MB:0470", tripDay = DAY, stopIndex = 1, baseComposition = "", cars = "", course = 0 })
+      MP_World:onReliableMessage(MP_Msg.TRAIN_CONTROL, { trainId = 5, playerId = 9 })''')
+    print("== the name of a player's service")
+    check(L.eval("bob()") == "Bob, 30 ms: drives U2 (26-12-16_Zo:0450_MB:0470)", "the player list has the sandbox's name of the service")
+    L.execute('trip("Zo:0450_MB:0470")')
+    check(L.eval("service()") == "U2 07:30 Zo->MB", "another stop of the same trip: the server's name stays")
+    L.execute('trip("MB:0480_Zo:0500")')
+    check(L.eval("bob()") == "Bob, 30 ms: drives U1 (26-12-16_MB:0480_Zo:0500)", "the next trip: the player list has its name")
+    check(L.eval("service()") == "U1 08:00 MB->Zo", "so has the log, with the new line")
+    L.execute('trip("S_BO:1451_CS_BT:1466_SR")')
+    check(L.eval("bob()") == "Bob, 30 ms: drives U1 00:11 S_BO->CS_BT", "a trip without a timetable here: named after its id")
+    L.execute('MP_World:onReliableMessage(MP_Msg.TRAIN_CONTROL, { trainId = 5, playerId = 3 }); '
+              'MP_Takeover.driving = { trainId = 5, composition = { timetable = timetableList[2] } }')
+    check("You: player 3, driving U2 (26-12-16_Zo:0450_MB:0470)" in L.eval("MP_GameMode.getServerInfoText()"),
+          "one's own train: the service in the cab, in the server info")
+
+
 def main():
+    names()
     print("== a player's train on other screens")
     cases = [
         # ms one way, jitter, loss, near; allowed error: typical (95 %), worst

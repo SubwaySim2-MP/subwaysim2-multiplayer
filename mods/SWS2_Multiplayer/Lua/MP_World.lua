@@ -173,6 +173,28 @@ function MP_World:onMessage(msgType, data)
 	return false;
 end;
 
+--- The server names a train only once, in TRAIN_SPAWN ("U3 14:27 WA->K"). With its next trip
+--- the train gets that trip's name, from the id "WA:0867_K:0907".
+local function setTrip(train, tripKey, tripDay)
+	local changed = tripKey ~= train.tripKey or tripDay ~= train.tripDay;
+	train.tripKey, train.tripDay = tripKey, tripDay;
+	if not changed or tripKey == nil or tripKey == "" then
+		return;
+	end;
+	local timetable = MP_Puppets ~= nil and MP_Puppets:findTimetable(tripKey, tripDay) or nil;
+	if timetable ~= nil then
+		train.line = timetable.line or "";
+	end;
+	local first, minute, last = tripKey:match("^(.-):(%-?%d+)_(.+):%-?%d+");
+	if first == nil then
+		train.service = tripKey;
+		return;
+	end;
+	minute = tonumber(minute) % 1440;
+	train.service = string.format("%s %02d:%02d %s->%s", train.line ~= nil and train.line ~= "" and train.line or "service",
+		math.floor(minute / 60), minute % 60, first, last);
+end;
+
 function MP_World:onReliableMessage(msgType, data)
 	if msgType == MP_Msg.TRAIN_SPAWN then
 		if self.trains[data.trainId] == nil then
@@ -202,8 +224,7 @@ function MP_World:onReliableMessage(msgType, data)
 		if train ~= nil then
 			train.load		= data.load;
 			train.doors		= data.doors ~= 0 and "open" or "closed";
-			train.tripKey	= data.tripKey;
-			train.tripDay	= data.tripDay;
+			setTrip(train, data.tripKey, data.tripDay);
 			train.stopIndex	= data.stopIndex;
 			train.atStop	= data.stopIndex;	-- standing at this stop (TRAIN_SPAWN: heading for it)
 			train.departed	= false;

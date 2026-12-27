@@ -372,7 +372,7 @@ function MP_GameMode.getPlayerListText()
 	local driving = {};
 	for _, train in pairs(MP_World.trains or {}) do
 		if train.driverId ~= nil then
-			driving[train.driverId] = train.service ~= nil and train.service ~= "" and train.service or ("train " .. tostring(train.id));
+			driving[train.driverId] = MP_Takeover.nameOfTrain(train);
 		end;
 	end;
 
@@ -441,7 +441,7 @@ function MP_GameMode.getServerInfoText()
 		if train.driverId ~= nil then
 			driven = driven + 1;
 			if train.driverId == server.playerId then
-				myTrain = train.service ~= nil and train.service ~= "" and train.service or ("train " .. tostring(id));
+				myTrain = MP_Takeover.nameOfTrain(train);
 			end;
 		elseif MP_Takeover ~= nil and MP_Takeover.canTakeOver(id) then
 			free = free + 1;

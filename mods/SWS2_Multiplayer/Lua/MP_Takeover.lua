@@ -141,6 +141,15 @@ end;
 
 MP_Takeover.nameOf = nameOf;
 
+--- The name of the service a server train runs now, also of another player's.
+function MP_Takeover.nameOfTrain(train)
+	local driving = MP_Takeover.driving;
+	local timetable = driving ~= nil and driving.trainId == train.id and driving.composition.timetable
+		or MP_Puppets:findTimetable(train.tripKey, train.tripDay);
+	local name = nameOf(timetable, train.service);
+	return name ~= "?" and name or "train " .. tostring(train.id);
+end;
+
 local function serviceName(driving)
 	return nameOf(driving.composition.timetable, driving.service);
 end;
