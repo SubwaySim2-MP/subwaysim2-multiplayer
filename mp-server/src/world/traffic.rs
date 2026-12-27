@@ -3849,9 +3849,8 @@ impl Traffic {
                 }
                 self.schedule_preclear(train);
                 train.turn_pending = !train.drives_on() && self.needs_turn(train); // the next trip may leave the other way
-                if train.boards_at_stop() {
-                    train.ready_at = train.ready_at.max(self.clock.minutes + MIN_DWELL / 60.0); // it boards anew
-                }
+                let dwell = train.stop().map_or(0.0, Self::min_dwell);
+                train.ready_at = train.ready_at.max(self.clock.minutes + dwell); // the time to board starts anew
                 return; // dwell on: the next trip starts here
             }
             NextStop::Next => {}
@@ -3946,6 +3945,19 @@ impl Traffic {
         train.stop_index + 1 >= train.n_real()
             && train.chain.get(train.trip_index + 1).is_some_and(|t| !t.is_service_run && !t.real.is_empty())
             && self.peek_next_stop(train).is_none()
+    }
+
+    /// Does the next trip start at once (Timetable.dontCloseDoorsAtStop)? The doors stay open for
+    /// it, or open for it after a service run.
+    fn next_trip_starts_at_once(&self, train: &Train) -> bool {
+        let opens = train.stop().is_some_and(|s| s.open_doors);
+        (train.doors == Doors::Open || (train.doors == Doors::Closed && opens && !train.boards_at_stop())) && self.next_trip_boards_here(train)
+    }
+
+    /// min a train stands at least at a stop with doors, also where they stay shut
+    /// (TrainAIController.updateWaitForDeparture: boardingTime).
+    fn min_dwell(stop: &Stop) -> f64 {
+        if stop.open_doors && stop.stop_at_station { MIN_DWELL / 60.0 } else { 0.0 }
     }
 
     /// Is it time to leave the stop, whatever the signal shows
@@ -4145,8 +4157,7 @@ impl Traffic {
         } else {
             self.notify_stop(train); // no doors: displays still move on
         }
-        let dwell = if stop.open_doors && stop.stop_at_station { MIN_DWELL } else { 0.0 };
-        train.ready_at = now + dwell / 60.0;
+        train.ready_at = now + Self::min_dwell(&stop);
         train.depart_at = train.stop_departure(train.stop_key());
         train.stop_odo = train.odo + train.target.unwrap_or(0.0).max(0.0);
         train.take_next(); // the way on, planned and perhaps set already
@@ -4721,11 +4732,14 @@ impl Traffic {
             train.cab_rear_leads = train.rear_leads;
         }
         if train.state == State::Dwell {
-            if train.doors == Doors::Open && !train.turn_pending && now >= train.turning_until && self.next_trip_boards_here(train) {
-                // as the game's AI (Timetable.dontCloseDoorsAtStop): the doors stay open and
-                // the next trip starts at once, after changing ends if it leaves the other way
+            if !train.turn_pending && now >= train.turning_until && self.next_trip_starts_at_once(train) {
+                // after changing ends if it leaves the other way
                 self.depart(train);
-                self.notify_stop(train);
+                if train.doors == Doors::Closed && train.boards_at_stop() {
+                    self.open_doors(train, false); // after a service run
+                } else {
+                    self.notify_stop(train);
+                }
             }
             if train.turn_pending {
                 self.turn_at_stop(train, now);
@@ -4733,8 +4747,8 @@ impl Traffic {
             if !train.turn_pending && (train.has_way_on() || train.preclear_at.is_some_and(|p| now >= p)) {
                 self.preclear(train, occupancy);
             }
-            if train.doors == Doors::Open && self.next_trip_boards_here(train) {
-                return; // the doors stay open for the next trip, however late the train is
+            if self.next_trip_starts_at_once(train) {
+                return; // only once it has changed ends, however late the train is
             }
             if train.doors != Doors::Closing {
                 if !self.time_to_leave(train, now) {
@@ -5346,6 +5360,56 @@ mod tests {
         };
         tr.ensure_days();
         assert!(tr.pending.len() > 1000 && tr.pending.iter().all(|t| t.chain.len() == 1));
+    }
+
+    /// A passenger trip that starts where a service run ends starts at once, with its doors open;
+    /// a service run that starts where the train stands stays 8 s more (TrainAIController).
+    #[test]
+    fn trips_change_as_the_game_changes_them() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let mut arrived: HashMap<u16, f64> = HashMap::new();
+        let mut changed: HashMap<u16, (usize, f64)> = HashMap::new();
+        let (mut to_passengers, mut to_service) = (0, 0);
+        for _ in 0..(20 * 60 * 4) {
+            let before: HashMap<u16, (usize, bool, bool)> = tr
+                .trains
+                .values()
+                .filter(|t| t.state == State::Dwell && t.trip().is_some())
+                .map(|t| (t.id, (t.trip_index, t.trip().unwrap().is_service_run, tr.next_trip_starts_at_once(t))))
+                .collect();
+            tr.clock.advance(0.25);
+            tr.update(0.25);
+            let now = tr.clock.minutes;
+            for t in tr.trains.values() {
+                if t.state != State::Dwell {
+                    if let Some((trip, since)) = changed.remove(&t.id).filter(|c| c.0 == t.trip_index) {
+                        assert!((now - since) * 60.0 >= MIN_DWELL - 0.01, "{}: trip {trip} left after {:.1} s", t.describe(), (now - since) * 60.0);
+                        to_service += 1;
+                    }
+                    arrived.remove(&t.id);
+                    continue;
+                }
+                let at = *arrived.entry(t.id).or_insert(now);
+                let Some(&(trip, service, at_once)) = before.get(&t.id) else { continue };
+                if trip + 1 != t.trip_index {
+                    if service && at_once && !t.turn_pending && now >= t.turning_until {
+                        panic!("{} waits for nothing", t.describe());
+                    }
+                    continue;
+                }
+                if service && !t.trip().unwrap().is_service_run && t.stop().unwrap().open_doors {
+                    assert!(t.doors == Doors::Open, "{}", t.describe());
+                    to_passengers += (now - at < 0.02) as usize;
+                } else if !service && t.trip().unwrap().is_service_run && t.stop().unwrap().open_doors && t.stop().unwrap().stop_at_station {
+                    changed.insert(t.id, (t.trip_index, now));
+                }
+            }
+        }
+        println!("{to_passengers} at once into a passenger trip, {to_service} into a service run");
+        assert!(to_passengers > 2 && to_service > 2);
     }
 
     fn berlin(minute: f64) -> Option<Traffic> {
