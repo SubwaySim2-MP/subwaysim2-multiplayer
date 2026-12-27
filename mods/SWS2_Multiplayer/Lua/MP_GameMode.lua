@@ -105,6 +105,8 @@ local function defineScenarioClass()
 	end;
 
 	function Scenario:update(dt)
+		-- the scenario's own menu keys (Escape, ...) would take the key press away from the open menu
+		self.cantPause = MP_GameMode.isMenuOpen(self);
 		SSB_ScenarioSandboxMode.update(self, dt);
 
 		if self.isLoading or not self.hasGameStarted then
@@ -700,6 +702,13 @@ function MP_GameMode.installNoPause()
 	if not ok then
 		MP_Net.log("GameplayStatics.setIsPaused can't be replaced: unpausing every frame instead");
 	end;
+end;
+
+--- Is a menu or a question open that pauses the game in singleplayer? There the scenario
+--- doesn't look at its keys meanwhile. Here it runs on, so it has to be told (cantPause).
+--- The driver's view settings don't pause: the scenario itself closes them with Escape.
+function MP_GameMode.isMenuOpen(scenario)
+	return g_GUI ~= nil and (g_GUI.activeScreen ~= nil or scenario.driversViewSettings == nil and g_GUI:anyPopupActive());
 end;
 
 --- Safety net (and the only way if setIsPaused couldn't be replaced): unpause every frame.
