@@ -282,26 +282,58 @@ function cab:setCurrentUser(u) self.currentUser = u end
 function lastMessage() return freePlay.messages[#freePlay.messages] end
 '''
 
-# the switch behind the turning track of Berlin's M10 terminus: 1156 -> 1158 -> 1160 or 1164.
-# The game's search only follows the switch as it is set.
+# Berlin's M10 terminus (lengths from the map export; -n is segment n the other way):
+#   1144 -> 1156 -> 1158 -> 1160 -> 1146        1158 is only 3 m long, with a switch at both
+#           -1162 -> 1158 -> 1164 -> 1152       ends. The game's search follows the switches.
 TERMINUS = r'''
 plainTrack, plainMode, plainModes = RailwaySystem, CCUtils.getOperationMode, CCT_OperationMode
 CCT_OperationMode = { SignalGuided = 1, Independent = 2 }
 CCUtils.getOperationMode = function() return terminusMode end
-local lengths = { [1156] = 34.5, [1158] = 3, [1160] = 29.1, [1164] = 29.3 }
-local nexts = { [1156] = { 1158 }, [1158] = { 1160, 1164 }, [1160] = {}, [1164] = {} }
+local lengths = { [1144] = 75.4, [1156] = 34.5, [1158] = 3, [1160] = 29.1, [1164] = 29.3, [1146] = 53.5, [1152] = 53.1, [1162] = 34.6 }
+local nexts = {}
+local function join(a, b)
+  for _, pair in ipairs({ { a, b }, { -b, -a } }) do
+    nexts[pair[1]] = nexts[pair[1]] or {}
+    table.insert(nexts[pair[1]], pair[2])
+  end
+end
+join(1144, 1156); join(1156, 1158); join(-1162, 1158); join(1158, 1160); join(1158, 1164); join(1160, 1146); join(1164, 1152)
+switches = {}
+for from, to in pairs(nexts) do switches[from] = to[1] end
 RailwaySystem = setmetatable({
-  getSegmentLength = function(s) return lengths[s] end,
+  getSegmentLength = function(s) return lengths[math.abs(s)] end,
   getNextSegments = function(s) return nexts[s] or {} end,
-  getNextSegment = function(s) if s == 1158 then return switch end return (nexts[s] or {})[1] end,
-  flipSegment = function(s, d) return -s, (lengths[s] or 0) - d end,
-  walkOnSegment = function(s, d, by) return 1156, 34.5 + 3 + d + by end,
+  getNextSegment = function(s) return switches[s] end,
+  flipSegment = function(s, d) return -s, lengths[math.abs(s)] - d end,
+  walkOnSegment = function(s, d, by)
+    if by < 0 then
+      local a, b = RailwaySystem.walkOnSegment(-s, lengths[math.abs(s)] - d, -by)
+      if a == nil then return nil end
+      return RailwaySystem.flipSegment(a, b)
+    end
+    d = d + by
+    while d > lengths[math.abs(s)] do
+      if switches[s] == nil then return nil end
+      s, d = switches[s], d - lengths[math.abs(s)]
+    end
+    return s, d
+  end,
+  getPathByLength = function(s, d, by)
+    assert(by <= 0, "only looked for behind a train")
+    local path, a, missing = { s }, -s, -by - d
+    while missing > 0 and switches[a] ~= nil do
+      a = switches[a]
+      table.insert(path, 1, -a)
+      missing = missing - lengths[math.abs(a)]
+    end
+    return path, math.max(-missing, 0), d, math.max(missing, 0)
+  end,
   getDistanceBetweenSegments = function(a, da, b, db)
     local walked, path = -da, { a }
     if a == b then return db > da, db - da, path end
-    while a ~= nil and lengths[a] ~= nil do
-      walked = walked + lengths[a]
-      a = RailwaySystem.getNextSegment(a)
+    while switches[a] ~= nil do
+      walked = walked + lengths[math.abs(a)]
+      a = switches[a]
       path[#path + 1] = a
       if a == b then return true, walked + db, path end
     end
@@ -309,16 +341,119 @@ RailwaySystem = setmetatable({
   end,
   setSwitchesForPathSegments = function(path)
     switchCalls = (switchCalls or 0) + 1
-    for i = 1, #path - 1 do if path[i] == 1158 then switch = path[i + 1] end end
+    for i = 1, #path - 1 do
+      for composition in pairs(g_controlCenter.trainCompositions or {}) do
+        local under = composition.bodyPath ~= nil and composition:bodyPath() or {}
+        for n = 1, #under - 1 do
+          if switches[path[i]] ~= path[i + 1] and (under[n] == path[i] or under[n + 1] == -path[i]) then movedUnder = composition.name end
+        end
+      end
+      switches[path[i]] = path[i + 1]
+    end
     return true
   end,
 }, { __index = plainTrack })
+
 function terminus(segment, distance)
-  local follower = setmetatable({ direction = 1 }, getmetatable(MP_Puppets.puppets[5].controller))
+  local follower = setmetatable({ trainId = 5, direction = 1, lastSpeed = 0, places = {} }, MP_PuppetController)
   follower.getLeadingEnd = function(self, direction) if direction == 1 then return segment, distance end return -segment, 0 end
   return follower
 end
-function terminusBack() RailwaySystem, CCUtils.getOperationMode, CCT_OperationMode = plainTrack, plainMode, plainModes end
+
+-- a tram of 30 m whose bogies are 2.5 m from its ends; it moves and derails as the game's
+-- (TrainComposition.updateVirtual, _moveAlongSegments)
+local Tram = {}
+Tram.__index = function(t, key) return Tram[key] or rawget(Composition, key) end
+function Tram:getTrainFront() return RailwaySystem.walkOnSegment(self.virtualSegment, self.virtualDistance, 2.5) end
+function Tram:getTrainRear()
+  local segment, distance = self:getTrainFront()
+  return RailwaySystem.walkOnSegment(segment, distance, -30)
+end
+function Tram:bodyPath()
+  local segment, distance = self:getTrainFront()
+  return (RailwaySystem.getPathByLength(segment, distance, -30))
+end
+function Tram:onDerailed(why) self.derailed = self.derailed or why end
+function Tram:step(dt)
+  self.aiController:update(dt)
+  local delta, limit = self.currentSpeed * dt, self.limit
+  self.limit = nil
+  if limit ~= nil then delta = math.min(delta, limit) end
+  local s, d = self.virtualSegment, self.virtualDistance + delta
+  while d > lengths[math.abs(s)] do
+    local to = switches[s]
+    if to == nil or switches[-to] ~= -s then self:onDerailed("ran into a switch"); return end
+    s, d = to, d - lengths[math.abs(s)]
+  end
+  self.virtualSegment, self.virtualDistance = s, d
+  self.really = delta / dt
+end
+function tram(id, segment, distance)
+  local c = setmetatable({ name = id, length = 30, virtualLength = 25, currentSpeed = 0, activeDirection = 1, isVirtual = true,
+    events = {}, vehicles = {}, isAIControlled = true }, Tram)
+  c.virtualSegment, c.virtualDistance = RailwaySystem.walkOnSegment(segment, distance, -2.5)
+  c.aiController = MP_PuppetController.new(id, c)
+  g_controlCenter.trainCompositions[c] = true
+  return c
+end
+
+-- the server's tram `id` runs along `path` from `at` m, from a stand; a state every 0.2 s, here
+-- `late` s after it was true. Returns the puppet, the largest gap and the lowest speed it had
+-- while the server's went on.
+function ride(id, path, at, late, seconds, delay, puppet, each)
+  local total = 0
+  for _, s in ipairs(path) do total = total + lengths[math.abs(s)] end
+  local function place(way)
+    for _, s in ipairs(path) do
+      if way <= lengths[math.abs(s)] then return s, way end
+      way = way - lengths[math.abs(s)]
+    end
+  end
+  local way, speed, from, sent, under = at, 0, clock, {}, false
+  local worst, slowest, nextState = 0, 99, clock
+  puppet = puppet or tram(id, place(at))
+  while clock < from + seconds do
+    if clock >= from + (delay or 0) then speed = math.min(speed + 0.7 / 60, 5.5) end
+    if way + speed / 60 > total - 5 then speed = 0 end
+    if clock >= nextState then
+      nextState = nextState + 0.2
+      local s, d = place(way)
+      table.insert(sent, { segment = s, distance = d, speed = speed, accel = (speed > 0 and speed < 5.5) and 0.7 or 0, validAt = clock })
+    end
+    while sent[1] ~= nil and clock >= sent[1].validAt + late do
+      local t = MP_World.trains[id] or { id = id, doors = "closed", load = 0 }
+      for key, value in pairs(table.remove(sent, 1)) do t[key] = value end
+      t.updatedAt = clock
+      MP_World.trains[id] = t
+    end
+    way = way + speed / 60
+    clock = clock + 1 / 60
+    if MP_World.trains[id] ~= nil then puppet:step(1 / 60) end
+    if each ~= nil then each(1 / 60) end
+    if puppet.derailed ~= nil or puppet.aiController.needsRespawn then
+      return puppet, puppet.derailed or puppet.aiController.respawnReason, 0, 0
+    end
+    local front, distance = puppet:getTrainFront()
+    local there, thereAt = place(way)
+    local ahead, metres = RailwaySystem.getDistanceBetweenSegments(front, distance, there, thereAt)
+    if ahead then worst = math.max(worst, metres) end
+    if speed > 1.7 then slowest = math.min(slowest, puppet.really) end
+  end
+  return puppet, nil, worst, slowest
+end
+function newDay(...)
+  for from, to in pairs(nexts) do switches[from] = to[1] end
+  local set = { ... }
+  for n = 1, #set, 2 do switches[set[n]] = set[n + 1] end
+  g_controlCenter.trainCompositions, MP_World.trains, movedUnder = {}, {}, nil
+  if MP_Puppets.switches ~= nil then MP_Puppets.switches = {} end
+end
+function terminusBack()
+  RailwaySystem, CCUtils.getOperationMode, CCT_OperationMode = plainTrack, plainMode, plainModes
+  g_controlCenter.trainCompositions, MP_World.trains = nil, terminusTrains
+end
+terminusTrains = MP_World.trains
+newDay()
 '''
 
 fails = []
@@ -584,23 +719,81 @@ def main():
 
     print("== a switch on a track without signals (M10 terminus): nobody but the client sets it")
     L.execute(TERMINUS)
+    look = "follower = terminus(1156, 30); follower:lookUp({ segment = %d, distance = 5 }); if follower.clearWay then follower:clearWay() end"
     for mode, found in ((2, True), (1, False)):
         g.terminusMode = mode
-        L.execute("switch = 1164; follower = terminus(1156, 30); follower:lookUp({ segment = 1160, distance = 5 })")
-        gap, respawn, switch = L.eval("follower.gap"), L.eval("follower.needsRespawn"), g.switch
+        L.execute("newDay(1158, 1164); " + look % 1160)
+        gap, respawn, switch = L.eval("follower.gap"), L.eval("follower.needsRespawn"), L.eval("switches[1158]")
         if found:
             check(not respawn and abs(gap - (4.5 + 3 + 5)) < 1e-6 and switch == 1160, f"follows the server's train over it ({gap:.1f} m, switch to {switch})")
         else:
             check(respawn is True and switch == 1164, "on a track with signals the switch stays as the server's routes set it")
-    L.execute("switch, switchCalls = 1160, 0; follower = terminus(1156, 30); follower:lookUp({ segment = 1160, distance = 5 })")
-    check(not L.eval("follower.needsRespawn") and g.switchCalls == 2, "switches set along the path, both ways")
     g.terminusMode = 2
-    L.execute("switch = 1160; follower = terminus(1156, 30); follower:lookUp({ segment = 1164, distance = 5 })")
-    check(not L.eval("follower.needsRespawn") and g.switch == 1164, "the other way round too")
-    L.execute("""switch, placed = 1164, nil
-      MP_Puppets.create({ _spawn_spawnTrainCompositionInternal = function(cc, name, segment, distance) placed = switch end },
-        { rearLeads = true, segment = 1160, distance = 10, length = 30 }, "M10")""")
+    L.execute("newDay(1158, 1160, -1158, 1162); " + look % 1164)
+    check(not L.eval("follower.needsRespawn") and L.eval("switches[1158]") == 1164 and L.eval("switches[-1158]") == -1156,
+          "the other way round too, both ways")
+    L.execute("""newDay(1158, 1164); placed = nil
+      spawner = { _spawn_spawnTrainCompositionInternal = function(cc, name, segment, distance) placed = switches[1158]; return {} end }
+      appearing = { rearLeads = true, segment = 1160, distance = 10, length = 30 }
+      MP_Puppets.create(spawner, appearing, "M10")""")
     check(g.placed == 1160, f"a train that appears on it gets the switch to its front first ({g.placed})")
+    L.execute("""newDay(1158, 1164); tram(8, 1164, 10); placed = nil; created = MP_Puppets.create(spawner, appearing, "M10")""")
+    check(g.created is None and g.placed is None and g.movedUnder is None, "not while another one stands on the switch: it appears later")
+
+    print("== the server's tram goes over the 3 m between two switches")
+    ways = (("to /5, switch set to /4", "{ 1156, 1158, 1160, 1146 }", "1158, 1164"), ("to /4, switch set to /5", "{ 1156, 1158, 1164, 1152 }", "1158, 1160"),
+            ("out of /5, switch set to the siding", "{ -1160, -1158, -1156, -1144 }", "-1158, 1162"),
+            ("switch behind it set for the other track", "{ 1156, 1158, 1160, 1146 }", "-1158, 1162"),
+            ("all switches set for it", "{ 1156, 1158, 1160, 1146 }", ""))
+    for text, path, switches in ways:
+        for late in (0.0, 0.05, 0.15, 0.25):
+            first = 28.0 if path.startswith("{ -1160") else 34.1
+            L.execute(f"newDay({switches}); it, wrong, worst, slowest = ride(5, {path}, {first}, {late}, 14)")
+            check(g.wrong is None and g.movedUnder is None and g.worst < 3.0 and g.slowest > 1.0,
+                  f"{text}, states {late * 1000:.0f} ms late: " + (str(g.wrong) if g.wrong else f"at most {g.worst:.1f} m behind, never slower than {g.slowest:.1f} m/s"))
+    L.execute("""newDay(1158, 1164)
+      MP_World.trains[9] = { id = 9, doors = "closed", load = 0, segment = 1164, distance = 10, speed = 0, updatedAt = clock, validAt = clock }
+      other = tram(9, 1164, 10); gone = 0
+      waits, seen = nil, false
+      it, wrong, worst, slowest = ride(5, { 1156, 1158, 1160, 1146 }, 1, 0.05, 25, 0, nil, function(dt)
+        MP_World.trains[9].updatedAt = clock
+        if it5 == nil then for c in pairs(g_controlCenter.trainCompositions) do if c.name == 5 then it5 = c end end end
+        if clock - (started or clock) > 10 then
+          if g_controlCenter.trainCompositions[other] ~= nil then waits = it5:getTrainFront(); g_controlCenter.trainCompositions[other] = nil end
+        end
+        started = started or clock
+      end)
+      at = it:getTrainFront()""")
+    check(g.wrong is None and g.movedUnder is None and g.waits in (1156, 1158), f"a tram still standing on the switch: ours waits before it ({g.waits}, {g.wrong or g.movedUnder})")
+    check(g["at"] in (1160, 1146), f"and goes on once it is gone ({g['at']})")
+    L.execute("""newDay(1158, 1164)
+      local a, b = terminus(1156, 34), terminus(-1162, 34)
+      a.trainId, b.trainId = 5, 6
+      a:lookUp({ segment = 1160, distance = 5 }); b:lookUp({ segment = 1164, distance = 5 })
+      if a.clearWay then heldA, heldB = a:clearWay(), b:clearWay(); a:clearWay() end
+      kept = switches[1158] == 1160 and switches[-1158] == -1156
+      clock = clock + 1
+      if a.clearWay then laterB = b:clearWay() end
+      later = switches[1158] == 1164 and switches[-1158] == 1162""")
+    check(g.heldA is None and g.heldB is not None and g.kept, "two on their way to the same switch: it stays with the first")
+    check(g.laterB is None and g.later, "then it is the other one's")
+    L.execute("""newDay()
+      local a, b = terminus(1156, 34), terminus(1156, 20)
+      a.trainId, b.trainId = 5, 6
+      a:lookUp({ segment = 1160, distance = 5 }); b:lookUp({ segment = 1160, distance = 5 })
+      if a.clearWay then a:clearWay(); heldB = b:clearWay() end""")
+    check(g.heldB is None, "not kept from one that goes the same way")
+    L.execute("""newDay()
+      local waiting, passing = terminus(1156, 34), terminus(-1162, 34)
+      waiting.trainId, passing.trainId = 5, 6
+      waiting:lookUp({ segment = 1156, distance = 34.1 }); passing:lookUp({ segment = 1160, distance = 5 })
+      if waiting.clearWay then
+        heldA = waiting:clearWay(); heldB = passing:clearWay()
+        heldA, unknownA = waiting:clearWay()
+      end
+      kept = switches[-1158] == 1162""")
+    check(g.heldB is None and g.kept, "nor by one whose server's train still stands before it")
+    check(g.heldA is None and g.unknownA is not None and g.unknownA < 1, "which does not go over it either")
     L.execute("terminusBack()")
 
     print("== the game's speed limits cap the puppet")

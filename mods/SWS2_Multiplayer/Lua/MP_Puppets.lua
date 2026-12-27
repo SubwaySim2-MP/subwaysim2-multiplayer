@@ -71,6 +71,11 @@ local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap, clearly behind
 local GAIN_NEAR			= 1.2;		-- 1/s: near the server's train
 local CREEP				= 0.2;		-- m/s: the last centimetres to a standing train
 local AT_REST			= 0.02;		-- m: there
+local SWITCH_AHEAD		= 25.0;		-- m before a switch it is set (TrainAIController sets it from 25 or 5 m)
+local SWITCH_GAP		= 0.1;		-- m before a switch a train is held
+local SWITCH_KEPT		= 0.5;		-- s a train on its way to a switch keeps it from others
+local UNKNOWN_WAY		= 0.3;		-- s behind the server's train where its way is not known yet: until its next state is here
+local UNKNOWN_LATE		= 0.5;		-- s at most more, for states that take long to get here
 local LEAD				= 0.1;		-- s: a puppet may get this far ahead of a moving train (it is not held on the spot)
 local ACCEL_KEPT		= 0.5;		-- s: a train is taken to accelerate for so long after its state
 local MAX_CORRECTION	= 3.0;		-- m/s, slower than the server (catching a train that is behind us)
@@ -115,6 +120,7 @@ local PLACE_LOG_MAX		= 100;		-- lines about places and respawns per game
 MP_Puppets.puppets	= MP_Puppets.puppets or {};		-- trainId -> puppet
 MP_Puppets.retryAt	= MP_Puppets.retryAt or {};		-- trainId -> time
 MP_Puppets.stats	= MP_Puppets.stats or { spawned = 0, failed = 0, respawned = 0, reversed = 0, doorsOpened = 0, tripsAssigned = 0, tripsMissing = 0 };
+MP_Puppets.switches	= MP_Puppets.switches or {};		-- segment before a switch -> { trainId, to, at }: who is on the way over it, and where to
 MP_Puppets.warned	= MP_Puppets.warned or {};		-- composition name -> true
 
 local function now()
@@ -154,6 +160,7 @@ function MP_PuppetController.new(trainId, composition)
 	self.direction			= (composition:getActiveDirection() or 1) < 0 and -1 or 1;
 	self.gap				= 0;		-- m from the leading end to the server's front at the last lookup
 	self.gapAt				= 0;		-- time of the last lookup
+	self.places				= {};		-- where it changes to another segment next (placesAhead)
 	self.pathTimer			= 0;
 	self.lastSpeed			= 0;
 	self.lastAcceleration	= 0;		-- read by TrainComposition:getCurrentAcceleration()
@@ -254,12 +261,102 @@ local function gapTo(segment, distance, state, search)
 	return length ~= nil and -length or nil, nil;
 end;
 
-local function setSwitches(segments)
-	if segments == nil or #segments < 2 then
-		return;
+--- Is the track set from a segment to the next one, for both ways? The game derails a train
+--- (TrainComposition._moveAlongSegments) that comes from the branch the switch is not set to.
+local function isWaySet(from, to)
+	return RailwaySystem.getNextSegment(from) == to
+		and RailwaySystem.getNextSegment((RailwaySystem.flipSegment(to, 0))) == (RailwaySystem.flipSegment(from, 0));
+end;
+
+--- Does a train stand on the track between the end of a segment and what follows it? From end to
+--- end: its bodies reach over the bogies the game's position is about.
+local function isOccupied(from)
+	local flipped = RailwaySystem.flipSegment(from, 0);
+	for composition in pairs(g_controlCenter.trainCompositions or {}) do
+		if not composition.killPending and composition.virtualSegment ~= nil then
+			local segment, distance = composition:getTrainFront(true, true);
+			local segments = RailwaySystem.getPathByLength(segment, distance, -composition:getLength());
+			for n = 1, #(segments or {}) - 1 do
+				if segments[n] == from or segments[n + 1] == flipped then
+					return true;
+				end;
+			end;
+		end;
 	end;
+	return false;
+end;
+
+--- Sets the switch between two segments, unless a train stands on it.
+---@return boolean set
+local function setSwitch(from, to)
+	if isWaySet(from, to) then
+		return true;
+	end;
+	local back = RailwaySystem.flipSegment(to, 0);
+	if RailwaySystem.getNextSegment(from) ~= to and isOccupied(from)
+			or RailwaySystem.getNextSegment(back) ~= (RailwaySystem.flipSegment(from, 0)) and isOccupied(back) then
+		return false;
+	end;
+	local segments = { from, to };
 	RailwaySystem.setSwitchesForPathSegments(segments);
 	RailwaySystem.setSwitchesForPathSegments(CCUtils.flipSegments(segments));
+	return isWaySet(from, to);
+end;
+
+--- Keeps the switch between two segments for a train on its way to it.
+---@return boolean kept false: another train needs it set the other way
+local function keepSwitch(trainId, from, to)
+	local kept = MP_Puppets.switches;
+	local ends = { [from] = to, [(RailwaySystem.flipSegment(to, 0))] = (RailwaySystem.flipSegment(from, 0)) };
+	for segment, nextSegment in pairs(ends) do
+		local by = kept[segment];
+		if by ~= nil and by.trainId ~= trainId and by.to ~= nextSegment and now() - by.at < SWITCH_KEPT then
+			return false;
+		end;
+	end;
+	for segment, nextSegment in pairs(ends) do
+		kept[segment] = { trainId = trainId, to = nextSegment, at = now() };
+	end;
+	return true;
+end;
+
+--- The places ahead where a train changes to another segment, nearest first: { at = m from the
+--- start, from, to, beyond }. Without `to` the way is not known there: the server sends no routes
+--- on track without signals (OperationMode Independent), so past its train's segment it may take
+--- either branch of a switch, or set it first. beyond: the server's train was not there yet, the
+--- switch is not ours to set.
+---@param path table segments from the start to the server's train
+local function placesAhead(path, distance, range)
+	local places = {};
+	local at = -distance;
+	local n, segment = 1, path[1];
+	while segment ~= nil and n <= HOP_LIMIT do
+		local length = RailwaySystem.getSegmentLength(segment) or 0;
+		at = at + length;
+		if at > range then
+			break;
+		end;
+		local nextSegment = path[n + 1];
+		local beyond = nextSegment == nil;
+		if nextSegment == nil then
+			if CCUtils.getOperationMode == nil or CCT_OperationMode == nil
+					or CCUtils.getOperationMode(segment, math.max(length - 0.01, 0)) ~= CCT_OperationMode.Independent then
+				break;		-- signals: its routes are set
+			end;
+			local nextSegments = RailwaySystem.getNextSegments(segment) or {};
+			nextSegment = nextSegments[1];
+			if nextSegment == nil then
+				break;		-- the end of the track
+			end;
+			if #nextSegments > 1 or not isWaySet(segment, nextSegment) then
+				table.insert(places, { at = at, from = segment });
+				break;
+			end;
+		end;
+		table.insert(places, { at = at, from = segment, to = nextSegment, beyond = beyond });
+		n, segment = n + 1, nextSegment;
+	end;
+	return places;
 end;
 
 --- How far a train has moved since its state was true, and its speed now.
@@ -282,16 +379,17 @@ function MP_PuppetController.moved(state)
 	return way, newSpeed;
 end;
 
---- Finds where the server's train is relative to ours: sets direction and gap, sets the
---- switches on the way. Marks the puppet for a respawn when it can't be found.
+--- Finds where the server's train is relative to ours: sets direction and gap, and
+--- the switches on the way (clearWay). Marks the puppet for a respawn when it can't be found.
 function MP_PuppetController:lookUp(state)
-	local best, bestDirection, bestPath = nil, nil, nil;
+	local best, bestDirection, bestPath, bestStart = nil, nil, nil, nil;
 	for _, search in ipairs({ wayTo, wayWithoutSignals }) do
 		for _, direction in ipairs({ self.direction, -self.direction }) do
 			local segment, distance = self:getLeadingEnd(direction);
 			local gap, path = gapTo(segment, distance, state, search);
 			if gap ~= nil and (best == nil or math.abs(gap) < math.abs(best)) then
-				best, bestDirection, bestPath = gap, direction, path;
+				best, bestDirection, bestPath = gap, direction, path or { segment };
+				bestStart = distance;
 			end;
 		end;
 		if best ~= nil then
@@ -310,7 +408,7 @@ function MP_PuppetController:lookUp(state)
 	if bestDirection ~= self.direction then
 		self:changeEnds(bestDirection, state.driverId ~= nil);
 	end;
-	setSwitches(bestPath);
+	self.places		= placesAhead(bestPath, bestStart, SWITCH_AHEAD + 2 * math.abs(self.lastSpeed));
 	self.gap		= best;
 	self.gapAt		= now();
 	self.gapSegment	= state.segment;		-- the state the gap leads to (updateGap)
@@ -333,6 +431,29 @@ function MP_PuppetController:updateGap(state, dt)
 	end;
 	self.gap = self.gap - step + (state.distance - self.gapDistance);
 	self.gapDistance = state.distance;
+	for _, place in ipairs(self.places) do
+		place.at = place.at - step;
+	end;
+end;
+
+--- Sets the switches right ahead of the train as the server's train took them.
+---@return number|nil held m to a switch it has to wait at: another train is on it or on its way there
+---@return number|nil unknown m to where the server's train may take another way than the one set
+function MP_PuppetController:clearWay()
+	for _, place in ipairs(self.places) do
+		if place.to == nil or place.beyond and not isWaySet(place.from, place.to) then
+			return nil, math.max(place.at - SWITCH_GAP, 0);
+		end;
+		if place.beyond then
+			-- set, and nobody needs it otherwise so far
+		elseif not isWaySet(place.from, place.to) or #(RailwaySystem.getNextSegments(place.from) or {}) > 1
+				or #(RailwaySystem.getNextSegments((RailwaySystem.flipSegment(place.to, 0))) or {}) > 1 then
+			if not keepSwitch(self.trainId, place.from, place.to) or not setSwitch(place.from, place.to) then
+				return math.max(place.at - SWITCH_GAP, 0), nil;
+			end;
+		end;
+	end;
+	return nil, nil;
 end;
 
 --- How far a train may be put back without passing a signal behind it that counts for the other
@@ -636,6 +757,12 @@ function MP_PuppetController:drive(dt)
 	local covered, serverSpeed = MP_PuppetController.moved(state);
 	self:updateCab(serverSpeed);
 	local target		= self.gap + covered;
+	local held, unknown	= self:clearWay();
+	if unknown ~= nil then
+		-- so the server's next state is here before the train is at the switch
+		local late = math.max((state.updatedAt or 0) - (state.validAt or state.updatedAt or 0), 0);
+		target = target - (UNKNOWN_WAY + math.min(late, UNKNOWN_LATE)) * serverSpeed;
+	end;
 	local byPlayer		= state.driverId ~= nil;
 	-- a puppet behind drives as the server's train did there, not as it does now: that one
 	-- may be braking for a stop, or standing, far ahead
@@ -654,6 +781,9 @@ function MP_PuppetController:drive(dt)
 	-- train stops, so does the puppet, smoothly
 	local brake			= byPlayer and PLAYER_BRAKE or BRAKE;
 	speed = math.min(speed, math.sqrt(BRAKE_RESERVE * (serverSpeed * serverSpeed + 2 * brake * math.max(target, 0))));
+	if held ~= nil then
+		speed = math.min(speed, math.sqrt(2 * brake * held));
+	end;
 	local standing		= serverSpeed < 0.1;
 	if standing and target > AT_REST then
 		speed = math.max(speed, CREEP);
@@ -678,6 +808,7 @@ function MP_PuppetController:drive(dt)
 	self.lastSpeed			= speed;
 	composition:setCurrentSpeed(self.direction * speed);
 	local most				= math.max(target, 0) + (standing and 0 or LEAD * serverSpeed);
+	most = math.min(most, held or unknown or most);
 	composition:limitDeltaWay(self.direction * most);
 	self.lastStep			= math.min(speed * dt, most);
 end;
@@ -1251,7 +1382,11 @@ function MP_Puppets.create(controlCenter, train, contentName)
 		if way == nil then
 			way, segments = wayWithoutSignals(tailSegment, tailDistance, train.segment, train.distance, MAX_FOLLOW);
 		end;
-		setSwitches(segments);
+		for n = 1, #(segments or {}) - 1 do
+			if not setSwitch(segments[n], segments[n + 1]) then
+				return nil;		-- a train on the switch: tried again (RETRY_SPAWN)
+			end;
+		end;
 	end;
 	return (controlCenter:_spawn_spawnTrainCompositionInternal(contentName, train.segment, train.distance, nil, 2));
 end;
