@@ -4407,8 +4407,13 @@ impl Traffic {
         let at_stop = train.state == State::Dwell;
         let Some(old) = (if at_stop { train.next_leg.clone() } else { train.leg.clone() }) else { return false };
         train.replan_at = now + REPLAN_RETRY / 60.0;
-        let spec = self.spec_of(train, old.stop);
         let s_eoa = (train.eoa - train.odo).max(0.0);
+        // the route it waits for leads to a stop it passes: only that one's platforms count
+        let passed = train.vias.iter().find(|v| v.1 > train.odo + s_eoa && old.vias.iter().any(|w| w.0 == v.0)).map(|v| v.0);
+        if let Some(key) = passed {
+            return self.other_platform_to_pass(train, key, &old, s_eoa, occupancy);
+        }
+        let spec = self.spec_of(train, old.stop);
         let mut found = None;
         for alt in spec.alts.iter().filter(|&p| *p != old.platform) {
             // the same way round as to the timetable's platform (updateAlternativePlatform)
@@ -4425,6 +4430,36 @@ impl Traffic {
         self.stats.platform_switches += 1;
         self.switch_way(train, leg);
         true
+    }
+
+    /// `other_platform` for a stop the train passes on its way.
+    fn other_platform_to_pass(&mut self, train: &mut Train, key: StopKey, old: &Leg, s_eoa: f64, occupancy: &Occupancy) -> bool {
+        let (now, alts) = (train.stop_at(key).platform.clone(), train.stop_at(key).alt_platforms.clone());
+        let trip = train.chain[key.trip].clone();
+        let onward = StopSpec { platform: Some(old.platform.clone()), alts: vec![], any_platform: true, direction: Some(old.direction), ..self.spec_of(train, old.stop) };
+        let at = trip.real[key.real];
+        for alt in alts.iter().filter(|&p| Some(p) != now.as_ref()) {
+            // the train's own timetable gets it, as the game's (Timetable.modifyPlatform); only a
+            // way over this one counts, not over the next alternative
+            let mut changed = (*trip).clone();
+            changed.stops[at].platform = Some(alt.clone());
+            changed.stops[at].alt_platforms.clear();
+            train.chain[key.trip] = Arc::new(changed);
+            if let Some(leg) = self.plan_leg_to(train, &onward, false, None).filter(|l| l.vias.iter().any(|v| v.0 == key)) {
+                if self.would_get_clearance(train, &leg, s_eoa, occupancy) {
+                    self.stats.platform_switches += 1;
+                    self.switch_way(train, leg);
+                    Arc::make_mut(&mut train.chain[key.trip]).stops[at].alt_platforms = alts.clone();
+                    let d = self.platform_message(train, key, alt);
+                    self.emit(msg::TRAIN_PLATFORM, d);
+                    train.platforms.retain(|p| p.0 != key);
+                    train.platforms.push((key, alt.clone()));
+                    return true;
+                }
+            }
+        }
+        train.chain[key.trip] = trip;
+        false
     }
 
     /// ControlCenterTrip.updateDetour: a train that waits at a signal with a detour, on its way
@@ -5762,6 +5797,76 @@ mod tests {
         assert!(tr.waits_for_login(&train, s_sig), "150 m before the trigger");
         tr.logins.insert(login.0, vec![login.1 - 160.0]);
         assert!(!tr.waits_for_login(&train, s_sig), "behind the trigger");
+    }
+
+    /// The route a train waits for leads to a stop it passes: that one's other platforms count
+    /// (ControlCenterTrip.updateAlternativePlatform), and the clients are told.
+    #[test]
+    fn passed_stops_have_other_platforms_too() {
+        // no map has such stops yet: the trains pass every stop on the way, on any platform
+        let pass = |map: &mut MapData, data: &mut GameData| {
+            for trip in data.timetables.values_mut().map(|t| Arc::get_mut(t).unwrap()) {
+                let last = trip.stops.len().saturating_sub(1);
+                for stop in trip.stops.iter_mut().take(last).skip(1).filter(|s| !s.turn_around) {
+                    let Some(station) = map.stations.get(&stop.station) else { continue };
+                    let others = station.platforms.iter().map(|p| p.number.clone()).filter(|p| Some(p) != stop.platform.as_ref());
+                    stop.alt_platforms = others.collect();
+                    stop.stop_at_station = false;
+                    stop.wait_for_departure = false;
+                }
+            }
+        };
+        let Some(mut tr) = changed_city("Hamburg", 7.0 * 60.0, pass) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        let mut switched = 0;
+        for _ in 0..(5 * 60) {
+            tr.clock.advance(1.0);
+            tr.update(1.0);
+            let ids: Vec<u16> = tr.trains.values().filter(|t| t.state == State::Running && !t.vias.is_empty()).map(|t| t.id).collect();
+            for id in ids {
+                let mut t = tr.trains.remove(&id).unwrap();
+                let s_eoa = (t.eoa - t.odo).max(0.0);
+                let next = t.vias.iter().find(|v| v.1 > t.odo + s_eoa).copied();
+                let old = t.leg.clone().unwrap();
+                let Some((key, _)) = next.filter(|n| old.vias.iter().any(|v| v.0 == n.0)) else {
+                    tr.trains.insert(id, t);
+                    continue;
+                };
+                let planned = t.stop_at(key).platform.clone();
+                let others = t.stop_at(key).alt_platforms.clone();
+                let at = t.chain[key.trip].real[key.real];
+                let before = t.route.clone();
+                // is the stop point of a platform on the train's way?
+                let runs_over = |tr: &Traffic, t: &Train, platform: &str| {
+                    let pos = tr.router.stop_candidates(&t.stop_at(key).station, &[platform.to_string()], Some(t.length));
+                    pos.iter().any(|p| t.route.contains(&p.2 .0))
+                };
+                let as_planned = runs_over(&tr, &t, planned.as_ref().unwrap());
+                let occupancy = tr.occupancy(Some(&t));
+                tr.events.clear();
+                if tr.other_platform_to_pass(&mut t, key, &old, s_eoa, &occupancy) {
+                    let now = t.stop_at(key).platform.clone();
+                    assert!(now != planned && others.contains(now.as_ref().unwrap()));
+                    let leg = t.leg.as_ref().unwrap();
+                    assert!(runs_over(&tr, &t, now.as_ref().unwrap()), "{} {planned:?} -> {now:?}", t.stop_at(key).station);
+                    assert_eq!((leg.stop, &leg.platform, leg.direction), (old.stop, &old.platform, old.direction));
+                    let told: Vec<&Data> = tr.events.iter().filter(|e| e.0 == msg::TRAIN_PLATFORM).map(|e| &e.1).collect();
+                    assert!(told.len() == 1 && Some(told[0].str("platform")) == now.as_deref() && told[0].int("stopIndex") == at as i64 + 1);
+                    // not where it was on its way over that platform already
+                    switched += (as_planned && t.route != before) as usize;
+                } else {
+                    assert!(t.route == before && t.stop_at(key).platform == planned, "nothing changes otherwise");
+                }
+                tr.trains.insert(id, t);
+            }
+            if switched > 0 {
+                break;
+            }
+        }
+        println!("{switched} switched by {}, {} by themselves", tr.clock, tr.stats.platform_switches);
+        assert!(switched > 0, "no train could switch");
     }
 
     /// Two trains never have the same number: without free ones another composition of the trip
