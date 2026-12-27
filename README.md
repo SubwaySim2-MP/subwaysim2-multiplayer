@@ -115,7 +115,8 @@ server then refuses to ban a player, `kick` still works.
   is clear gets a warning, and a minute later the AI drives the train in that player's game,
   until they take control again. At the end of the service, or if they don't answer the summary, the
   server gets the train back. `idle_takeover = 180` sets the seconds, 0 switches it off.
-  Creeping counts as standing. If the train still doesn't get on, the server takes it back;
+  Creeping counts as standing. Changing ends doesn't: the walk to the other cab is free, and
+  there the time starts anew. If the train still doesn't get on, the server takes it back;
   three times within half an hour, and the player waits 10 minutes for the next train.
 - **Limits:** `max_players_per_address = 4` players from one address on the internet (0: any
   number). Chat, joining and take-overs are limited per player, and a connection that floods

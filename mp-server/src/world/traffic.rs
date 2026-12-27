@@ -122,6 +122,7 @@ const IDLE_WARNING: f64 = 60.0; // s before that its driver is warned
 const IDLE_PROGRESS: f64 = 100.0; // m a train has to get on for its driver not to count as idle: creeping is no driving
 const IDLE_SPEED: f64 = 1.0; // m/s: at this speed the time stands still until it has got that far
 const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game has to get on, then the server takes the train back
+const TURN_TIME: f64 = 120.0; // s (real time) a player has for changing ends besides the walk, before standing counts
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
 
 /// Share of riders per time of day, as the game's Environment.passengerFrequency.
@@ -524,6 +525,8 @@ pub struct Train {
     idle_seen: f64,
     /// s (real time) since its driver's game was told to let the AI drive
     relieved: Option<f64>,
+    /// s (real time) a player has been changing ends, until the driver is in the other cab
+    turning: Option<f64>,
     player_doors: bool,
     /// the signal at the end of its authority, once a player has passed it (odo)
     passed_end: Option<f64>,
@@ -1407,6 +1410,7 @@ impl Traffic {
             idle_odo: 0.0,
             idle_seen: 0.0,
             relieved: None,
+            turning: None,
             passed_end: None,
             player_doors: false,
             parked: false,
@@ -3726,6 +3730,7 @@ impl Traffic {
         train.route = vec![rev];
         train.target = Some(0.0);
         train.stop_odo = train.odo;
+        train.turning = train.driver.map(|_| 0.0); // the player has to walk to the other cab
         train.next_leg = None;
         train.ahead.clear();
         train.ahead_end = false;
@@ -4704,6 +4709,7 @@ impl Traffic {
             train.report_new = false;
             train.player_still = 0.0;
             train.start_idle();
+            train.turning = (train.cab_rear_leads != train.rear_leads).then_some(0.0);
             train.passed_end = None;
             train.player_doors = train.doors == Doors::Open;
             self.stats.taken_over += 1;
@@ -4723,6 +4729,7 @@ impl Traffic {
         }
         train.driver = None;
         train.report = None;
+        train.turning = None;
         self.stats.handed_back += 1;
         self.log.push(format!("{}: train {} ({}) handed back to the AI", self.clock, train.id, train.describe()));
         if train.parked {
@@ -4984,6 +4991,9 @@ impl Traffic {
     /// A player whose train doesn't get on although it may go: first a warning, then the
     /// player's game lets its AI drive. If that doesn't help either, the server should take the
     /// train back. Creeping is no way out: the time starts anew only IDLE_PROGRESS further on.
+    ///
+    /// Who changes ends has the time for the walk first, and all of the time again once in the
+    /// other cab. That counts once for every time the train turns, not for each change of cabs.
     fn watch_idle(&mut self, train: &mut Train, dt: f64, now: f64) {
         let (limit, timescale) = (self.idle_takeover, self.clock.timescale);
         if limit <= 0.0 || timescale <= 0.0 {
@@ -4992,6 +5002,16 @@ impl Traffic {
         }
         let real = dt / timescale;
         let walk = train.length / WALK_SPEED;
+        if let Some(s) = train.turning {
+            if train.cab_rear_leads == train.rear_leads {
+                train.turning = None;
+                train.start_idle();
+            } else if s < TURN_TIME + walk {
+                train.turning = Some(s + real);
+                train.start_idle();
+                return;
+            }
+        }
         if !self.may_go(train, now) || train.odo >= train.idle_odo + IDLE_PROGRESS {
             train.start_idle();
             return;
@@ -6788,6 +6808,64 @@ mod tests {
             assert!(v[0].0 == Offence::Idle && v[1].0 == Offence::Stalled, "{v:?}");
             let grace = v[1].1 - v[0].1;
             assert!((IDLE_GRACE - 1.0..IDLE_GRACE + 1.0).contains(&grace), "taken back {grace} s after the AI was to drive");
+        }
+    }
+
+    /// Who changes ends isn't hurried: the walk doesn't count, and in the other cab the time
+    /// starts anew. But not for good.
+    #[test]
+    fn changing_ends_is_not_idling() {
+        for changes in [true, false] {
+            let Some(mut tr) = city("Hamburg", 7.0 * 60.0) else {
+                println!("SKIP: no Hamburg data");
+                return;
+            };
+            let step = |tr: &mut Traffic| {
+                tr.clock.advance(0.5);
+                tr.update(0.5);
+            };
+            let mut found = None;
+            for _ in 0..(40 * 60 * 2) {
+                step(&mut tr);
+                found = tr.trains.values().find(|t| t.state == State::Dwell && t.turn_pending && !t.is_hidden() && !tr.rear_past_signal(t, 30.0)).map(|t| t.id);
+                if found.is_some() {
+                    break;
+                }
+            }
+            let id = found.expect("a train that turns");
+            assert!(tr.take_over(id, 7).0);
+            let old_cab = tr.trains[&id].front;
+            let mut may_go = 0.0; // s
+            let mut in_new_cab = None;
+            let mut first = None;
+            for round in 0..(40 * 60 * 2) {
+                let t = tr.trains.get_mut(&id).unwrap();
+                t.depart_at = t.depart_at.min(tr.clock.minutes); // late already
+                let walk = t.length / WALK_SPEED;
+                if changes && may_go >= walk + 100.0 && in_new_cab.is_none() {
+                    in_new_cab = Some(may_go);
+                }
+                let at = if in_new_cab.is_some() { t.front } else { old_cab };
+                tr.player_report(id, 7, at.0, at.1, 0.0, false);
+                step(&mut tr);
+                let t = &tr.trains[&id];
+                if tr.may_go(t, tr.clock.minutes) {
+                    may_go += 0.5;
+                } else {
+                    assert!(may_go == 0.0 || round < 100, "the way stays free");
+                }
+                if let Some((_, _, d)) = tr.notices.pop() {
+                    first = Some((may_go, d.int("seconds"), walk));
+                    break;
+                }
+            }
+            let (after, left, walk) = first.expect("warned in the end");
+            assert_eq!(left, 60);
+            let expected = in_new_cab.unwrap_or(TURN_TIME + walk) + IDLE_TAKEOVER - IDLE_WARNING;
+            println!("changes {changes}: warned after {after} s, walk {walk:.0} s");
+            // the turn began a little before it could go
+            assert!((expected - 45.0..=expected + 2.0).contains(&after), "warned after {after} s, expected {expected}");
+            assert!(!changes || after >= expected - 2.0, "all of the time again in the other cab");
         }
     }
 
