@@ -807,13 +807,19 @@ impl Server {
         }
     }
 
-    /// Players who hold up the others (see `traffic::Offence`): their train is taken back; who
-    /// does it again and again has to wait for the next one.
+    /// Players who hold up the others (see `traffic::Offence`): warned, or their train is
+    /// taken back; who does it again and again has to wait for the next one.
     fn on_offence(&mut self, player: u16, train_id: u16, what: Offence) {
         let Some((addr, name)) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone())) else { return };
         let why = match what {
+            Offence::Astray => {
+                log(format!("{name} drives train {train_id} where it has no way"));
+                self.tell(addr, "Your train is not on its route. Drive back within a minute, or the server takes it back");
+                return;
+            }
             Offence::Idle => "doesn't drive on",
             Offence::Stalled => "still doesn't get on",
+            Offence::Lost => "is not on its route",
         };
         log(format!("{name}'s train {train_id} {why}"));
         // what follows a warning that counted already doesn't count again

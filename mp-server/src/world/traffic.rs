@@ -123,6 +123,11 @@ const IDLE_PROGRESS: f64 = 100.0; // m a train has to get on for its driver not 
 const IDLE_SPEED: f64 = 1.0; // m/s: at this speed the time stands still until it has got that far
 const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game has to get on, then the server takes the train back
 const TURN_TIME: f64 = 120.0; // s (real time) a player has for changing ends besides the walk, before standing counts
+const STRAY_DISTANCE: f64 = 50.0; // m a player may drive where the train has no way before a warning
+const STRAY_TIME: f64 = 60.0; // s (real time) after it to come back, then the server takes the train back
+const BODY_GAP: f64 = 0.5; // m a player's train stays away from another one at least
+const BODY_LOOK: f64 = 500.0; // m ahead of it to look for one
+const BODY_INSIDE: f64 = 5.0; // m: deeper inside each other they are there already, it may drive out
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
 
 /// Share of riders per time of day, as the game's Environment.passengerFrequency.
@@ -315,6 +320,10 @@ pub enum Offence {
     Idle,
     /// the train still doesn't get on: the server should take it back
     Stalled,
+    /// drives where the train has no way: a warning
+    Astray,
+    /// still does: the server should take it back
+    Lost,
 }
 
 /// One thing the game would draw by chance for a train; MP_Identity.lua hands it to the
@@ -527,6 +536,14 @@ pub struct Train {
     relieved: Option<f64>,
     /// s (real time) a player has been changing ends, until the driver is in the other cab
     turning: Option<f64>,
+    /// m a player has driven where the train has no way, and s (real time) since the warning
+    stray: f64,
+    stray_for: Option<f64>,
+    /// the furthest it got with this driver in this direction (odo): moving back counts from there
+    furthest: f64,
+    /// how far a player's train may move: the odo of the next train ahead, and m backwards
+    room_odo: f64,
+    room_back: f64,
     player_doors: bool,
     /// the signal at the end of its authority, once a player has passed it (odo)
     passed_end: Option<f64>,
@@ -1411,6 +1428,11 @@ impl Traffic {
             idle_seen: 0.0,
             relieved: None,
             turning: None,
+            stray: 0.0,
+            stray_for: None,
+            furthest: 0.0,
+            room_odo: f64::INFINITY,
+            room_back: 0.0,
             passed_end: None,
             player_doors: false,
             parked: false,
@@ -3730,6 +3752,9 @@ impl Traffic {
         train.route = vec![rev];
         train.target = Some(0.0);
         train.stop_odo = train.odo;
+        train.furthest = train.odo;
+        train.room_odo = f64::INFINITY;
+        train.room_back = PLAYER_BACK;
         train.turning = train.driver.map(|_| 0.0); // the player has to walk to the other cab
         train.next_leg = None;
         train.ahead.clear();
@@ -4710,6 +4735,9 @@ impl Traffic {
             train.player_still = 0.0;
             train.start_idle();
             train.turning = (train.cab_rear_leads != train.rear_leads).then_some(0.0);
+            (train.stray, train.stray_for) = (0.0, None);
+            train.furthest = train.odo;
+            (train.room_odo, train.room_back) = (f64::INFINITY, PLAYER_BACK);
             train.passed_end = None;
             train.player_doors = train.doors == Doors::Open;
             self.stats.taken_over += 1;
@@ -4776,12 +4804,75 @@ impl Traffic {
         true
     }
 
-    /// Is (segment, distance) on the way of this train, ahead of it or a little behind?
+    /// Is (segment, distance) on the way of this train, ahead of it or a little behind, and not
+    /// in another train?
     pub fn is_near_route(&self, train_id: u16, segment: SegId, distance: f64) -> bool {
-        self.trains.get(&train_id).is_some_and(|t| {
-            self.route_distance(t, segment, distance).is_some()
-                || self.distance_behind(t, segment, distance).is_some_and(|d| d <= PLAYER_BACK_MAX)
+        self.trains.get(&train_id).is_some_and(|t| match self.route_distance(t, segment, distance) {
+            // the train ahead may have moved on since the last tick
+            Some(ds) if ds > 0.0 => t.odo + ds <= t.room_odo + PLAYER_BACK,
+            Some(_) if self.distance_behind(t, segment, distance).is_none() => true,
+            _ => self.distance_behind(t, segment, distance).is_some_and(|d| d <= t.room_back.max(PLAYER_BACK)),
         })
+    }
+
+    /// Looks for the trains next to a player's (`room_odo`, `room_back`): it can't be driven
+    /// into them, whatever its driver's game reports. The furthest it may move back is
+    /// PLAYER_BACK_MAX in all, not each time.
+    fn look_around(&mut self, train: &mut Train) {
+        self.physical_occupancy(train);
+        let physical = self.physical.take().unwrap();
+        // the other trains on a segment, in its own direction
+        let others = |seg: SegId| {
+            let (canonical, length) = (self.router.canonical(seg, 0.0).0, self.router.length(seg));
+            let list = physical.get(&canonical).map_or(&[][..], |v| v.as_slice());
+            list.iter().filter(|p| p.2 != train.id).map(move |&(lo, hi, _)| if canonical == seg { (lo, hi) } else { (length - hi, length - lo) })
+        };
+        let mut ahead = f64::INFINITY;
+        let mut s = -train.front.1;
+        for &seg in &train.route {
+            if s > BODY_LOOK || ahead.is_finite() {
+                break;
+            }
+            let near = others(seg).filter(|&(lo, hi)| s + hi > 0.0 && s + lo > -BODY_INSIDE).map(|(lo, _)| s + lo);
+            ahead = near.fold(ahead, f64::min);
+            s += self.router.length(seg);
+        }
+        let mut back = (PLAYER_BACK_MAX - (train.furthest - train.odo)).max(0.0);
+        let mut s = 0.0; // m behind the front
+        for (seg, lo, hi) in self.router.tail_of(train.front, &train.trail, train.length + back) {
+            for (olo, ohi) in others(seg).filter(|o| o.0 < hi && o.1 > lo) {
+                let gap = s + hi - ohi - train.length;
+                if gap > -BODY_INSIDE && olo < hi {
+                    back = back.min((gap - BODY_GAP).max(0.0));
+                }
+            }
+            s += hi - lo;
+        }
+        self.physical = Some(physical);
+        train.room_odo = train.odo + (ahead - BODY_GAP).max(0.0);
+        train.room_back = back;
+    }
+
+    /// A player's game says the train is where it has no way (`off`; it drove `metres` since the
+    /// last tick): a warning, then the server takes it back. The others see it stand where it
+    /// was, and its routes would block the line for good.
+    fn watch_stray(&mut self, train: &mut Train, off: bool, metres: f64, real: f64) {
+        if train.report_new && !off {
+            (train.stray, train.stray_for) = (0.0, None);
+            return;
+        }
+        if let Some(s) = train.stray_for {
+            train.stray_for = Some(s + real);
+            if s < STRAY_TIME && s + real >= STRAY_TIME {
+                self.offences.push((train.driver.unwrap_or(0), train.id, Offence::Lost));
+            }
+        } else if off {
+            train.stray += metres;
+            if train.stray >= STRAY_DISTANCE {
+                train.stray_for = Some(0.0);
+                self.offences.push((train.driver.unwrap_or(0), train.id, Offence::Astray));
+            }
+        }
     }
 
     /// Distance along the train's route from its front to (segment, distance), or None.
@@ -4887,13 +4978,23 @@ impl Traffic {
     }
 
     fn update_player_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {
+        let real = if self.clock.timescale > 0.0 { dt / self.clock.timescale } else { 0.0 };
+        let mut off = false;
         if train.report_new {
-            train.report_new = false;
             let r = train.report.unwrap();
+            self.look_around(train);
             let behind = self.distance_behind(train, r.segment, r.distance);
-            match self.route_distance(train, r.segment, r.distance) {
+            let ahead = self.route_distance(train, r.segment, r.distance);
+            let room = train.room_odo - train.odo;
+            off = match ahead {
+                Some(ds) => ds > room + BODY_INSIDE,
+                None => behind.is_none(),
+            };
+            match ahead {
                 _ if r.speed <= PLAYER_BACK_SPEED
-                    && behind.is_some_and(|d| (PLAYER_BACK..=PLAYER_BACK_MAX).contains(&d) || d < PLAYER_BACK && self.back_before_signal(train, d)) =>
+                    && behind.is_some_and(|d| {
+                        d <= train.room_back && ((PLAYER_BACK..=PLAYER_BACK_MAX).contains(&d) || d < PLAYER_BACK && self.back_before_signal(train, d))
+                    }) =>
                 {
                     self.move_back(train, behind.unwrap());
                 }
@@ -4906,12 +5007,16 @@ impl Traffic {
                     if ds > PLAYER_JUMP {
                         self.stats.player_jumps += 1;
                     }
-                    let ds = ds.min(self.route_length(train));
-                    self.advance(train, ds);
+                    let ds = ds.min(self.route_length(train)).min(room);
+                    if ds > 0.01 {
+                        self.advance(train, ds);
+                        train.furthest = train.furthest.max(train.odo);
+                    }
                 }
                 _ => {}
             }
-            train.speed = r.speed;
+            // for the others it stands where it was once it is somewhere else
+            train.speed = if train.stray_for.is_some() && off { 0.0 } else { r.speed };
             if r.doors != train.player_doors {
                 train.player_doors = r.doors;
                 train.doors = if r.doors { Doors::Open } else { Doors::Closed };
@@ -4922,7 +5027,10 @@ impl Traffic {
                 }
             }
         }
-        train.player_still = if train.speed < 0.05 { train.player_still + dt } else { 0.0 };
+        let speed = train.report.map_or(train.speed, |r| r.speed);
+        self.watch_stray(train, off, speed * real, real);
+        train.report_new = false;
+        train.player_still = if speed < 0.05 { train.player_still + dt } else { 0.0 };
         self.release_behind(train);
         self.watch_idle(train, dt, now);
 
@@ -6867,6 +6975,135 @@ mod tests {
             assert!((expected - 45.0..=expected + 2.0).contains(&after), "warned after {after} s, expected {expected}");
             assert!(!changes || after >= expected - 2.0, "all of the time again in the other cab");
         }
+    }
+
+    /// A player who drives where the train has no way is warned, and loses it unless they come back.
+    #[test]
+    fn trains_off_their_way_are_taken_back() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        };
+        for _ in 0..240 {
+            step(&mut tr);
+        }
+        let id = tr.trains.values().find(|t| t.state == State::Dwell && !t.is_hidden() && !t.turn_pending && t.has_way_on()).unwrap().id;
+        assert!(tr.take_over(id, 7).0);
+        let odo = tr.trains[&id].odo;
+        let wrong = |tr: &Traffic| {
+            // the wrong way, as if from the other cab
+            let (seg, d) = tr.rear_end(&tr.trains[&id]).unwrap();
+            (seg, d)
+        };
+        // standing in the other cab, or a few metres, is no harm
+        let at = wrong(&tr);
+        for _ in 0..400 {
+            tr.player_report(id, 7, at.0, at.1, 0.0, false);
+            step(&mut tr);
+        }
+        let mut what = Vec::new();
+        let mut run = |tr: &mut Traffic, rounds: usize, back: bool| {
+            for n in 0..rounds {
+                let t = &tr.trains[&id];
+                let front = t.front;
+                if back {
+                    tr.player_report(id, 7, front.0, front.1, 0.0, false);
+                } else {
+                    tr.player_report(id, 7, at.0, at.1, 10.0, false);
+                    assert!(!tr.is_near_route(id, at.0, at.1), "not passed on to the others");
+                }
+                step(tr);
+                what.extend(std::mem::take(&mut tr.offences).into_iter().filter(|o| matches!(o.2, Offence::Astray | Offence::Lost)).map(|o| (o.2, n)));
+            }
+            std::mem::take(&mut what)
+        };
+        assert_eq!(run(&mut tr, 60, false), vec![(Offence::Astray, 9)], "after 50 m at 10 m/s");
+        assert!(run(&mut tr, 200, true).is_empty(), "came back");
+        let again = run(&mut tr, 200, false);
+        assert_eq!(again, vec![(Offence::Astray, 9), (Offence::Lost, 129)], "a minute later");
+        assert!(tr.trains[&id].odo >= odo - 0.01 && tr.trains[&id].speed == 0.0, "for the others it stands");
+        assert!(tr.hand_back(id, Some(7)));
+    }
+
+    /// Whatever a player's game reports: the train is never put into another one, forwards or
+    /// backwards, and moves back only so far in all.
+    #[test]
+    fn player_trains_never_run_into_others() {
+        let Some(mut tr) = berlin(7.5 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        };
+        for _ in 0..240 {
+            step(&mut tr);
+        }
+        let ids: Vec<u16> = tr.trains.values().filter(|t| t.state == State::Dwell && !t.is_hidden()).map(|t| t.id).collect();
+        // every second train is driven by somebody who heeds no signal, the others stay in the way
+        let wild: Vec<(u16, u16)> = ids.iter().copied().zip(1..).filter(|x| x.1 % 2 == 0).filter(|&(id, p)| tr.take_over(id, p).0).collect();
+        let parked: Vec<(u16, u16)> = ids.iter().copied().zip(1..).filter(|x| x.1 % 2 == 1).filter(|&(id, p)| tr.take_over(id, p).0).collect();
+        tr.idle_takeover = 0.0;
+        let before = tr.check_overlaps();
+        let mut touched = 0;
+        for _ in 0..1200 {
+            for &(id, p) in &parked {
+                if let Some(t) = tr.trains.get(&id) {
+                    let f = t.front;
+                    tr.player_report(id, p, f.0, f.1, 0.0, false);
+                }
+            }
+            for &(id, p) in &wild {
+                let Some(t) = tr.trains.get(&id) else { continue };
+                // 15 m on, as far as its way is known
+                let (mut left, mut at) = (t.front.1 + 7.5, t.front);
+                for &seg in &t.route {
+                    at = (seg, left.min(tr.router.length(seg)));
+                    left -= tr.router.length(seg);
+                    if left <= 0.0 {
+                        break;
+                    }
+                }
+                touched += usize::from(t.room_odo - t.odo < 1.0);
+                tr.player_report(id, p, at.0, at.1, 15.0, false);
+            }
+            step(&mut tr);
+            for pair in tr.check_overlaps() {
+                let driven = [pair.0, pair.1].iter().any(|id| wild.iter().any(|w| w.0 == *id));
+                assert!(before.contains(&pair) || !driven, "trains {pair:?} in each other");
+            }
+        }
+        assert!(touched > 0, "no train got to another one");
+
+        // backwards: metre by metre, as often as they like
+        let mut far = 0.0f64;
+        for &(id, p) in &wild {
+            let Some(from) = tr.trains.get(&id).map(|t| t.odo) else { continue };
+            for _ in 0..60 {
+                let Some(t) = tr.trains.get(&id).filter(|t| t.trail.len() > 1 || t.front.1 > 4.0) else { break };
+                let at = if t.front.1 > 4.0 {
+                    (t.front.0, t.front.1 - 4.0)
+                } else {
+                    let seg = t.trail[t.trail.len() - 2];
+                    (seg, (tr.router.length(seg) + t.front.1 - 4.0).max(0.0))
+                };
+                tr.player_report(id, p, at.0, at.1, 0.0, false);
+                step(&mut tr);
+            }
+            if let Some(t) = tr.trains.get(&id) {
+                far = far.max(from - t.odo);
+            }
+            for pair in tr.check_overlaps() {
+                assert!(before.contains(&pair) || (pair.0 != id && pair.1 != id), "train {id} moved back into another: {pair:?}");
+            }
+        }
+        println!("{} wild trains, at another one {touched} times, moved back {far:.1} m at most", wild.len());
+        assert!(far > 10.0 && far <= PLAYER_BACK_MAX + 0.1, "{far} m");
     }
 
     /// A player who passed a red signal is put back before it by the client: the server's

@@ -118,6 +118,9 @@ server then refuses to ban a player, `kick` still works.
   Creeping counts as standing. Changing ends doesn't: the walk to the other cab is free, and
   there the time starts anew. If the train still doesn't get on, the server takes it back;
   three times within half an hour, and the player waits 10 minutes for the next train.
+- **Wrong ways:** a player's train can't be driven into another one and moves back 50 m at
+  most, whatever its game reports. Who drives where the train has no way is warned, and
+  loses the train if they aren't back after a minute.
 - **Limits:** `max_players_per_address = 4` players from one address on the internet (0: any
   number). Chat, joining and take-overs are limited per player, and a connection that floods
   the server is closed.

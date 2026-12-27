@@ -200,7 +200,7 @@ impl World {
     }
 
     /// Players who held up others since the last call: (player, train, what). Trains to take
-    /// back (Stalled) are still theirs: `hand_back`.
+    /// back (Stalled, Lost) are still theirs: `hand_back`.
     pub fn take_offences(&mut self) -> Vec<(u16, u16, Offence)> {
         std::mem::take(&mut self.traffic.offences)
     }
