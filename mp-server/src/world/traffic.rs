@@ -69,6 +69,7 @@ const CREEP: f64 = 1.0; // m/s: final approach speed to a stop point
 const SPAWN_FROM: f64 = 1.5; // min before the departure a train may appear (ControlCenter.spawnBeforeDepartureMax)
 const SPAWN_UNTIL: f64 = 0.5; // min before the departure it no longer may (spawnBeforeDepartureMin)
 const SPAWN_AT_START: f64 = 8.0; // min before their departure trains appear when the world starts (spawnBeforeDepartureMaxInitial)
+const LOGIN_RANGE: f64 = 1000.0; // m before a signal a login trigger counts for it (RouteSection.initialize)
 const SPAWN_BEHIND: f64 = 200.0; // m behind a new train to the signal its route starts at (_spawn_lockPlatformRoute)
 const SPAWN_AHEAD: f64 = 5000.0; // m ahead of it to the signal the route ends at (findTerminatingSignal)
 const SPAWN_SIGNAL_OVERRUN: f64 = 4.0; // m a signal may stand behind the end of the train and still count
@@ -838,6 +839,8 @@ pub struct Traffic {
     block_signals: HashMap<SegId, Vec<f64>>,
     /// main signals with routes, by directed segment: (distance, signal index)
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
+    /// places of the login triggers, by segment (LoginTrigger)
+    logins: HashMap<SegId, Vec<f64>>,
     /// places of the signals where a route can end (canTerminateRoute), by segment
     end_signals: HashMap<SegId, Vec<f64>>,
     pub signal_speeds: SignalSpeeds,
@@ -927,6 +930,12 @@ impl Traffic {
                 sign_limits.insert(*seg, signs);
             }
         }
+        let mut logins: HashMap<SegId, Vec<f64>> = HashMap::new();
+        for s in map.signals.iter().filter(|s| s.is_login()) {
+            if let Some(seg) = s.segment {
+                logins.entry(seg).or_default().push(s.distance);
+            }
+        }
         let system = &data.interlocking_system;
         // ControlCenter.getRoutingTime: the interlocking profile's routeSettingTime, else 5 s;
         // the slowest profile, as the server does not know each signal's interlocking type
@@ -1002,6 +1011,7 @@ impl Traffic {
             block_signals,
             route_signals,
             end_signals,
+            logins,
             signal_speeds,
             clearance,
             crossings,
@@ -2525,6 +2535,9 @@ impl Traffic {
                 return Some("routeSettingWaitTimer");
             }
         }
+        if self.waits_for_login(train, s_sig) {
+            return Some("login");
+        }
         let rule = self.rule_for(train, s_sig, sig);
         // the departure signal delay
         if out_of_stop && !auto_block {
@@ -2578,6 +2591,31 @@ impl Traffic {
             }
         }
         None
+    }
+
+    /// Track without routes ends at the signal at route distance s_sig, and the train has not reached
+    /// the login trigger before it yet (RouteSection.canSetRoute)? One it stops at counts.
+    fn waits_for_login(&self, train: &Train, s_sig: f64) -> bool {
+        if self.logins.is_empty() || !self.pos_at(train, s_sig).is_some_and(|pos| self.is_independent(pos)) {
+            return false;
+        }
+        let from = (s_sig - LOGIN_RANGE).max(SIGNAL_MARGIN + STOPS_SHORT);
+        let mut s = -train.front.1;
+        let mut waits = false;
+        for &seg in &train.route {
+            if s >= s_sig {
+                break;
+            }
+            let inside = |d: f64| from < s + d && s + d < s_sig - 0.01;
+            // the last one before the signal, with no other main signal in between
+            let last = |places: Option<&Vec<f64>>| places.into_iter().flatten().copied().filter(|&d| inside(d)).reduce(f64::max);
+            let (login, main) = (last(self.logins.get(&seg)), last(self.end_signals.get(&seg)));
+            if login.is_some() || main.is_some() {
+                waits = login > main;
+            }
+            s += self.router.length(seg);
+        }
+        waits
     }
 
     /// The last stop before the signal at route distance s_sig, also one the train passes, if no
@@ -5480,6 +5518,42 @@ mod tests {
             }
         }
         assert!(passed > 50 && faster_between > 100, "{passed} {faster_between}");
+    }
+
+    /// Track without routes: the signal behind it clears once the train has reached the login
+    /// trigger before it (RouteSection.canSetRoute).
+    #[test]
+    fn signals_wait_for_the_login() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        for _ in 0..120 {
+            tr.clock.advance(1.0);
+            tr.update(1.0);
+        }
+        // a train with a signal at least 300 m ahead and no other before it
+        let (id, s_sig) = tr
+            .trains
+            .values()
+            .find_map(|t| {
+                let first = tr.signals_along(t, 0.0, f64::MAX).into_iter().find(|x| x.2)?;
+                (first.0 > 300.0 && tr.pos_at(t, first.0).is_some()).then_some((t.id, first.0))
+            })
+            .expect("a train far from its signal");
+        let train = tr.trains.remove(&id).unwrap();
+        assert!(!tr.waits_for_login(&train, s_sig), "no login trigger on this map");
+        let login = tr.pos_at(&train, 150.0).unwrap();
+        tr.logins.insert(login.0, vec![login.1]);
+        assert!(!tr.waits_for_login(&train, s_sig), "only on track without routes");
+        let signal = tr.pos_at(&train, s_sig).unwrap();
+        let mut map = MapData::load(std::path::Path::new(&tr.map.source)).unwrap();
+        let everywhere = crate::mapdata::Channel { start: Some(INDEPENDENT), distances: vec![], values: vec![] };
+        map.segments.get_mut(&signal.0).unwrap().channels.insert("OperationMode".into(), everywhere);
+        tr.map = Arc::new(map);
+        assert!(tr.waits_for_login(&train, s_sig), "150 m before the trigger");
+        tr.logins.insert(login.0, vec![login.1 - 160.0]);
+        assert!(!tr.waits_for_login(&train, s_sig), "behind the trigger");
     }
 
     fn berlin(minute: f64) -> Option<Traffic> {

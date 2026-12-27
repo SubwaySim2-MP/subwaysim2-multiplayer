@@ -220,6 +220,11 @@ impl Signal {
         self.aspect_types.iter().any(|(a, t)| a == aspect && STOP_ASPECTS.contains(t))
     }
 
+    /// The game takes a train that has reached it for logged in (LoginTrigger).
+    pub fn is_login(&self) -> bool {
+        self.cls.as_deref().is_some_and(|c| c.contains("LoginTrigger"))
+    }
+
     /// May a driver find it at stop?
     pub fn can_show_stop(&self) -> bool {
         self.main && self.aspect_types.iter().any(|(_, t)| STOP_ASPECTS.contains(t))
