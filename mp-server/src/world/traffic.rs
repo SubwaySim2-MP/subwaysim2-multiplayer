@@ -354,6 +354,41 @@ fn draw_list(draws: &[Draw], rng: &mut StdRng, used: &mut HashSet<(String, Strin
     }
 }
 
+/// Are there free numbers for all these cars (ControlCenter.hasFreeVehicleNumbers)? A pool vehicle
+/// needs one type that has some left besides the numbers the other cars take.
+fn has_free_numbers(draws: &[Draw], used: &HashSet<(String, String)>) -> bool {
+    type Range<'a> = (&'a str, i64, i64, i64);
+    fn unit(draw: &Draw) -> Option<Range<'_>> {
+        match draw {
+            Draw::Unit { pool, min, max, step, .. } => Some((pool, *min, *max, *step)),
+            _ => None,
+        }
+    }
+    let free = |&(pool, min, max, step): &Range| {
+        let pool = format!("unit:{pool}");
+        (min..=max).step_by(step as usize).filter(|n| !used.contains(&(pool.clone(), n.to_string()))).count()
+    };
+    let mut needed: HashMap<Range, usize> = HashMap::new();
+    for range in draws.iter().filter_map(unit) {
+        *needed.entry(range).or_default() += 1;
+    }
+    if needed.iter().any(|(range, n)| free(range) < *n) {
+        return false;
+    }
+    draws.iter().all(|draw| {
+        let Draw::Pick(options) = draw else { return true };
+        options.iter().filter(|o| o.1 > 0.0).any(|o| match o.2.first().and_then(unit) {
+            None => true,
+            Some(range) => {
+                let n = needed.entry(range).or_default();
+                let fits = free(&range) > *n;
+                *n += fits as usize;
+                fits
+            }
+        })
+    })
+}
+
 fn draw_number(
     key: String,
     pool: String,
@@ -1266,15 +1301,7 @@ impl Traffic {
     fn new_train(&mut self, chain: Vec<Arc<Timetable>>, day: i64, course: u16) -> Train {
         let base_composition = self.pick_composition(&chain[0]);
         let composition = self.pick_repaint(&base_composition);
-        // a repaint missing from the game data: the base's size
-        let comp = self
-            .data
-            .compositions
-            .get(&composition)
-            .filter(|c| c.length.is_some())
-            .or_else(|| self.data.compositions.get(&base_composition))
-            .cloned()
-            .unwrap_or_default();
+        let comp = self.composition_data(&composition, &base_composition);
         let id = self.next_id;
         self.next_id = self.next_id % 65535 + 1;
         let seed: u64 = self.rng.gen();
@@ -1286,8 +1313,8 @@ impl Traffic {
             chain,
             composition,
             base_composition,
-            length: comp.length.filter(|l| *l != 0.0).unwrap_or(100.0),
-            vmax: comp.vmax.filter(|v| *v != 0.0).unwrap_or(60.0) * KMH,
+            length: comp.0,
+            vmax: comp.1,
             rng: StdRng::seed_from_u64(seed),
             trip_index: 0,
             stop_index: 0,
@@ -1321,7 +1348,7 @@ impl Traffic {
             load: 0.0,
             doors: Doors::Closed,
             closing_until: 0.0,
-            door_time: if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
+            door_time: comp.2,
             turning_until: 0.0,
             blocked_since: None,
             platforms: vec![],
@@ -1356,6 +1383,47 @@ impl Traffic {
             departure_offsets: vec![],
             waiting_for: None,
         }
+    }
+
+    /// (length, top speed in m/s, s its doors take to close) of a composition.
+    fn composition_data(&self, composition: &str, base: &str) -> (f64, f64, f64) {
+        let known = &self.data.compositions;
+        // a repaint missing from the game data: the base's size
+        let comp = known.get(composition).filter(|c| c.length.is_some()).or_else(|| known.get(base)).cloned().unwrap_or_default();
+        (
+            comp.length.filter(|l| *l != 0.0).unwrap_or(100.0),
+            comp.vmax.filter(|v| *v != 0.0).unwrap_or(60.0) * KMH,
+            if comp.door_time > 0.0 { comp.door_time } else { crate::gamedata::door_time(std::iter::once("")) },
+        )
+    }
+
+    /// Is a train of this composition possible now, with numbers no other train has?
+    fn has_numbers_for(&self, composition: &str, base: &str) -> bool {
+        let Some(all) = &self.data.composition_draws else { return true };
+        let known = if self.data.compositions.contains_key(composition) { composition } else { base };
+        let Some(draws) = all.get(known) else { return true };
+        has_free_numbers(draws, &self.used_numbers())
+    }
+
+    /// (pool, number) of all cars on the map.
+    fn used_numbers(&self) -> HashSet<(String, String)> {
+        self.trains.values().flat_map(|t| &t.cars).map(|c| (c.pool.clone(), c.value.clone())).collect()
+    }
+
+    /// No numbers are left for the composition drawn for a train: one of its trip's others, as the
+    /// game (ControlCenter._drawTrainCompositionWithFreeNumbers). False: none has any.
+    fn pick_with_numbers(&mut self, train: &mut Train) -> bool {
+        let Some(mut trip) = train.trip().map(|t| (**t).clone()) else { return false };
+        trip.compositions.retain(|(name, weight)| *weight > 0.0 && self.has_numbers_for(name, name));
+        if trip.compositions.is_empty() {
+            return false;
+        }
+        let base = self.pick_composition(&trip);
+        let repaint = self.pick_repaint(&base);
+        train.composition = if self.has_numbers_for(&repaint, &base) { repaint } else { base.clone() };
+        train.base_composition = base;
+        (train.length, train.vmax, train.door_time) = self.composition_data(&train.composition, &train.base_composition);
+        true
     }
 
     fn pick_composition(&mut self, trip: &Timetable) -> String {
@@ -1401,7 +1469,7 @@ impl Traffic {
         // a repaint missing from the game data has the cars of its base
         let known = if data.compositions.contains_key(composition) { composition } else { base };
         let Some(draws) = data.composition_draws.as_ref().and_then(|d| d.get(known)) else { return vec![] };
-        let mut used = self.trains.values().flat_map(|t| &t.cars).map(|c| (c.pool.clone(), c.value.clone())).collect();
+        let mut used = self.used_numbers();
         let mut out = Vec::new();
         draw_list(draws, &mut self.car_rng, &mut used, &mut out);
         out
@@ -1679,6 +1747,9 @@ impl Traffic {
 
     /// Ok: spawned; Err(Some): keep waiting; Err(None): dropped.
     fn try_spawn(&mut self, mut train: Train) -> Result<(), Option<Train>> {
+        if !self.has_numbers_for(&train.composition, &train.base_composition) && !self.pick_with_numbers(&mut train) {
+            return Err(Some(train)); // until another train is gone
+        }
         let key = train.stop_key();
         let first = self.spec_of(&train, key);
         // the game: only the way round the train came in, on the timetable's platform, then the
@@ -5554,6 +5625,43 @@ mod tests {
         assert!(tr.waits_for_login(&train, s_sig), "150 m before the trigger");
         tr.logins.insert(login.0, vec![login.1 - 160.0]);
         assert!(!tr.waits_for_login(&train, s_sig), "behind the trigger");
+    }
+
+    /// Two trains never have the same number: without free ones another composition of the trip
+    /// runs, without any the train waits (ControlCenter._drawTrainCompositionWithFreeNumbers).
+    #[test]
+    fn trains_need_free_numbers() {
+        let unit = |max: i64| Draw::Unit { pool: "all".into(), min: 501, max, step: 1, draws: vec![] };
+        let taken = |numbers: &[i64]| numbers.iter().map(|n| ("unit:all".to_string(), n.to_string())).collect::<HashSet<_>>();
+        assert!(has_free_numbers(&[unit(502), unit(502)], &taken(&[])));
+        assert!(!has_free_numbers(&[unit(502), unit(502)], &taken(&[501])));
+        // a pool vehicle: one of its types has to have some, besides what the others take
+        let pool = |weight| Draw::Pick(vec![("a".into(), 1.0, vec![unit(502)]), ("b".into(), weight, vec![])]);
+        assert!(has_free_numbers(&[pool(0.0), pool(0.0)], &taken(&[])));
+        assert!(!has_free_numbers(&[unit(502), pool(0.0)], &taken(&[502])));
+        assert!(has_free_numbers(&[unit(502), pool(1.0)], &taken(&[502])));
+
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        tr.ensure_days();
+        let i = tr.pending.iter().position(|t| t.chain[0].compositions.iter().filter(|c| c.1 > 0.0).count() > 1 && t.composition == t.base_composition).unwrap();
+        let mut train = tr.pending.swap_remove(i);
+        let names: Vec<String> = train.chain[0].compositions.iter().filter(|c| c.1 > 0.0).map(|c| c.0.clone()).collect();
+        let mut data = GameData::load(std::path::Path::new(&tr.data.source)).unwrap();
+        let none = Draw::Unit { pool: "none".into(), min: 1, max: 0, step: 1, draws: vec![] };
+        let draws = data.composition_draws.as_mut().unwrap();
+        names.iter().filter(|n| **n != names[1]).for_each(|n| drop(draws.insert(n.clone(), vec![none.clone()])));
+        tr.data = Arc::new(data);
+        train.composition = names[0].clone();
+        train.base_composition = names[0].clone();
+        assert!(!tr.has_numbers_for(&names[0], &names[0]) && tr.pick_with_numbers(&mut train));
+        assert_eq!((&train.composition, train.length), (&names[1], tr.composition_data(&names[1], &names[1]).0));
+        let mut data = GameData::load(std::path::Path::new(&tr.data.source)).unwrap();
+        names.iter().for_each(|n| drop(data.composition_draws.as_mut().unwrap().insert(n.clone(), vec![none.clone()])));
+        tr.data = Arc::new(data);
+        assert!(matches!(tr.try_spawn(train), Err(Some(_))));
     }
 
     fn berlin(minute: f64) -> Option<Traffic> {
