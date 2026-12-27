@@ -14,10 +14,17 @@
 -- The key KEY gets up again; it also sits down, without looking at the seat exactly. Sitting:
 --   * the seat is reserved in the car as an AI passenger on the way to it does
 --     (RailVehicle:reserveSeat), so no one else sits down there
---   * the player's character is attached to the car body, without collision and movement,
---     so that the camera is EYE_HEIGHT above the place of a seated passenger. It stays the
---     player's character: looking around, zoom and the menus work as on foot. The view
---     turns with the car in curves
+--   * the player's character is attached to the seat, hidden, without collision and movement.
+--     It stays the player's and possessed: buttons and the menus work as on foot
+--     (PlayerCharacter:update). Only its updateInput is replaced, see MP_Seats:updateInput
+--   * the picture comes from the game's free camera (g_cameraHolder), attached to the car body
+--     EYE_HEIGHT above the place of a seated passenger, like UBahnSimBerlin_PassengerView's.
+--     Its direction (yaw, pitch) is relative to the car, and mouse and keys turn it directly:
+--     the engine moves and turns it with the car. The character's own camera can't do that:
+--     its direction is one in the world, and every small movement of the car shook the view.
+--     Only the view target changes. The free camera is never possessed or active for this
+--     (CameraHolder:setActive): with that, getting up in a moving train failed
+--   * the photo mode uses the same camera: it gets it as long as it is open
 --   * getting up puts the player back to the place in the car where it stood before
 -- The seat is left by itself when the car's body goes, the player enters a cab or is
 -- teleported (PlayerCharacter:setCurrentUser and :teleportTo of the player's character).
@@ -40,7 +47,8 @@ MP_Seats.KEY_GROUP			= "Ingame";		-- where the game's settings list it
 MP_Seats.DEFAULT_KEY		= "F";
 MP_Seats.DEFAULT_BUTTON		= "Gamepad_DPad_Down";
 
-MP_Seats.EYE_HEIGHT			= 1.15;		-- m: the camera above the place of a seated passenger (its feet)
+MP_Seats.EYE_HEIGHT			= 1.25;		-- m: the camera above the place of a seated passenger (its feet); the figures' eyes are at about 1.2 to 1.3
+MP_Seats.PITCH_LIMIT		= 80;		-- degrees up and down
 MP_Seats.AIM_HEIGHT			= 0.6;		-- m above a seated passenger's feet: the middle of the seat
 MP_Seats.AIM_RADIUS			= 0.4;		-- m from there to the line of view, at most
 MP_Seats.AIM_INTERVAL		= 0.1;		-- s between looks for the seat in view
@@ -49,6 +57,8 @@ MP_Seats.REACH				= 1.8;		-- m from the player's feet to the seat, at most
 MP_Seats.REACH_Z			= 1.2;		-- m up or down
 MP_Seats.SAME_SEAT			= 0.5;		-- m between a reported place and the own seat it is
 MP_Seats.HINT_TIME			= 6;		-- s: how to get up
+MP_Seats.CHECK_TIME			= 0.5;		-- s after getting up: is the player still there? (log only)
+MP_Seats.CHECK_DISTANCE		= 4;		-- m
 
 local MOVE_NONE, MOVE_WALKING = 0, 1;		-- EMovementMode
 
@@ -212,16 +222,27 @@ function MP_Seats.findSeat(character, onlyInView)
 	return seat ~= nil and vehicle or nil, seat, place, trainId;
 end;
 
---- The character's methods that end the sitting: entering a cab (no user), teleports.
+--- The character's methods that end the sitting: entering a cab (no user), teleports. And its
+--- input: seated, it is the view from the seat that turns.
 local function wrapCharacter(character)
 	if character.mpSeatsWrapped then
 		return;
 	end;
 	character.mpSeatsWrapped = true;
-	local setCurrentUser, teleportTo = character.setCurrentUser, character.teleportTo;
+	local setCurrentUser, teleportTo, updateInput = character.setCurrentUser, character.teleportTo, character.updateInput;
+	character.updateInput = function(self, dt)
+		local seated = MP_Seats.seated;
+		if seated == nil or seated.character ~= self then
+			return updateInput(self, dt);
+		end;
+		local ok, err = pcall(MP_Seats.updateInput, MP_Seats, dt);
+		if not ok then
+			MP_Seats:fail(err);
+		end;
+	end;
 	character.setCurrentUser = function(self, user, ...)
 		if user == nil then
-			MP_Seats:standUp(true);
+			MP_Seats:standUp(true, true);
 		end;
 		return setCurrentUser(self, user, ...);
 	end;
@@ -231,11 +252,103 @@ local function wrapCharacter(character)
 	end;
 end;
 
+---------------------------------------------------------------------------------------
+-- the view from the seat
+
+--- The photo mode's screen while it is open (SSB_PhotoMode), else nil.
+local function photoMode()
+	local screen = g_GUI ~= nil and g_GUI.activeScreen or nil;
+	return screen ~= nil and screen._prevPawn ~= nil and screen or nil;
+end;
+
+--- The game's camera globals (sound, name tags, photo mode, ...). Assigned in a mod, a global
+--- stays in the mod's sandbox: the game's table is behind it.
+local function setCameraGlobals(camera, fov)
+	local meta = getmetatable(_G);
+	local game = meta ~= nil and type(meta.__index) == "table" and meta.__index or _G;
+	game.g_cameraLocation	= SceneComponent.getLocation(camera);
+	game.g_cameraRotation	= SceneComponent.getRotation(camera);
+	game.g_cameraForward	= SceneComponent.getForwardVector(camera);
+	game.g_cameraUp			= SceneComponent.getUpVector(camera);
+	game.g_cameraRight		= SceneComponent.getRightVector(camera);
+	game.g_cameraFOV		= fov;
+end;
+
+--- In place of PlayerCharacter:updateInput while seated: turns and zooms the view as that does
+--- (same settings), without walking.
+function MP_Seats:updateInput(dt)
+	local seated, character = self.seated, self.seated.character;
+	if not seated.hasView then
+		return;		-- the photo mode has it
+	end;
+	local camera = g_cameraHolder.camera;
+	if not (g_GUI:updateToggleMouseCursor() or g_interactableManager:usesMouseInput()) then
+		local settings = GameplaySettings;
+		local turn = g_inputMapper:getAxisDt("Look_LeftRight", dt) * settings.sensitivity * (settings.invertAxisInputX and -1 or 1);
+		local tilt = g_inputMapper:getAxisDt("Look_UpDown", dt) * settings.sensitivity * (settings.invertAxisInputY and -1 or 1);
+		local zoom = g_inputMapper:getAxisDt("Walk_Zoom", dt) * settings.zoomSensitivity;
+		seated.yaw = wrapYaw(seated.yaw + turn);
+		seated.pitch = clamp(seated.pitch + tilt, -self.PITCH_LIMIT, self.PITCH_LIMIT);
+		character.zoomTarget = clamp01(character.zoomTarget + 0.1 * zoom);
+		Actor.setRelativeRotation(g_cameraHolder, vec(0, seated.pitch, seated.yaw));
+	end;
+
+	character.zoomCurrent = lerp(character.zoomTarget, character.zoomCurrent, 0.35);
+	local fov = lerp(GameplaySettings.fieldOfView, character.fovZoom, character.zoomCurrent);
+	if seated.fov == nil or math.abs(seated.fov - fov) > Camera.FOV_UPDATE_THRESHOLD then
+		seated.fov = fov;
+		CameraComponent.setFOV(camera, fov);
+	end;
+	setCameraGlobals(camera, seated.fov);
+end;
+
+--- Every frame: the free camera on the seat, unless the photo mode has it.
+local function updateView(seated)
+	local character, camera = seated.character, g_cameraHolder;
+	local photo = photoMode();
+	if photo ~= nil then
+		if seated.hasView then
+			seated.hasView = false;
+			Actor.detachFromActor(camera);
+			-- it returns to what it found: the character, not the free camera
+			photo._prevViewTarget, photo._prevViewCamera = character, character.camera;
+		end;
+		return;
+	end;
+
+	if not seated.hasView then
+		seated.hasView, seated.fov = true, nil;
+		Actor.attachToComponent(camera, Actor.getRootComponent(seated.body));
+		SceneComponent.setActive(camera.camera, true);
+	end;
+	local place = seated.place;
+	Actor.setRelativeLocation(camera, vec(place.x, place.y, place.z + MP_Seats.EYE_HEIGHT));
+	Actor.setRelativeRotation(camera, vec(0, seated.pitch, seated.yaw));
+	-- also when the game went back to the character's camera (after some menus)
+	if GameplayStatics.getViewTarget() ~= camera then
+		GameplayStatics.setViewTarget(camera, camera.camera);
+	end;
+end;
+
+--- Gives the view back to the character. `toCab`: the game changes it.
+local function returnView(seated, toCab)
+	if not seated.hasView then
+		return;		-- the photo mode has it, and returns to the character
+	end;
+	Actor.detachFromActor(g_cameraHolder);
+	if not toCab then
+		GameplayStatics.setViewTarget(seated.character, seated.character.camera);
+	end;
+end;
+
+---------------------------------------------------------------------------------------
+-- sitting down and getting up
+
 ---@return boolean seated
 function MP_Seats:sitDown(character, vehicle, seat, place)
 	local body = vehicle.vehicleBody;
 	local root = Actor.getRootComponent(body);
-	if root == nil then
+	if root == nil or g_cameraHolder == nil then
 		return false;
 	end;
 	wrapCharacter(character);
@@ -250,7 +363,9 @@ function MP_Seats:sitDown(character, vehicle, seat, place)
 		place		= place,
 		stand		= { x = x, y = y, z = z },		-- where it gets up again
 		standWorld	= at,
-		eye			= SceneComponent.getLocation(character.camera).z - at.z,	-- the camera above the character's location
+		yaw			= place.yaw,	-- the view's direction, relative to the car
+		pitch		= 0,
+		hasView		= false,		-- the free camera is on the seat
 	};
 	seated.holder = newHolder(function()
 		self:standUp();
@@ -258,13 +373,11 @@ function MP_Seats:sitDown(character, vehicle, seat, place)
 
 	self.seated = seated;
 	vehicle:reserveSeat(seat, seated.holder);
-	Actor.setActorEnableCollision(character, false);
 	CharacterController.setMovementMode(character.controller, MOVE_NONE);
+	Actor.setActorEnableCollision(character, false);
 	Actor.attachToComponent(character, root);
 	Actor.setRelativeRotation(character, vec(0, 0, place.yaw));
-
-	seated.bodyYaw = Actor.getRotation(body).z;
-	CharacterController.setControlRotation(character.controller, vec(0, 0, wrapYaw(seated.bodyYaw + place.yaw)));
+	self.gotUp = nil;
 	self:hold();
 	return true;
 end;
@@ -278,19 +391,13 @@ function MP_Seats:hold()
 		return;
 	end;
 
-	-- the game sets these again whenever it hands the character to the player (photo mode)
+	updateView(seated);
+
+	-- the game sets these again whenever it hands the character to the player (menus)
+	Actor.setHiddenInGame(character, true);
 	Actor.setActorEnableCollision(character, false);
 	CharacterController.setMovementMode(character.controller, MOVE_NONE);
-	Actor.setRelativeLocation(character, vec(seated.place.x, seated.place.y, seated.place.z + self.EYE_HEIGHT - seated.eye));
-
-	-- the view turns with the car
-	local bodyYaw = Actor.getRotation(body).z;
-	local turned = wrapYaw(bodyYaw - seated.bodyYaw);
-	if turned ~= 0 then
-		seated.bodyYaw = bodyYaw;
-		local view = CharacterController.getControlRotation(character.controller);
-		CharacterController.setControlRotation(character.controller, vec(view.x, view.y, wrapYaw(view.z + turned)));
-	end;
+	Actor.setRelativeLocation(character, vec(seated.place.x, seated.place.y, seated.place.z + MP_Avatars.FEET_BELOW_LOCATION));
 
 	local stand = seated.stand;
 	local _, _, world = MP_Avatars.fromCar(body, 1, stand.x, stand.y, stand.z, 0);
@@ -301,8 +408,10 @@ function MP_Seats:hold()
 	end;
 end;
 
---- Gets up, if seated. `stay`: whoever calls places the character itself (cab, teleport).
-function MP_Seats:standUp(stay)
+--- Gets up, if seated.
+---@param stay boolean|nil whoever calls places the character itself (cab, teleport)
+---@param toCab boolean|nil the player leaves the character: the game changes the view
+function MP_Seats:standUp(stay, toCab)
 	local seated = self.seated;
 	if seated == nil then
 		return;
@@ -315,13 +424,38 @@ function MP_Seats:standUp(stay)
 	if not Object.isValid(character.id) then
 		return;		-- the map goes
 	end;
+	if seated.hasView and not toCab then
+		local view = SceneComponent.getRotation(g_cameraHolder.camera);
+		CharacterController.setControlRotation(character.controller, vec(0, view.y, view.z));		-- looks on in the same direction
+	end;
 	Actor.detachFromActor(character);
 	Actor.setRotation(character, vec(0, 0, MP_Avatars.playerYaw(character)));		-- upright, also in a car on a slope
 	if not stay then
 		Actor.setLocation(character, seated.standWorld);
+		self.gotUp = { seated = seated, time = self.CHECK_TIME };
 	end;
+	Actor.setHiddenInGame(character, false);
 	Actor.setActorEnableCollision(character, true);
-	CharacterController.setMovementMode(character.controller, MOVE_WALKING);
+	CharacterController.setMovementMode(character.controller, MOVE_WALKING);		-- after the collision: it looks for the floor
+	returnView(seated, toCab);
+end;
+
+--- A moment after getting up: writes to the log if the player isn't where it got up.
+function MP_Seats:checkGotUp(dt)
+	local gotUp = self.gotUp;
+	gotUp.time = gotUp.time - dt;
+	if gotUp.time > 0 then
+		return;
+	end;
+	self.gotUp = nil;
+	local seated = gotUp.seated;
+	if seated.vehicle.vehicleBody == seated.body then
+		local x, y, z = MP_Avatars.toCar(seated.body, 1, seated.character:getLocation(), 0);
+		local stand = seated.stand;
+		if math.sqrt((x - stand.x) ^ 2 + (y - stand.y) ^ 2 + (z - stand.z) ^ 2) > self.CHECK_DISTANCE then
+			log("Got up at %.2f, %.2f, %.2f in the car, but the player is at %.2f, %.2f, %.2f now", stand.x, stand.y, stand.z, x, y, z);
+		end;
+	end;
 end;
 
 --- The own player's place for MP_Avatars.capture while seated, else nil.
@@ -497,7 +631,7 @@ end;
 
 function MP_Seats:updateSeated()
 	if walkingCharacter() == nil then
-		self:standUp(g_scenario ~= nil and g_scenario:getLocalPlayerCab() ~= nil);
+		self:standUp(true, true);		-- in a cab, or the map goes
 		return;
 	end;
 	self:hold();
@@ -541,8 +675,20 @@ function MP_Seats:updateOnFoot(dt)
 	end;
 end;
 
+--- After an error: never leave the player stuck on a seat.
+function MP_Seats:fail(err)
+	if not self.warned then
+		self.warned = true;
+		log("Error: %s", tostring(err));
+	end;
+	pcall(self.standUp, self);
+end;
+
 function MP_Seats:updateNoPause(dt)
 	local ok, err = true, nil;
+	if self.gotUp ~= nil then
+		pcall(self.checkGotUp, self, dt);
+	end;
 	if self.seated ~= nil then
 		self.aimed, self.clicked = nil, false;
 		ok, err = pcall(self.updateSeated, self);
@@ -550,11 +696,7 @@ function MP_Seats:updateNoPause(dt)
 		ok, err = pcall(self.updateOnFoot, self, dt);
 	end;
 	if not ok then
-		if not self.warned then
-			self.warned = true;
-			log("Error: %s", tostring(err));
-		end;
-		pcall(self.standUp, self);		-- never leave the player stuck on a seat
+		self:fail(err);
 	end;
 end;
 
