@@ -2473,11 +2473,9 @@ impl Traffic {
             }
         }
         stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let ends: Vec<f64> = match stops.len() {
-            0 => return minutes(0.0, s),
-            1 => vec![],
-            _ => self.signals_along(train, stops[0].0, s - 0.5).into_iter().filter(|x| x.2 && self.ends_section_of(train, x.0, x.1)).map(|x| x.0).collect(),
-        };
+        let Some(first) = stops.first() else { return minutes(0.0, s) };
+        let ends: Vec<f64> =
+            self.signals_along(train, first.0, s - 0.5).into_iter().filter(|x| x.2 && self.ends_section_of(train, x.0, x.1)).map(|x| x.0).collect();
         let (mut eta, mut from) = (0.0f64, 0.0);
         for (i, &(at, departure)) in stops.iter().enumerate() {
             // the platform's section ends at the next signal behind the stop
@@ -6000,6 +5998,35 @@ mod tests {
         assert!(first([10, 11]) > 980);
         assert!(first([11, 10]) < 20);
         assert!((600..730).contains(&first([0, 999]))); // a third of the list lies between them
+    }
+
+    /// A train at a stop reaches the exit signal at its departure and those behind it later, by the
+    /// length of the sections between (RouteSection.getETA), also with only one stop before them.
+    #[test]
+    fn eta_counts_the_way_behind_the_exit_signal() {
+        let Some(mut tr) = city("Hamburg", 12.0 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        let mut seen = 0;
+        for _ in 0..(10 * 60) {
+            tr.clock.advance(1.0);
+            tr.update(1.0);
+            let now = tr.clock.minutes;
+            // until shortly before the departure: then the way to the exit signal is longer than the wait
+            for t in tr.trains.values().filter(|t| t.state == State::Dwell && t.vias.is_empty() && t.depart_at > now + 0.5) {
+                let ends = tr.section_ends(t, 0.0, 2);
+                let next_stop = t.stop_points().get(1).map_or(0.0, |p| p.s);
+                if ends.len() < 2 || ends[1] >= next_stop || ends[0] > 300.0 {
+                    continue;
+                }
+                let etas = [tr.eta(t, ends[0]), tr.eta(t, ends[1])];
+                let way = (ends[1] - ends[0]) / clearance::ETA_SPEED / 60.0;
+                assert!((etas[1] - etas[0] - way).abs() < 0.01, "{}: {etas:?}, {ends:?}", t.describe());
+                seen += 1;
+            }
+        }
+        assert!(seen > 100, "{seen}");
     }
 
     /// Hamburg has no interlocking, but routes are set at most 3 blocks ahead of a train.
