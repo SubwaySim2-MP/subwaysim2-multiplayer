@@ -6,6 +6,7 @@
 //! map = "Berlin"               # missing: the only map the data folder has
 //! password = "secret"          # empty or missing: open server
 //! max_players = 16
+//! max_players_per_address = 4  # from one address on the internet, 0: any number
 //! web_map = true               # live map for browsers on the WebSocket port
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
 //! check_map_mod = false        # let players with another version of the map's mod in
@@ -43,6 +44,8 @@ pub struct FileConfig {
     pub map: Option<String>,
     pub password: Option<String>,
     pub max_players: Option<usize>,
+    /// players from one address on the internet, 0: any number (default: 4)
+    pub max_players_per_address: Option<usize>,
     /// serve the live map on the WebSocket port (default: no)
     pub web_map: bool,
     /// oldest mod that may join, if newer than the one the server needs anyway

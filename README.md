@@ -117,6 +117,9 @@ server then refuses to ban a player, `kick` still works.
   server gets the train back. `idle_takeover = 180` sets the seconds, 0 switches it off.
   Creeping counts as standing. If the train still doesn't get on, the server takes it back;
   three times within half an hour, and the player waits 10 minutes for the next train.
+- **Limits:** `max_players_per_address = 4` players from one address on the internet (0: any
+  number). Chat, joining and take-overs are limited per player, and a connection that floods
+  the server is closed.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:

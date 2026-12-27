@@ -292,6 +292,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         port: args.port,
         ws_port: args.ws_port,
         max_players: args.max_players.or(file.max_players).unwrap_or(16).clamp(1, 255),
+        max_players_per_address: file.max_players_per_address.unwrap_or(4),
         map_name,
         password: file.password(),
         web_map: args.web_map || file.web_map,

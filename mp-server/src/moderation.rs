@@ -1,11 +1,12 @@
-//! Against players who disturb others: bans, and a pause for players who
-//! keep leaving trains standing. The server decides what to do with it.
+//! Against players who disturb others: bans, limits on how much one connection may send, and
+//! a pause for players who keep leaving trains standing. The server decides what to do with it.
 //!
 //! There are no accounts: a player is known by the address only. Bans live in memory, a
 //! restart of the server ends them.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a ban lasts when the console doesn't say.
@@ -18,7 +19,38 @@ pub const STRIKES: usize = 3;
 pub const STRIKE_TIME: Duration = Duration::from_secs(30 * 60);
 pub const STRIKE_PAUSE: Duration = Duration::from_secs(10 * 60);
 
-/// What stands for one player in bans: the address, of IPv6 the network
+/// Something that may happen `burst` times at once and `rate` times a second in the long run.
+#[derive(Debug, Clone)]
+pub struct Bucket {
+    rate: f64,
+    burst: f64,
+    left: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    pub fn new(rate: f64, burst: f64) -> Self {
+        Self { rate, burst, left: burst, last: Instant::now() }
+    }
+
+    /// May it happen (again) now?
+    pub fn take(&mut self) -> bool {
+        self.take_at(Instant::now())
+    }
+
+    fn take_at(&mut self, now: Instant) -> bool {
+        let passed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = self.last.max(now);
+        self.left = (self.left + passed * self.rate).min(self.burst);
+        if self.left < 1.0 {
+            return false;
+        }
+        self.left -= 1.0;
+        true
+    }
+}
+
+/// What stands for one player's connection in bans and limits: the address, of IPv6 the network
 /// (a home gets a whole /64 and changes the address in it all the time).
 pub fn address_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
@@ -156,12 +188,61 @@ impl Strikes {
     }
 }
 
+/// Open connections by address.
+#[derive(Clone, Default)]
+pub struct Connections {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// One of them, until it is dropped.
+pub struct OpenConnection {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Connections {
+    /// None: this address has `max` open already. Local addresses may have any number.
+    pub fn open(&self, ip: IpAddr, max: usize) -> Option<OpenConnection> {
+        let local = is_local(ip);
+        let ip = address_key(ip);
+        let mut open = self.open.lock().unwrap();
+        let n = open.entry(ip).or_insert(0);
+        if *n >= max && !local {
+            return None;
+        }
+        *n += 1;
+        Some(OpenConnection { open: self.open.clone(), ip })
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn buckets() {
+        let start = Instant::now();
+        let mut b = Bucket::new(2.0, 3.0);
+        assert_eq!((0..5).filter(|_| b.take_at(start)).count(), 3, "the burst");
+        assert!(!b.take_at(start + Duration::from_millis(400)));
+        assert!(b.take_at(start + Duration::from_millis(600)), "one more after half a second");
+        assert_eq!((0..9).filter(|_| b.take_at(start + Duration::from_secs(60))).count(), 3, "never more than the burst");
     }
 
     #[test]
@@ -216,5 +297,19 @@ mod tests {
         assert_eq!(s.paused_at("b", at(33)), None);
         assert_eq!(s.paused_at("a", at(43)), None);
         assert!(!s.add_at("a", at(44)), "counts from the start again");
+    }
+
+    #[test]
+    fn connections_per_address() {
+        let c = Connections::default();
+        let mut held: Vec<_> = (0..2).map(|_| c.open(ip("203.0.113.7"), 2).unwrap()).collect();
+        assert!(c.open(ip("203.0.113.7"), 2).is_none());
+        assert!(c.open(ip("203.0.113.8"), 2).is_some(), "another address");
+        held.pop();
+        assert!(c.open(ip("203.0.113.7"), 2).is_some(), "one was closed");
+        let local: Vec<_> = (0..5).map(|_| c.open(ip("172.18.0.1"), 2)).collect();
+        assert!(local.iter().all(Option::is_some), "a proxy");
+        drop((held, local));
+        assert!(c.open.lock().unwrap().is_empty());
     }
 }

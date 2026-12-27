@@ -19,6 +19,10 @@ password = ""
 # 1 to 255.
 max_players = 16
 
+# Players from one address on the internet (a household), so that nobody can take all the
+# places. 0 allows any number. Players in the server's own network don't count.
+# max_players_per_address = 4
+
 # Live map: a web page with the tracks, trains, signals and players, at
 # http://<server>:<WebSocket port>/ (default port 47820). Off by default: with it, anybody
 # who can reach the port sees the traffic and who drives what, and the browser loads the

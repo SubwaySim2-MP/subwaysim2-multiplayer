@@ -26,8 +26,8 @@
 //! game on the server's own PC gets through (its broadcast comes from one of this PC's
 //! addresses, not loopback); LAN players use the launcher.
 //!
-//! Moderation (see `moderation`): the console can kick and ban players, and players
-//! who keep leaving trains standing lose them.
+//! Moderation (see `moderation`): the console can kick and ban players; one connection may
+//! only send so much, and players who keep leaving trains standing lose them.
 //!
 //! All state lives in one task: the socket tasks and the console send `Event`s to it.
 
@@ -45,11 +45,12 @@ use mp_proto::{decode, encode, msg, seq_diff, unframe, Data, Val, PROTOCOL_VERSI
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::{MapCheck, Verdict};
-use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans, Strikes};
+use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans, Bucket, Connections, Strikes};
 use crate::web;
 use crate::world::traffic::{Offence, State};
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
@@ -72,8 +73,28 @@ pub const AUTH_LOCK: Duration = Duration::from_secs(60);
 /// browsers asking for the live map within this time get the same answer
 const LIVE_CACHE: Duration = Duration::from_millis(400);
 const STEP: Duration = Duration::from_millis(50);
+/// open WebSocket connections per address (launchers, relays, browsers)
+const MAX_CONNECTIONS: usize = 16;
+/// the largest WebSocket message taken; the largest datagram has 16 KB
+const MAX_MESSAGE: usize = 64 * 1024;
+/// waiting messages with which a connection is given up
+const WS_LOST: usize = 20_000;
+/// Limits as (per second, at once). A driving player sends about 40 datagrams a second, and
+/// acknowledges some hundred messages at once after joining: a connection beyond this is closed.
+const LIMIT_DATAGRAMS: (f64, f64) = (500.0, 5000.0);
+const LIMIT_QUERIES: (f64, f64) = (10.0, 30.0);
+/// The rest is only ignored where it is too much.
+const LIMIT_JOINS: (f64, f64) = (0.2, 10.0);
+const LIMIT_CHAT: (f64, f64) = (0.5, 12.0);
+const LIMIT_TAKEOVERS: (f64, f64) = (0.5, 6.0);
+/// changes of the character, and of loading or playing: everybody else or the log gets them
+const LIMIT_CHANGES: (f64, f64) = (0.5, 10.0);
 const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | \
                     kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
+
+fn bucket((rate, burst): (f64, f64)) -> Bucket {
+    Bucket::new(rate, burst)
+}
 
 pub fn log(text: impl AsRef<str>) {
     let mut out = std::io::stdout().lock();
@@ -110,6 +131,7 @@ pub struct WsPeer {
     addr: SocketAddr,
     /// messages in `tx` that are not written to the connection yet
     queued: Arc<AtomicUsize>,
+    joins: Bucket,
 }
 
 impl WsPeer {
@@ -155,6 +177,11 @@ struct Peer {
     last_recv: Instant,
     rtt: i64,
     loading: bool,
+    chats: Bucket,
+    /// was told that it writes too much, until it may write again
+    chat_warned: bool,
+    takeovers: Bucket,
+    changes: Bucket,
 }
 
 #[derive(Default, Debug)]
@@ -174,6 +201,8 @@ pub struct Config {
     /// 0: no WebSocket listener
     pub ws_port: u16,
     pub max_players: usize,
+    /// players from one address (0: any number; local addresses always)
+    pub max_players_per_address: usize,
     pub map_name: String,
     /// players must log in with it (None: open server)
     pub password: Option<String>,
@@ -521,6 +550,11 @@ impl Server {
             self.send_accept(addr); // repeated request: the accept got lost
             return;
         }
+        if let PeerAddr::Ws(id) = addr {
+            if self.ws.get_mut(&id).is_some_and(|p| !p.joins.take()) {
+                return;
+            }
+        }
         let reject = |s: &mut Self, reason: String| {
             s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
             log(format!("Rejected join from {}: {reason}", s.describe(addr)));
@@ -562,6 +596,14 @@ impl Server {
             reject(self, "Server is full".into());
             return;
         }
+        let per_address = self.cfg.max_players_per_address;
+        if let Some(ip) = ip.filter(|&ip| per_address > 0 && !is_local(ip)) {
+            let same = self.peers.keys().filter(|&&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).count();
+            if same >= per_address {
+                reject(self, format!("Too many players from your address, this server allows {per_address}"));
+                return;
+            }
+        }
         let map = data.str("mapName");
         if !self.cfg.map_name.is_empty() && map != self.cfg.map_name {
             log(format!(
@@ -580,6 +622,10 @@ impl Server {
             last_recv: Instant::now(),
             rtt: 0,
             loading: false,
+            chats: bucket(LIMIT_CHAT),
+            chat_warned: false,
+            takeovers: bucket(LIMIT_TAKEOVERS),
+            changes: bucket(LIMIT_CHANGES),
         };
         let name = peer.name.clone();
         self.peers.insert(addr, peer);
@@ -606,6 +652,14 @@ impl Server {
         let (pid, pname) = (peer.id, peer.name.clone());
         match t {
             msg::CHAT => {
+                if !peer.chats.take() {
+                    if !std::mem::replace(&mut peer.chat_warned, true) {
+                        log(format!("{pname} writes too much, chat ignored"));
+                        self.tell(addr, "You are writing too fast, the others don't get this");
+                    }
+                    return;
+                }
+                peer.chat_warned = false;
                 let text = sanitize(data.str("text"), MAX_CHAT_LENGTH);
                 log(format!("[chat] {pname}: {text}"));
                 for other in self.peer_addrs() {
@@ -616,12 +670,16 @@ impl Server {
             }
             msg::PLAYER_STATE => {
                 peer.loading = data.int("state") == 1;
-                log(format!("{pname} is {}", if peer.loading { "loading the map" } else { "playing" }));
+                if peer.changes.take() {
+                    log(format!("{pname} is {}", if peer.loading { "loading the map" } else { "playing" }));
+                }
             }
             msg::TAKEOVER_REQUEST => {
                 let train_id = data.int("trainId") as u16;
+                let hurried = !peer.takeovers.take();
                 let key = self.strike_key(addr, pid);
                 let (ok, reason, out) = match (self.strikes.paused(&key), self.world.as_mut()) {
+                    _ if hurried => (false, "too many requests, wait a moment".to_string(), vec![]),
                     (Some(wait), _) => {
                         (false, format!("your trains held up the others too often, wait {}", describe_duration(wait)), vec![])
                     }
@@ -635,11 +693,11 @@ impl Server {
                     Data::new().with("trainId", train_id).with("ok", ok as i64).with("reason", &reason),
                 );
                 self.send_world(out);
-                log(if ok {
-                    format!("{pname} takes over train {train_id}")
-                } else {
-                    format!("{pname} may not take over train {train_id}: {reason}")
-                });
+                if ok {
+                    log(format!("{pname} takes over train {train_id}"));
+                } else if !hurried {
+                    log(format!("{pname} may not take over train {train_id}: {reason}"));
+                }
             }
             msg::PLAYER_DOORS => self.on_player_doors(addr, &data),
             msg::PLAYER_VEHICLE => {
@@ -672,6 +730,9 @@ impl Server {
                 }
             }
             msg::PLAYER_LOOK => {
+                if !peer.changes.take() {
+                    return;
+                }
                 if let Some(look) = self.avatars.look(pid, &data) {
                     log(format!("{pname} appears as {}", look.str("character")));
                     for other in self.peer_addrs() {
@@ -860,6 +921,12 @@ impl Server {
         }
         for (player, train, what) in self.world.as_mut().map(World::take_offences).unwrap_or_default() {
             self.on_offence(player, train, what);
+        }
+        let lost: Vec<u64> = self.ws.iter().filter(|(_, p)| p.queued.load(Ordering::Relaxed) > WS_LOST).map(|(id, _)| *id).collect();
+        for id in lost {
+            log(format!("Closed {}: it doesn't take what it is sent", self.describe(PeerAddr::Ws(id))));
+            self.remove_peer(PeerAddr::Ws(id), "removed", false);
+            self.ws.remove(&id);
         }
         if now.duration_since(self.avatars_flushed).as_secs_f64() >= avatars::FLUSH_INTERVAL {
             self.avatars_flushed = now;
@@ -1257,6 +1324,8 @@ async fn recv_udp(udp: Arc<UdpSocket>, tx: UnboundedSender<Event>) {
 
 async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: bool) {
     let mut next_id: u64 = 1;
+    let connections = Connections::default();
+    let mut refusals = Bucket::new(0.1, 5.0); // lines about it in the log
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(v) => v,
@@ -1266,10 +1335,17 @@ async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: b
                 continue;
             }
         };
+        let Some(open) = connections.open(addr.ip(), MAX_CONNECTIONS) else {
+            if refusals.take() {
+                log(format!("Refused a connection from {}: it has {MAX_CONNECTIONS} open", addr.ip()));
+            }
+            continue;
+        };
         let id = next_id;
         next_id += 1;
         let tx = tx.clone();
         tokio::spawn(async move {
+            let _open = open; // counts until the connection is over
             let _ = stream.set_nodelay(true);
             match tokio::time::timeout(Duration::from_secs(10), web::is_websocket(&stream)).await {
                 Ok(Some(true)) => {}
@@ -1279,7 +1355,9 @@ async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: b
                 }
                 _ => return,
             }
-            let ws = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(stream)).await {
+            let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+            let accept = tokio_tungstenite::accept_async_with_config(stream, Some(limits));
+            let ws = match tokio::time::timeout(Duration::from_secs(10), accept).await {
                 Ok(Ok(ws)) => ws,
                 Ok(Err(e)) => {
                     log(format!("WebSocket handshake with {addr} failed: {e}"));
@@ -1290,20 +1368,30 @@ async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: b
             let (sink, mut stream) = ws.split();
             let (otx, orx) = mpsc::unbounded_channel::<Message>();
             let queued = Arc::new(AtomicUsize::new(0));
-            if tx.send(Event::WsOpen(id, WsPeer { tx: otx, addr, queued: queued.clone() })).is_err() {
+            if tx.send(Event::WsOpen(id, WsPeer { tx: otx, addr, queued: queued.clone(), joins: bucket(LIMIT_JOINS) })).is_err() {
                 return;
             }
             // of its own, so that a slow connection does not keep what the player sends waiting
             let mut writer = tokio::spawn(write_ws(sink, orx, queued));
+            // counted here, before the server has any work with it
+            let (mut datagrams, mut queries) = (bucket(LIMIT_DATAGRAMS), bucket(LIMIT_QUERIES));
             loop {
                 tokio::select! {
                     m = stream.next() => match m {
                         Some(Ok(Message::Binary(b))) => {
+                            if !datagrams.take() {
+                                log(format!("Closed WebSocket {id} from {addr}: too many messages"));
+                                break;
+                            }
                             if tx.send(Event::Datagram(PeerAddr::Ws(id), b.to_vec())).is_err() {
                                 break;
                             }
                         }
                         Some(Ok(Message::Text(t))) => {
+                            if !queries.take() {
+                                log(format!("Closed WebSocket {id} from {addr}: too many queries"));
+                                break;
+                            }
                             if tx.send(Event::WsText(id, t.to_string())).is_err() {
                                 break;
                             }
@@ -1411,7 +1499,7 @@ mod tests {
     async fn waiting_messages_are_counted() {
         let (tx, rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        let peer = WsPeer { tx, addr: "127.0.0.1:1".parse().unwrap(), queued: queued.clone() };
+        let peer = WsPeer { tx, addr: "127.0.0.1:1".parse().unwrap(), queued: queued.clone(), joins: bucket(LIMIT_JOINS) };
         for i in 0..100 {
             peer.send(Message::Text(i.to_string().into())).unwrap();
         }

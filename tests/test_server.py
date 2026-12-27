@@ -235,6 +235,14 @@ def password_checks():
         check(H.wait(3, lambda: server.has("127.0.0.1 may join again"), [c3, c4]) and server.has("another 2 h  spam"), "bans, unban")
         c3.ex("MP_Session:join()")
         check(H.run([c3, c4], 10, lambda: c3.ev("MP_Session.state") == "connected"), "joined again")
+
+        print("== chat limit")
+        for i in range(40):
+            c3.ex(f'MP_Session:sendChat("x{i}")')
+        H.run([c3, c4], 3)
+        got = len(H.chats(c4, "x"))
+        check(12 <= got <= 15, f"a flood of 40 messages is cut ({got} arrived)")
+        check(len(H.chats(c3, "You are writing too fast")) == 1, "the writer is told once")
         for c in (c3, c4):
             c.ex("MP_Session:stop('test')")
     finally:
