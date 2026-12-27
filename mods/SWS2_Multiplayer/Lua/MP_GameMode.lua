@@ -73,6 +73,9 @@ local function defineScenarioClass()
 		self.restartParameters	= { gameConfig };
 		self.isMultiplayer		= true;
 		MP_Texts.install();
+		if MP_Seats ~= nil then
+			MP_Seats.registerKey();
+		end;
 		self.freePlay			= SSB_FreePlayController:new(self);
 		MP_GameMode.installSandboxMenu(self.freePlay);
 

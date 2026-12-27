@@ -13,6 +13,7 @@
 --   2 riding	standing or walking in a car of a server train (also the own one): the train,
 --				the car and the place in the car, so the avatar rides along without jitter
 --   3 in a cab	in a cab of a server train: the train, the car and the cab's place
+--   4 seated	on a seat of a car (MP_Seats): as riding, the place is the seat's
 -- The world position goes along in every state: the server passes a report on only to
 -- players near it (AVATAR_RANGE in mp-server/src/avatars.rs).
 --
@@ -63,6 +64,7 @@ MP_Avatars.TIMEOUT			= 3.0;		-- s without reports: hidden
 MP_Avatars.MAX_SAMPLES		= 8;
 MP_Avatars.NAME_RANGE		= 60;		-- m: name tags of avatars this close
 MP_Avatars.HEAD_HEIGHT		= 2.05;		-- m above the feet: where the tag is
+MP_Avatars.SEATED_HEAD_HEIGHT = 1.55;	-- m: the same for a seated player
 MP_Avatars.SEARCH_DISTANCE	= 40;		-- m: cars further from the player are not checked
 MP_Avatars.FEET_BELOW_LOCATION = 0.87;	-- m: the player's location above its feet (measured in game)
 
@@ -77,6 +79,7 @@ MP_Avatars.STATE_NONE	= 0;
 MP_Avatars.STATE_FOOT	= 1;
 MP_Avatars.STATE_RIDING	= 2;
 MP_Avatars.STATE_CAB	= 3;
+MP_Avatars.STATE_SEATED	= 4;
 
 MP_Avatars.NAME_TAG_BLUEPRINT = "/SWS2_Multiplayer/UI/WBP_MP_NameTag.WBP_MP_NameTag";
 
@@ -84,7 +87,10 @@ MP_Avatars.remotes	= MP_Avatars.remotes or {};		-- playerId -> remote avatar
 MP_Avatars.looks	= MP_Avatars.looks or {};		-- playerId -> character content name
 MP_Avatars.stats	= MP_Avatars.stats or { sent = 0, received = 0, spawned = 0, removed = 0, snapped = 0, failed = 0 };
 
-local STATE_NONE, STATE_FOOT, STATE_RIDING, STATE_CAB = 0, 1, 2, 3;
+local STATE_NONE, STATE_FOOT, STATE_RIDING, STATE_CAB, STATE_SEATED = 0, 1, 2, 3, 4;
+
+--- States with a place in a car, not in the world.
+local IN_CAR = { [STATE_RIDING] = true, [STATE_CAB] = true, [STATE_SEATED] = true };
 
 local function now()
 	return MP_Net.now();
@@ -237,6 +243,8 @@ local function playerYaw(character)
 	return ok and rotation ~= nil and wrapYaw(rotation.z or 0) or 0;
 end;
 
+MP_Avatars.playerFeet, MP_Avatars.playerYaw = playerFeet, playerYaw;		-- also for MP_Seats
+
 --- Where the own player is now: a PLAYER_AVATAR table without seq and speed.
 function MP_Avatars.capture()
 	local scenario = g_scenario;
@@ -267,6 +275,11 @@ function MP_Avatars.capture()
 			trainId = trainId, car = carIndex, segment = seg, distance = dis, lx = lx, ly = ly, lz = lz, lyaw = lyaw };
 	end;
 
+	local seated = MP_Seats ~= nil and MP_Seats.report() or nil;
+	if seated ~= nil then
+		return seated;
+	end;
+
 	local character = scenario.playerCharacter;
 	local feet = playerFeet(character);
 	local yaw = playerYaw(character);
@@ -287,7 +300,7 @@ end;
 --- The key of the reference a report's place is given in: places in different references
 --- cannot be compared or blended.
 local function frameKey(r)
-	if r.state == STATE_RIDING or r.state == STATE_CAB then
+	if IN_CAR[r.state] then
 		return r.state .. ":" .. tostring(r.trainId) .. ":" .. tostring(r.car);
 	end;
 	return tostring(r.state);
@@ -295,7 +308,7 @@ end;
 
 --- The place of a report in its reference (car or world).
 local function placeOf(r)
-	if r.state == STATE_RIDING or r.state == STATE_CAB then
+	if IN_CAR[r.state] then
 		return { x = r.lx or 0, y = r.ly or 0, z = r.lz or 0 }, r.lyaw or 0;
 	end;
 	return { x = r.x or 0, y = r.y or 0, z = r.z or 0 }, r.yaw or 0;
@@ -564,8 +577,11 @@ function MP_Avatars.animationFor(speed)
 	return ENPC_Animation.RUNNING, math.max(0.8, math.min(1.5, speed / 3.5));
 end;
 
-local function animate(remote, speed)
-	local anim, rate = MP_Avatars.animationFor(speed);
+local function animate(remote, speed, isSeated)
+	local anim, rate = ENPC_Animation.SITTING, 1;
+	if not isSeated then
+		anim, rate = MP_Avatars.animationFor(speed);
+	end;
 	rate = math.floor(rate * 10 + 0.5) / 10;
 	if remote.anim == anim and math.abs((remote.animRate or 0) - rate) < 0.15 then
 		return;
@@ -622,27 +638,45 @@ local function useCab(remote, cab)
 	end;
 end;
 
+--- A remote player sits on a seat of a car here (vehicle nil: on none).
+local function useSeat(remote, vehicle, loc)
+	if MP_Seats == nil then
+		return;
+	end;
+	if vehicle ~= nil then
+		MP_Seats.holdRemote(remote, vehicle, loc);
+	else
+		MP_Seats.releaseRemote(remote);
+	end;
+end;
+
+--- The remote player is not shown in a car: its cab and its seat are free again.
+local function leaveCar(remote)
+	useCab(remote, nil);
+	useSeat(remote, nil);
+end;
+
 --- Places a remote's figure for this frame. Returns the head's world location (tag) or nil.
 function MP_Avatars:render(remote, time)
 	if remote.lastRecv == nil or time - remote.lastRecv > self.TIMEOUT then
 		setHidden(remote, true);
-		useCab(remote, nil);
+		leaveCar(remote);
 		return nil;
 	end;
 	local pose = self.poseAt(remote, time);
 	if pose == nil or pose.state == STATE_NONE then
 		setHidden(remote, true);
-		useCab(remote, nil);
+		leaveCar(remote);
 		return nil;
 	end;
 
 	local sample = pose.sample;
 	local vehicle, s = nil, nil;
-	if pose.state == STATE_RIDING or pose.state == STATE_CAB then
+	if IN_CAR[pose.state] then
 		vehicle, s = self.locateCar(sample);
 		if vehicle == nil then
 			setHidden(remote, true);	-- the train is not here (yet), or far away
-			useCab(remote, nil);
+			leaveCar(remote);
 			return nil;
 		end;
 	end;
@@ -652,6 +686,7 @@ function MP_Avatars:render(remote, time)
 		local _, _, world = self.fromCar(body, s, pose.place.x, pose.place.y, pose.place.z, 0);
 		local cab = nearestCab(vehicle, world);
 		useCab(remote, cab);
+		useSeat(remote, nil);
 		setHidden(remote, true);
 		local driver = cab ~= nil and cab.driverActor or nil;
 		if driver ~= nil and Object.isValid(driver.id) then
@@ -662,11 +697,13 @@ function MP_Avatars:render(remote, time)
 	end;
 	useCab(remote, nil);
 
+	local isSeated = pose.state == STATE_SEATED;
 	local worldLoc, worldYaw;
-	if pose.state == STATE_RIDING then
+	if vehicle ~= nil then
 		local body = vehicle.vehicleBody;
 		local rel, relYaw;
 		rel, relYaw, worldLoc, worldYaw = self.fromCar(body, s, pose.place.x, pose.place.y, pose.place.z, pose.yaw);
+		useSeat(remote, isSeated and vehicle or nil, worldLoc);
 		if not actorValid(remote.actor) and not self:spawn(remote, worldLoc, worldYaw) then
 			return nil;
 		end;
@@ -681,6 +718,7 @@ function MP_Avatars:render(remote, time)
 		Actor.setRelativeLocation(remote.actor, rel);
 		Actor.setRelativeRotation(remote.actor, vec(0, 0, relYaw));
 	else
+		useSeat(remote, nil);
 		worldLoc = vec(pose.place.x, pose.place.y, pose.place.z);
 		worldYaw = pose.yaw;
 		if not actorValid(remote.actor) and not self:spawn(remote, worldLoc, worldYaw) then
@@ -699,8 +737,8 @@ function MP_Avatars:render(remote, time)
 		return nil;
 	end;
 	setHidden(remote, false);
-	animate(remote, pose.speed);
-	return vec(worldLoc.x, worldLoc.y, worldLoc.z + self.HEAD_HEIGHT);
+	animate(remote, pose.speed, isSeated);
+	return vec(worldLoc.x, worldLoc.y, worldLoc.z + (isSeated and self.SEATED_HEAD_HEIGHT or self.HEAD_HEIGHT));
 end;
 
 function MP_Avatars:remove(id)
@@ -708,7 +746,7 @@ function MP_Avatars:remove(id)
 	if remote == nil then
 		return;
 	end;
-	useCab(remote, nil);
+	leaveCar(remote);
 	self:despawn(remote);
 	self.remotes[id] = nil;
 	self.stats.removed = self.stats.removed + 1;

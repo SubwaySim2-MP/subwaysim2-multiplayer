@@ -48,6 +48,12 @@ MP_Texts.en = {
 	MP_Pause_Reconnect			= "Reconnect",
 	MP_Pause_ConfirmLeave		= "Do you want to leave the server? The game closes.",
 	MP_Pause_ConfirmReconnect	= "Do you want to reconnect to the server? The session starts again.",
+	-- sitting down in a train (MP_Seats); the first two are the key's in the game's settings, "Take a Seat" is the game's
+	ui_Settings_input_MP_SitDown_title	= "Sit Down / Stand Up",
+	ui_Settings_input_MP_SitDown_desc	= "Multiplayer: takes a free seat in a train as a passenger, and gets up again.",
+	MP_Seats_HintStandUp		= "%s Stand up",
+	MP_Seats_None				= "There is no free seat here.",
+	MP_Seats_Taken				= "Another player has taken this seat.",
 	-- sandbox menu
 	MP_NotInMultiplayer			= "Not available in multiplayer: the server runs the trains and the world.",
 };
@@ -78,6 +84,11 @@ MP_Texts.de = {
 	MP_Pause_Reconnect			= "Neu verbinden",
 	MP_Pause_ConfirmLeave		= "Möchtest du den Server verlassen? Das Spiel wird beendet.",
 	MP_Pause_ConfirmReconnect	= "Möchtest du dich neu mit dem Server verbinden? Die Sitzung startet neu.",
+	ui_Settings_input_MP_SitDown_title	= "Hinsetzen / Aufstehen",
+	ui_Settings_input_MP_SitDown_desc	= "Mehrspieler: setzt dich im Zug als Fahrgast auf einen freien Platz und lässt dich wieder aufstehen.",
+	MP_Seats_HintStandUp		= "%s Aufstehen",
+	MP_Seats_None				= "Hier ist kein freier Sitzplatz.",
+	MP_Seats_Taken				= "Auf diesem Platz sitzt schon ein anderer Spieler.",
 	MP_NotInMultiplayer			= "Im Mehrspielermodus nicht verfügbar: Der Server fährt die Züge und bestimmt die Welt.",
 };
 

@@ -122,9 +122,9 @@ MP_Protocol.SCHEMA = {
 								{"entries", "list", { {"car", "u8"}, {"key", "str"}, {"num", "fix"}, {"text", "str"} } } },
 	-- per train another player drives: 1 near (outside seen), 2 cabs seen; missing: 0
 	[MP_Msg.INTEREST]		= { {"trains", "list", { {"id", "u16"}, {"level", "u8"} } } },
-	-- a player's avatar (MP_Avatars): state 0 none, 1 on foot, 2 in a train, 3 in a cab; world
-	-- position and yaw always (the server's distance check); in a train or cab also the train,
-	-- the car (counted from the end at segment/distance) and the place in the car
+	-- a player's avatar (MP_Avatars): state 0 none, 1 on foot, 2 in a train, 3 in a cab, 4 on
+	-- a seat of a train (v24); world position and yaw always (the server's distance check); from
+	-- 2 on also the train, the car (counted from the end at segment/distance) and the place in it
 	[MP_Msg.PLAYER_AVATAR]	= { {"seq", "u16"}, {"state", "u8"}, {"x", "fix"}, {"y", "fix"}, {"z", "fix"}, {"yaw", "fix"}, {"speed", "fix"},
 								{"trainId", "u16"}, {"car", "u8"}, {"segment", "u16"}, {"distance", "fix"},
 								{"lx", "fix"}, {"ly", "fix"}, {"lz", "fix"}, {"lyaw", "fix"} },

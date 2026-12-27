@@ -27,6 +27,7 @@ pub const MAX_CHARACTER_LENGTH: usize = 64;
 pub const STATE_NONE: i64 = 0;
 pub const STATE_RIDING: i64 = 2;
 pub const STATE_CAB: i64 = 3;
+pub const STATE_SEATED: i64 = 4;
 
 struct Avatar {
     /// the report as it is passed on (with the player's id)
@@ -75,7 +76,7 @@ impl Avatars {
                 None => data.set(name, 0),
             }
         }
-        if !(STATE_NONE..=STATE_CAB).contains(&state) {
+        if !(STATE_NONE..=STATE_SEATED).contains(&state) {
             data.set("state", STATE_NONE);
         }
         if data.int("state") < STATE_RIDING {
@@ -193,6 +194,11 @@ mod tests {
         let out = a.flush(&players);
         assert_eq!(ids(&out, 1), vec![2], "only what changed");
         assert_eq!(out.iter().find(|(p, _)| *p == 1).unwrap().1.list("avatars")[0].int("trainId"), 0, "on foot: no train");
+
+        a.report(1, &report(2, STATE_SEATED, 0.0));
+        let out = a.flush(&players);
+        let one = &out.iter().find(|(p, _)| *p == 2).unwrap().1.list("avatars")[0];
+        assert_eq!((one.int("state"), one.int("trainId"), one.num("lx")), (4, 7, 3.25), "on a seat: the train and the seat's place");
 
         a.report(2, &report(1, 1, 0.0));
         assert!(a.flush(&players).is_empty(), "an older report is dropped");

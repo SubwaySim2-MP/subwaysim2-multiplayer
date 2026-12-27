@@ -32,6 +32,12 @@ Other players appear as their career driver character (the one picked in the gam
 career profile) with their name above them, within 500 m of you. In a train they ride
 along in their car; in a cab they are the driver you see through the window.
 
+To ride along as a passenger, look at a free seat in a train and click on it, as on the
+driver's seat. **F** (gamepad: D-pad down) gets up again; it also sits down on the seat in
+front of you. The key is in the game's settings as **Sit Down / Stand Up**, once you are on a
+server. The others see you sitting there, and no
+AI passenger takes your seat.
+
 Texts are the game's own where it has them, in every language of the game; the
 mod's few own texts are in English and German.
 

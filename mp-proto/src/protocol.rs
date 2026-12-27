@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -146,9 +146,9 @@ const VEHICLE: &[Field] = &[("trainId", U16), ("level", U8), ("entries", List(VE
 /// v12: per train another player drives, how much of it a player sees (1 outside, 2 cabs)
 const INTEREST_TRAIN: &[Field] = &[("id", U16), ("level", U8)];
 /// v13: a player's avatar (the client's MP_Avatars.lua). state 0 none, 1 on foot, 2 in a
-/// train, 3 in a cab; world position and yaw always (the server's distance check); in a
-/// train or cab also the train, the car (counted from the end at segment/distance) and the
-/// place in the car
+/// train, 3 in a cab, 4 on a seat of a train (v24); world position and yaw always (the
+/// server's distance check); from 2 on also the train, the car (counted from the end at
+/// segment/distance) and the place in the car
 pub const AVATAR: &[Field] = &[
     ("seq", U16),
     ("state", U8),
