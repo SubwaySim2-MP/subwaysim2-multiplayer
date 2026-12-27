@@ -602,6 +602,9 @@ fn every_signal_clears_for_a_driver() {
         assert!(report.runs > 20 && w.signals.len() > 50 && w.passed > report.runs);
         if name == "Hamburg" {
             assert_eq!(report.dropped_platforms, ["KE/3 for KE/4"]);
+            assert_eq!(report.dead_ends, ["service 17:25 BT->Bba, BA/1 -> Bba/81"], "turns the wrong way at BT/1");
+        } else {
+            assert!(report.dead_ends.is_empty(), "{name}: {:?}", report.dead_ends);
         }
     }
 }

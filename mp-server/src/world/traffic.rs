@@ -38,6 +38,7 @@
 //!
 //! All distances in metres, speeds in m/s, times in simulated seconds or minutes.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -79,6 +80,9 @@ pub const PLAYER_STOP_TOLERANCE: f64 = 30.0; // m short of the stop point a play
 const PLAYER_STOP_STILL: f64 = 2.0; // s standing still before it counts
 const PLAYER_JUMP: f64 = 80.0; // m: a report further ahead than this per report is a jump
 const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed (see waits_for_timetable)
+/// `Train::waiting_for` where the timetable's direction leads nowhere
+pub const NO_WAY: &str = "no way on in the timetable's direction";
+const NO_WAY_RETRY: f64 = 5.0; // s: ControlCenterTrip._nextStopRetryCooldown
 const REVERSE_PENALTY: f64 = 2000.0; // m: prefer paths without reversing mid-trip
 const ON_SIGHT_GAP: f64 = 10.0; // m a train on sight stops behind the one on its track (own value: the game has none)
 const SIGNAL_AT_STOP: f64 = 20.0; // m: a signal this close before a stop point belongs to the stop
@@ -491,6 +495,8 @@ pub struct Train {
     on_sight_now: bool,
     /// minute since which only the signal keeps it at its stop
     signal_wait: Option<f64>,
+    /// minute until which it is known to have no way on (`no_way_on`)
+    no_way_until: f64,
     pub signal_routes: Vec<RouteEntry>,
     held: Vec<Held>,
     /// names of the signals of its last routes, the newest last (interlocking routes' `from`)
@@ -878,6 +884,8 @@ pub struct Traffic {
     logins: HashMap<SegId, Vec<f64>>,
     /// places of the signals where a route can end (canTerminateRoute), by segment
     end_signals: HashMap<SegId, Vec<f64>>,
+    /// `stop_directions` of the trips, by id
+    directions: RefCell<HashMap<i64, Option<Arc<Vec<usize>>>>>,
     pub signal_speeds: SignalSpeeds,
     clearance: Clearance,
     crossings: Crossings,
@@ -1046,6 +1054,7 @@ impl Traffic {
             block_signals,
             route_signals,
             end_signals,
+            directions: RefCell::default(),
             logins,
             signal_speeds,
             clearance,
@@ -1358,6 +1367,7 @@ impl Traffic {
             route_wait: None,
             on_sight_now: false,
             signal_wait: None,
+            no_way_until: 0.0,
             signal_routes: vec![],
             held: vec![],
             recent_signals: vec![],
@@ -3725,13 +3735,16 @@ impl Traffic {
 
     /// The way from a position over the stop points of the stops it passes: metres, segments,
     /// the position behind them and their distances. None: no such way without turning.
-    fn way_over(&self, start: Pos, vias: &[StopKey], train: &Train) -> Option<(f64, Vec<SegId>, Pos, Vec<(StopKey, f64)>)> {
+    /// `timetabled`: past each stop in the direction the timetable gives.
+    fn way_over(&self, start: Pos, vias: &[StopKey], train: &Train, timetabled: bool) -> Option<(f64, Vec<SegId>, Pos, Vec<(StopKey, f64)>)> {
         let (mut length, mut segments, mut at, mut out) = (0.0, vec![start.0], start, Vec::new());
         for &key in vias {
             let spec = self.spec_of(train, key);
             let candidates = self.router.stop_candidates(&spec.station, &spec.platforms(), Some(train.length));
+            let only = self.timetabled_direction(train, key).filter(|_| timetabled);
             let (_, way, segs, pos) = candidates
                 .into_iter()
+                .filter(|c| only.is_none_or(|d| d == c.1))
                 .filter_map(|(platform, _, pos)| {
                     let (way, segs) = self.router.path_over(at, pos, &spec.via)?;
                     Some((way + if Some(&platform) != spec.platform.as_ref() { 1e5 } else { 0.0 }, way, segs, pos))
@@ -3747,15 +3760,68 @@ impl Traffic {
 
     fn plan_leg_to(&mut self, train: &Train, stop: &StopSpec, allow_reverse: bool, occupancy: Option<&Occupancy>) -> Option<Leg> {
         let vias = Self::passed_before(train, stop.key);
+        let mut leg = None;
         if !vias.is_empty() {
-            if let Some(leg) = self.plan_leg_over(train, stop, &vias, allow_reverse, occupancy) {
-                return Some(leg);
-            }
+            leg = self.plan_leg_over(train, stop, &vias, allow_reverse, occupancy, false);
         }
-        self.plan_leg_over(train, stop, &[], allow_reverse, occupancy)
+        let leg = leg.or_else(|| self.plan_leg_over(train, stop, &[], allow_reverse, occupancy, false));
+        match self.timetabled_direction(train, stop.key) {
+            Some(direction) if !stop.any_platform && leg.as_ref().is_none_or(|l| l.direction != direction) => {
+                self.plan_leg_timetabled(train, stop.key, &vias, allow_reverse, occupancy)
+            }
+            _ => leg,
+        }
     }
 
-    fn plan_leg_over(&mut self, train: &Train, stop: &StopSpec, passed: &[StopKey], allow_reverse: bool, occupancy: Option<&Occupancy>) -> Option<Leg> {
+    /// The platform direction in which the train has to come into a stop: the game turns it where
+    /// the timetable has a turn and nowhere else, however long the way is then
+    /// (Timetable.getInitialDirection, ControlCenterTrip._createRouteSectionsTo). None at the
+    /// first stop of a trip: the export doesn't have the turns between two trips.
+    fn timetabled_direction(&self, train: &Train, key: StopKey) -> Option<usize> {
+        let trip = train.chain.get(key.trip).filter(|_| key.real > 0)?;
+        let known = self.directions.borrow().get(&trip.id).cloned();
+        let directions = known.unwrap_or_else(|| {
+            // not from a platform the train has changed to since
+            let planned = self.data.timetables.get(&trip.id).filter(|t| t.stops.len() == trip.stops.len()).unwrap_or(trip);
+            let directions = self.stop_directions(planned).map(Arc::new);
+            self.directions.borrow_mut().insert(trip.id, directions.clone());
+            directions
+        })?;
+        directions.get(*trip.real.get(key.real)?).copied()
+    }
+
+    /// The way to a stop in the timetable's directions. The game plans it from stop to stop: with no
+    /// way to one of them it ends at the one before, also where the train would not stop.
+    fn plan_leg_timetabled(&mut self, train: &Train, key: StopKey, passed: &[StopKey], allow_reverse: bool, occupancy: Option<&Occupancy>) -> Option<Leg> {
+        let stops: Vec<StopKey> = passed.iter().copied().chain([key]).collect();
+        (0..stops.len()).rev().find_map(|i| {
+            let direction = self.timetabled_direction(train, stops[i]);
+            let spec = StopSpec { alts: vec![], any_platform: true, direction, ..self.spec_of(train, stops[i]) };
+            self.plan_leg_over(train, &spec, &stops[..i], allow_reverse, occupancy, true)
+        })
+    }
+
+    /// Is there no way on from here in the timetable's direction? The train stays, as in the game,
+    /// which tries again every 5 s (executeCurrentCommand).
+    fn no_way_on(&mut self, train: &mut Train, now: f64) -> bool {
+        if train.has_way_on() {
+            return false;
+        }
+        if now >= train.no_way_until {
+            let Some(key) = self.peek_next_stop(train).filter(|k| self.timetabled_direction(train, *k).is_some()) else { return false };
+            let spec = self.spec_of(train, key);
+            let any = StopSpec { any_platform: true, ..self.spec_of(train, key) };
+            // with no way in the other direction either the stop is skipped (`leave`)
+            if self.plan_leg_to(train, &spec, true, None).is_some() || self.plan_leg_to(train, &any, true, None).is_none() {
+                return false;
+            }
+            train.no_way_until = now + NO_WAY_RETRY / 60.0;
+        }
+        train.waiting_for = Some(NO_WAY);
+        true
+    }
+
+    fn plan_leg_over(&mut self, train: &Train, stop: &StopSpec, passed: &[StopKey], allow_reverse: bool, occupancy: Option<&Occupancy>, timetabled: bool) -> Option<Leg> {
         type Way = (f64, f64, Arc<Vec<SegId>>, bool, String, usize, Vec<(StopKey, f64)>, bool);
         let mut best: Option<Way> = None;
         // the best one that neither turns nor is stranded, and whether the timetable's platform is
@@ -3773,7 +3839,7 @@ impl Traffic {
             } else {
                 train.front
             };
-            let Some((before, first, from, vias)) = self.way_over(start, passed, train) else { continue };
+            let Some((before, first, from, vias)) = self.way_over(start, passed, train, timetabled) else { continue };
             for (platform, direction, pos) in self.router.stop_candidates(&stop.station, &stop.platforms(), Some(train.length)) {
                 if stop.direction.is_some_and(|d| d != direction) {
                     continue;
@@ -3996,7 +4062,9 @@ impl Traffic {
         }
         let pre = train.next_leg.take();
         if let Some(pre) = pre {
-            if pre.stop == train.stop_key() {
+            // the way may end at a stop it would pass (`plan_leg_timetabled`)
+            if pre.stop.trip == train.trip_index && (1..=train.stop_index).contains(&pre.stop.real) || pre.stop == train.stop_key() {
+                train.stop_index = pre.stop.real;
                 // the route out of the station is set already: drive the planned path
                 train.leg = Some(Leg { reverse_first: false, ..pre });
                 train.state = State::Running;
@@ -4023,6 +4091,7 @@ impl Traffic {
         if leg.reverse_first {
             self.reverse(train);
         }
+        train.stop_index = leg.stop.real;
         train.take_path(&leg);
         train.leg = Some(leg);
         train.state = State::Running;
@@ -4817,7 +4886,7 @@ impl Traffic {
                 self.replan_at_stop(train, now, occupancy);
             }
             let left = train.has_way_on() && train.speed > 0.5 && train.odo > train.stop_odo + PLAYER_LEFT;
-            if left || now >= train.depart_at.max(train.ready_at) {
+            if left || now >= train.depart_at.max(train.ready_at) && !self.no_way_on(train, now) {
                 self.leave_with_player(train, now);
             }
         }
@@ -4897,6 +4966,13 @@ impl Traffic {
             }
             if train.doors != Doors::Closing {
                 if !self.time_to_leave(train, now) {
+                    return;
+                }
+                if self.no_way_on(train, now) {
+                    let since = *train.signal_wait.get_or_insert(now);
+                    if (now - since) * 60.0 > STUCK_LIMIT {
+                        self.remove(train, RemoveReason::Stuck);
+                    }
                     return;
                 }
                 if !self.signal_lets_leave(train, now) {
@@ -5146,7 +5222,7 @@ mod tests {
     /// (Timetable.getInitialDirection), for every trip of the week.
     #[test]
     fn trips_run_in_the_directions_of_the_game() {
-        for name in ["Berlin", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
+        for name in ["Berlin", "Hamburg", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
             let Some(mut tr) = city(name, 10.0 * 60.0) else {
                 println!("SKIP: no data of {name}");
                 continue;
@@ -5156,7 +5232,7 @@ mod tests {
             (train.length, train.trip_index) = (100.0, 0);
             let mut ids: Vec<i64> = tr.data.day_plans.values().flatten().copied().collect();
             ids.sort();
-            let (mut seen, mut legs) = (HashSet::new(), 0);
+            let (mut seen, mut legs, mut no_way) = (HashSet::new(), 0, HashSet::new());
             for id in ids {
                 let trip = tr.data.timetables[&id].clone();
                 let pattern: Vec<_> = trip.stops.iter().map(|s| (s.station.clone(), s.platform.clone(), s.direction, s.turn_around)).collect();
@@ -5173,13 +5249,74 @@ mod tests {
                     train.front = front;
                     train.trail = tr.router.trail_behind(front, 100.0);
                     let spec = tr.spec_of(&train, StopKey { trip: 0, real: i + 1 });
-                    let leg = tr.plan_leg_to(&train, &spec, true, None).unwrap();
+                    let here = StopKey { trip: 0, real: i };
+                    train.leg = Some(Leg { segments: Arc::new(vec![front.0]), length: 0.0, stop: here, reverse_first: false, platform: String::new(), direction: 1, vias: vec![], stranded: false });
+                    let Some(leg) = tr.plan_leg_to(&train, &spec, true, None) else {
+                        no_way.insert(format!("{}/{}", stop.station, stop.platform.as_deref().unwrap()));
+                        continue;
+                    };
                     assert_eq!((leg.reverse_first, leg.direction), (stop.turn_around, directions[to]), "{} -> {}", stop.station, spec.station);
                     legs += 1;
                 }
             }
             assert!(legs > 100, "{legs}");
+            // Bsa/43: too short for this train. BA/1: see trains_turn_where_the_timetable_says
+            no_way.retain(|s| name != "Hamburg" || !["Bsa/43", "BA/1"].contains(&s.as_str()));
+            assert!(no_way.is_empty(), "{name}: {no_way:?}");
         }
+    }
+
+    /// Hamburg, 17:25: the timetable turns the train at BT/1, on the way to LU/1. The game follows
+    /// it, 48 km the other way round to BA/1. From there no way leads on in that direction, so it
+    /// stays there (until it counts as stuck, which only the server has).
+    #[test]
+    fn trains_turn_where_the_timetable_says() {
+        let Some(mut tr) = city("Hamburg", 1040.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        let turns_at_bt = |t: &&Arc<Timetable>| t.departure_time == 1045.0 && t.stops.iter().any(|s| s.station == "BT" && s.platform.as_deref() == Some("1") && s.turn_around);
+        let Some(trip) = tr.data.timetables.values().find(turns_at_bt).cloned() else {
+            println!("SKIP: no such trip any more");
+            return;
+        };
+        let id = tr.run_only(vec![trip.clone()], 0, 0);
+        let (mut stood, mut turned_at, mut passed) = (vec![], vec![], vec![]);
+        let (mut metres, mut gone_at, mut arrived_at) = (0.0, None, 0.0);
+        for _ in 0..(4 * 60 * 60 * 2) {
+            let before = tr.trains.get(&id).map(|t| (t.rear_leads, t.vias.clone(), t.stop().map(|s| s.station.clone())));
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let now = tr.clock.minutes;
+            let Some(t) = tr.trains.get(&id) else {
+                if before.is_some() {
+                    gone_at = Some(now);
+                    break;
+                }
+                continue;
+            };
+            metres = t.odo;
+            let at = t.stop().unwrap().station.clone();
+            if t.state == State::Dwell && stood.last() != Some(&at) {
+                stood.push(at.clone());
+                arrived_at = now;
+            }
+            if let Some((rear_leads, vias, _)) = before {
+                if rear_leads != t.rear_leads {
+                    turned_at.push(at.clone());
+                    assert!(t.state == State::Dwell, "it turns while it stands");
+                }
+                passed.extend(vias.iter().filter(|v| !t.vias.contains(v)).map(|v| t.stop_at(v.0).station.clone()));
+            }
+        }
+        println!("stood at {stood:?}, turned at {turned_at:?}, passed {passed:?}, {metres:.0} m");
+        assert_eq!(stood, ["BT", "CS_BT", "BT", "BA"]);
+        assert_eq!(turned_at, ["CS_BT", "BT"], "it appears turned");
+        assert_eq!(passed, ["LU", "DE"]);
+        assert!((47_000.0..50_000.0).contains(&metres), "{metres}");
+        let stayed = (gone_at.expect("removed") - arrived_at) * 60.0;
+        assert!((stayed - STUCK_LIMIT).abs() < 30.0, "{stayed}");
+        assert_eq!((tr.stats.unroutable, tr.stats.removed_stuck), (0, 1));
     }
 
     /// The timetable's waypoints lead a train over the regular track where another one is

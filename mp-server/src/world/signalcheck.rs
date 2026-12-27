@@ -23,7 +23,7 @@ use mp_proto::{msg, Data};
 use crate::gamedata::{GameData, Timetable};
 use crate::mapdata::MapData;
 use crate::world::clock::WorldClock;
-use crate::world::traffic::{State, Traffic, Train};
+use crate::world::traffic::{State, Traffic, Train, NO_WAY};
 
 /// s simulated per step
 const STEP: f64 = 0.5;
@@ -291,6 +291,9 @@ pub struct Report {
     pub runs_over_other_platforms: usize,
     /// alternative platforms the game drops: no way there in the trip's direction
     pub dropped_platforms: Vec<String>,
+    /// runs the map's own timetable leads nowhere: the train stands there in the game too, so
+    /// nothing on their way counts
+    pub dead_ends: Vec<String>,
     /// runs that found no place or no way to a stop
     pub not_run: Vec<String>,
 }
@@ -376,9 +379,17 @@ fn is_offered(traffic: &Traffic, trip: &Timetable, i: usize) -> bool {
     traffic.router.path(from, to).is_some_and(|(_, way)| !traffic.router.passes_dead_end(from, to, &way))
 }
 
-/// Drives one run; false: the game wouldn't, its other platform is dropped. Err: it could not be
-/// driven to its end.
-fn drive(map: &Arc<MapData>, data: &Arc<GameData>, run: &Run, watcher: &mut Watcher) -> Result<bool, String> {
+/// What came of a run.
+enum Outcome {
+    Driven,
+    /// the game wouldn't drive it, its other platform is dropped
+    Dropped,
+    /// the timetable leads nowhere
+    DeadEnd(String),
+}
+
+/// Drives one run. Err: it could not be driven to its end.
+fn drive(map: &Arc<MapData>, data: &Arc<GameData>, run: &Run, watcher: &mut Watcher) -> Result<Outcome, String> {
     const DAY: i64 = 1; // trips after midnight, or starting before it, stay above 0
     let first = &run.chain[0];
     watcher.run = run.other_platform.as_ref().map_or(String::new(), |(_, p)| format!("[{p}] "));
@@ -386,7 +397,7 @@ fn drive(map: &Arc<MapData>, data: &Arc<GameData>, run: &Run, watcher: &mut Watc
     let clock = WorldClock::new(20_000, starts - START_BEFORE, 1.0);
     let mut traffic = Traffic::new(map.clone(), data.clone(), clock, 3, 1, vec![]);
     if run.other_platform.as_ref().is_some_and(|(i, _)| !is_offered(&traffic, first, *i)) {
-        return Ok(false);
+        return Ok(Outcome::Dropped);
     }
     let id = traffic.run_only(run.chain.clone(), DAY, run.from);
     let mut was = String::new();
@@ -404,11 +415,11 @@ fn drive(map: &Arc<MapData>, data: &Arc<GameData>, run: &Run, watcher: &mut Watc
                 continue;
             }
             let ended = traffic.stats.finished > 0 && traffic.stats.unroutable == 0;
-            return if ended { Ok(true) } else { Err(format!("{was}: gone before its end")) };
+            return if ended { Ok(Outcome::Driven) } else { Err(format!("{was}: gone before its end")) };
         };
         let at = train.stop_key();
         if train.state == State::Dwell && (at.trip, at.real) >= run.until {
-            return Ok(true);
+            return Ok(Outcome::Driven);
         }
         was = place(train);
         let waits = match train.state {
@@ -417,10 +428,13 @@ fn drive(map: &Arc<MapData>, data: &Arc<GameData>, run: &Run, watcher: &mut Watc
         };
         if waits > HELD_LIMIT {
             let why = train.waiting_for.unwrap_or("no reason given");
+            if why == NO_WAY {
+                return Ok(Outcome::DeadEnd(was));
+            }
             return match traffic.next_main_signal(train) {
                 Some(signal) => {
                     watcher.find(&traffic, train, signal, Kind::Held, &format!(", {why}"));
-                    Ok(true)
+                    Ok(Outcome::Driven)
                 }
                 None => Err(format!("{was}: stands there, {why}")),
             };
@@ -437,31 +451,40 @@ pub fn check_map(map: Arc<MapData>, data: Arc<GameData>, density: i64, threads: 
     let mut report = Report { runs: runs.len(), runs_over_other_platforms: others.len(), ..Report::default() };
     let all: Vec<Run> = runs.into_iter().chain(others).collect();
     let next = AtomicUsize::new(0);
-    let results = Mutex::new((Watcher::default(), Vec::new(), Vec::new()));
+    let results = Mutex::new((Watcher::default(), Vec::new(), Vec::new(), Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..threads.clamp(1, all.len().max(1)) {
             scope.spawn(|| {
-                let (mut watcher, mut failed, mut dropped) = (Watcher::default(), Vec::new(), Vec::new());
+                let (mut watcher, mut failed, mut dropped, mut dead_ends) = (Watcher::default(), Vec::new(), Vec::new(), Vec::new());
                 while let Some(run) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    watcher.trains.clear();
-                    match drive(&map, &data, run, &mut watcher) {
-                        Ok(true) => {}
-                        Ok(false) => dropped.extend(run.other_platform.iter().map(|p| p.1.clone())),
+                    let mut seen = Watcher::default();
+                    match drive(&map, &data, run, &mut seen) {
+                        Ok(Outcome::Driven) => {}
+                        Ok(Outcome::Dropped) => dropped.extend(run.other_platform.iter().map(|p| p.1.clone())),
+                        Ok(Outcome::DeadEnd(place)) => {
+                            dead_ends.push(place);
+                            continue;
+                        }
                         Err(e) => failed.push(e),
                     }
+                    watcher.merge(seen);
                 }
                 let mut results = results.lock().unwrap();
                 results.0.merge(watcher);
                 results.1.extend(failed);
                 results.2.extend(dropped);
+                results.3.extend(dead_ends);
             });
         }
     });
-    let (watcher, mut failed, mut dropped) = results.into_inner().unwrap();
+    let (watcher, mut failed, mut dropped, mut dead_ends) = results.into_inner().unwrap();
     report.runs_over_other_platforms -= dropped.len();
     dropped.sort();
     dropped.dedup();
     report.dropped_platforms = dropped;
+    dead_ends.sort();
+    dead_ends.dedup();
+    report.dead_ends = dead_ends;
     failed.sort();
     failed.dedup();
     report.watcher = watcher;

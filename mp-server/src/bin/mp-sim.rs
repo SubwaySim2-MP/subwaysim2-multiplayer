@@ -71,6 +71,9 @@ fn check_signals(name: &str, map: Arc<MapData>, game: Arc<GameData>, args: &Args
     if !report.dropped_platforms.is_empty() {
         println!("alternative platforms without a way there in the trip's direction, not driven: {}", report.dropped_platforms.join(", "));
     }
+    if !report.dead_ends.is_empty() {
+        println!("runs the map's timetable leads nowhere, as in the game: {}", report.dead_ends.join("; "));
+    }
     println!("{} signals not clear for a driver", w.findings.len());
     for line in w.report(&map) {
         println!("  {line}");
