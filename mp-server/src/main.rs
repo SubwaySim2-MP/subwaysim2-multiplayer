@@ -293,6 +293,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         ws_port: args.ws_port,
         max_players: args.max_players.or(file.max_players).unwrap_or(16).clamp(1, 255),
         max_players_per_address: file.max_players_per_address.unwrap_or(4),
+        afk_kick: file.afk_kick(),
         map_name,
         password: file.password(),
         web_map: args.web_map || file.web_map,
@@ -302,6 +303,10 @@ async fn main_async(args: Args) -> Result<(), String> {
     if cfg.password.is_some() && cfg.ws_port == 0 {
         log("The server has a password but no WebSocket port (--ws-port 0): only a game on this PC can join.");
     }
+    log(match cfg.afk_kick {
+        s if s > 0.0 => format!("Absent players: removed after {} min without input", fmt_g(s / 60.0)),
+        _ => "Absent players: may stay as long as they like (afk_kick = 0)".to_string(),
+    });
     serve(cfg, world).await
 }
 

@@ -23,6 +23,11 @@ max_players = 16
 # places. 0 allows any number. Players in the server's own network don't count.
 # max_players_per_address = 4
 
+# A player without any input (keys, mouse, controller) for this many minutes is removed, so
+# that the place is free for others. They are warned two minutes before and can join again.
+# 0 lets everybody stay.
+# afk_kick = 20
+
 # Live map: a web page with the tracks, trains, signals and players, at
 # http://<server>:<WebSocket port>/ (default port 47820). Off by default: with it, anybody
 # who can reach the port sees the traffic and who drives what, and the browser loads the

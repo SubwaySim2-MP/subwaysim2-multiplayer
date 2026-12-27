@@ -121,6 +121,10 @@ server then refuses to ban a player, `kick` still works.
 - **Wrong ways:** a player's train can't be driven into another one and moves back 50 m at
   most, whatever its game reports. Who drives where the train has no way is warned, and
   loses the train if they aren't back after a minute.
+- **Absent players:** who touches no key, mouse or controller for 20 minutes is removed;
+  two minutes before, a message in the game asks whether they are there. They can join again.
+  `afk_kick = 20` sets the minutes, 0 switches it off. Riding along or watching the AI drive
+  is fine as long as you look around now and then.
 - **Limits:** `max_players_per_address = 4` players from one address on the internet (0: any
   number). Chat, joining and take-overs are limited per player, and a connection that floods
   the server is closed.

@@ -221,7 +221,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::ACK => &[("seq", U16)],
         msg::PLAYER_LIST => &[("players", List(PLAYER))],
         msg::CHAT => &[("fromId", U16), ("text", Str)],
-        // 0 playing, 1 loading the map (long timeout)
+        // 0 playing, 1 loading the map (long timeout), 2 somebody is at the controls
         msg::PLAYER_STATE => &[("state", U8)],
         msg::TRAIN_SPAWN => &[
             ("trainId", U16),

@@ -89,6 +89,8 @@ const LIMIT_CHAT: (f64, f64) = (0.5, 12.0);
 const LIMIT_TAKEOVERS: (f64, f64) = (0.5, 6.0);
 /// changes of the character, and of loading or playing: everybody else or the log gets them
 const LIMIT_CHANGES: (f64, f64) = (0.5, 10.0);
+/// s before a player who does nothing is removed, they are asked whether they are there
+const AFK_WARNING: f64 = 120.0;
 const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | \
                     kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
 
@@ -177,6 +179,10 @@ struct Peer {
     last_recv: Instant,
     rtt: i64,
     loading: bool,
+    /// when the player last did something (their game says so, see MP_Activity.lua)
+    active: Instant,
+    /// was asked whether they are there, until they do something
+    afk_warned: bool,
     chats: Bucket,
     /// was told that it writes too much, until it may write again
     chat_warned: bool,
@@ -203,6 +209,8 @@ pub struct Config {
     pub max_players: usize,
     /// players from one address (0: any number; local addresses always)
     pub max_players_per_address: usize,
+    /// s without any input until a player is removed (0: never)
+    pub afk_kick: f64,
     pub map_name: String,
     /// players must log in with it (None: open server)
     pub password: Option<String>,
@@ -622,6 +630,8 @@ impl Server {
             last_recv: Instant::now(),
             rtt: 0,
             loading: false,
+            active: Instant::now(),
+            afk_warned: false,
             chats: bucket(LIMIT_CHAT),
             chat_warned: false,
             takeovers: bucket(LIMIT_TAKEOVERS),
@@ -650,6 +660,9 @@ impl Server {
     fn on_reliable_message(&mut self, addr: PeerAddr, t: u8, data: Data) {
         let Some(peer) = self.peers.get_mut(&addr) else { return };
         let (pid, pname) = (peer.id, peer.name.clone());
+        if matches!(t, msg::PLAYER_STATE | msg::CHAT | msg::TAKEOVER_REQUEST) {
+            (peer.active, peer.afk_warned) = (Instant::now(), false);
+        }
         match t {
             msg::CHAT => {
                 if !peer.chats.take() {
@@ -668,6 +681,7 @@ impl Server {
                     }
                 }
             }
+            msg::PLAYER_STATE if data.int("state") == 2 => {} // at the controls: counted above
             msg::PLAYER_STATE => {
                 peer.loading = data.int("state") == 1;
                 if peer.changes.take() {
@@ -856,6 +870,28 @@ impl Server {
         }
     }
 
+    /// Players who do nothing for a long time take up a place: asked first, then removed.
+    fn check_afk(&mut self, now: Instant) {
+        if self.cfg.afk_kick <= 0.0 {
+            return;
+        }
+        for addr in self.peer_addrs() {
+            let Some(peer) = self.peers.get_mut(&addr) else { continue };
+            // nobody can do anything while the map loads
+            let limit = if peer.loading { self.cfg.afk_kick.max(LOADING_TIMEOUT) } else { self.cfg.afk_kick };
+            let idle = now.saturating_duration_since(peer.active).as_secs_f64();
+            let warning = AFK_WARNING.min(limit / 2.0);
+            if idle >= limit {
+                let time = describe_duration(Duration::from_secs_f64(limit));
+                self.kick(addr, &format!("You did nothing for {time} and were removed to make room for others. You can join again"));
+            } else if idle >= limit - warning && !peer.loading && !std::mem::replace(&mut peer.afk_warned, true) {
+                log(format!("{} seems to be away", peer.name));
+                let time = describe_duration(Duration::from_secs_f64(warning));
+                self.tell(addr, &format!("Are you still there? If you do nothing, you will be removed in {time}"));
+            }
+        }
+    }
+
     /// The player with this id or name (case ignored), or why there is none.
     fn find_player(&self, who: &str) -> Result<PeerAddr, String> {
         if let Some(p) = who.parse::<u16>().ok().and_then(|id| self.peers.values().find(|p| p.id == id)) {
@@ -947,6 +983,7 @@ impl Server {
         for addr in timed_out {
             self.remove_peer(addr, "timed out", false);
         }
+        self.check_afk(now);
         let mut resend: Vec<(PeerAddr, Vec<u8>)> = Vec::new();
         for (addr, ch) in self.channels.iter_mut() {
             let rtt = self.peers.get(addr).map_or(0, |p| p.rtt);

@@ -37,7 +37,7 @@ MP_Msg = {
 	-- reliable
 	PLAYER_LIST		= 20,	-- server -> clients
 	CHAT			= 21,	-- both directions (server relays)
-	PLAYER_STATE	= 22,	-- client -> server: loading (long timeout) or playing
+	PLAYER_STATE	= 22,	-- client -> server: loading (long timeout), playing, or somebody is at the controls
 	TRAIN_SPAWN		= 31,	-- server -> clients: a train appeared (AI traffic)
 	TRAIN_REMOVE	= 32,	-- server -> clients: a train left the world (reason: 0 finished, 1 stuck, 2 taken over)
 	TRAIN_STOP		= 33,	-- server -> clients: a train stopped (doors open or not), load after people got off, trip and stop

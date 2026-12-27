@@ -7,6 +7,7 @@
 //! password = "secret"          # empty or missing: open server
 //! max_players = 16
 //! max_players_per_address = 4  # from one address on the internet, 0: any number
+//! afk_kick = 20                # min without any input until a player is removed, 0: never
 //! web_map = true               # live map for browsers on the WebSocket port
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
 //! check_map_mod = false        # let players with another version of the map's mod in
@@ -34,6 +35,8 @@ use crate::gamedata::GameData;
 use crate::world::traffic::{Repaints, IDLE_TAKEOVER};
 
 pub const DEFAULT_FILE: &str = "mp-server.toml";
+/// s without any input until a player is removed (afk_kick)
+pub const AFK_KICK: f64 = 20.0 * 60.0;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -46,6 +49,8 @@ pub struct FileConfig {
     pub max_players: Option<usize>,
     /// players from one address on the internet, 0: any number (default: 4)
     pub max_players_per_address: Option<usize>,
+    /// minutes without any input until a player is removed; 0: never (default: 20)
+    pub afk_kick: Option<u32>,
     /// serve the live map on the WebSocket port (default: no)
     pub web_map: bool,
     /// oldest mod that may join, if newer than the one the server needs anyway
@@ -92,6 +97,11 @@ impl FileConfig {
             Some(v) if version::is_new_enough(v, built_in) => Ok(v.into()),
             Some(_) => Ok(built_in.into()),
         }
+    }
+
+    /// Seconds without any input until a player is removed, 0: never.
+    pub fn afk_kick(&self) -> f64 {
+        self.afk_kick.map_or(AFK_KICK, |minutes| f64::from(minutes) * 60.0)
     }
 
     /// Seconds an idle player's train may stand at a clear signal, 0: as long as they like.
@@ -201,6 +211,9 @@ web_map = true
         assert_eq!(c.password(), None);
         assert_eq!(c.max_players, Some(4));
         assert!(c.web_map && !FileConfig::default().web_map);
+        assert_eq!(c.afk_kick(), AFK_KICK);
+        assert_eq!(FileConfig::parse("afk_kick = 0").unwrap().afk_kick(), 0.0);
+        assert_eq!(FileConfig::parse("afk_kick = 45").unwrap().afk_kick(), 2700.0);
         assert_eq!(c.idle_takeover(), IDLE_TAKEOVER);
         assert_eq!(FileConfig::parse("idle_takeover = 0").unwrap().idle_takeover(), 0.0);
         assert_eq!(FileConfig::parse("idle_takeover = 300").unwrap().idle_takeover(), 300.0);

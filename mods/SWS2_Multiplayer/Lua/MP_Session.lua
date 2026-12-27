@@ -337,6 +337,11 @@ function MP_Session:setLoading(loading)
 	MP_Net:sendReliable(self.server.connection, MP_Msg.PLAYER_STATE, { state = loading and 1 or 0 });
 end;
 
+--- Tells the server that somebody is at the controls (MP_Activity).
+function MP_Session:sendActive()
+	MP_Net:sendReliable(self.server.connection, MP_Msg.PLAYER_STATE, { state = 2 });
+end;
+
 function MP_Session:update(dt)
 	local now = MP_Net.now();
 

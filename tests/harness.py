@@ -23,7 +23,7 @@ PROFILE = "release" if "--release" in sys.argv else "debug"
 EXE = ".exe" if os.name == "nt" else ""
 
 SCRIPTS = ["MP_Config.lua", "MP_Gate.lua", "MP_Texts.lua", "MP_Protocol.lua", "MP_Net.lua", "MP_Doors.lua", "MP_World.lua", "MP_Session.lua", "MP_MenuDialog.lua", "MP_GameMode.lua", "MP_MapCheck.lua", "MP_Identity.lua", "MP_Puppets.lua", "MP_Signals.lua", "MP_Takeover.lua", "MP_Debriefing.lua", "MP_Vehicle.lua", "MP_Avatars.lua", "MP_Seats.lua",
-           "MP_Debug.lua"]
+           "MP_Activity.lua", "MP_Debug.lua"]
 LOSS = {"value": 0.0}
 
 LUA_GLUE = r'''
@@ -36,7 +36,8 @@ EventManager = { listeners = {} }
 function EventManager.addDelayedCall(owner, delay, fn, loop) fn() end   -- runs at once here
 function EventManager.addModListener(t) EventManager.listeners[t] = true end
 function callUpdate(dt) for t in pairs(EventManager.listeners) do if t.updateNoPause then t:updateNoPause(dt) end end end
-Input = { getKey = function() return false end, getKeyDown = function() return false end }
+Input = { getKey = function() return false end, getKeyDown = function() return false end, getAxis = function() return 0 end,
+  getAllPressedKeys = function() return Input.pressed or "" end, getMousePosition = function() return nil end }
 local listener = nil
 function setNetworkListener(l) listener = l end
 function disableNetworkListener(l) if listener == l then listener = nil end end
