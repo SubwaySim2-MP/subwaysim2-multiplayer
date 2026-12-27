@@ -370,7 +370,8 @@ fn draw_number(
 pub struct Train {
     pub id: u16,
     pub chain: Vec<Arc<Timetable>>,
-    pub day_index: i64,
+    /// day index of each trip of the chain: a train runs on over midnight
+    pub days: Vec<i64>,
     /// what the clients spawn: the timetable's composition, or a repaint of it
     pub composition: String,
     /// the composition the timetable asked for (= composition without a repaint)
@@ -493,6 +494,16 @@ impl Train {
         self.chain.get(self.trip_index)
     }
 
+    /// The day index the times of a trip of the chain count from.
+    pub fn day_of(&self, trip: usize) -> i64 {
+        self.days.get(trip).or(self.days.last()).copied().unwrap_or(0)
+    }
+
+    /// `day_of` the current trip.
+    pub fn day(&self) -> i64 {
+        self.day_of(self.trip_index)
+    }
+
     pub fn stop(&self) -> Option<&Stop> {
         let trip = self.trip()?;
         trip.real.get(self.stop_index).map(|&k| &trip.stops[k])
@@ -576,9 +587,9 @@ impl Train {
         self.switch_at = None;
     }
 
-    /// Absolute minutes (day_index based) of the departure from a stop of the chain.
+    /// Absolute minutes of the departure from a stop of the chain.
     pub fn stop_departure(&self, key: StopKey) -> f64 {
-        self.day_index as f64 * 1440.0 + self.chain[key.trip].real_time(key.real)
+        self.day_of(key.trip) as f64 * 1440.0 + self.chain[key.trip].real_time(key.real)
     }
 
     /// The departure time of the route section into a stop, for the signal behind it. Where the
@@ -606,7 +617,7 @@ impl Train {
 
     /// Absolute minutes of the arrival at a stop of the chain (Timetable.getArrivalTime).
     pub fn stop_arrival(&self, key: StopKey) -> f64 {
-        self.day_index as f64 * 1440.0 + self.chain[key.trip].real_arrival(key.real)
+        self.day_of(key.trip) as f64 * 1440.0 + self.chain[key.trip].real_arrival(key.real)
     }
 
     pub fn describe(&self) -> String {
@@ -1009,7 +1020,7 @@ impl Traffic {
             Some(trip) => {
                 let index = trip.real.get(train.stop_index).map(|&k| k + 1).unwrap_or(0).min(255);
                 d.set("tripKey", trip.game_key());
-                d.set("tripDay", self.clock.date_of_day(train.day_index));
+                d.set("tripDay", self.clock.date_of_day(train.day()));
                 d.set("stopIndex", index);
                 d
             }
@@ -1083,17 +1094,17 @@ impl Traffic {
         }
     }
 
-    /// Tell the clients the depot tracks of a new train's trips. Each game gives them out in its
+    /// Tell the clients the depot tracks of a train's trips from this one on. Each game gives them out in its
     /// own dispatching, which starts with empty depots a few days ago: other ones than ours.
-    fn notify_depot_tracks(&mut self, train: &mut Train) {
-        for (trip, timetable) in train.chain.iter().enumerate() {
+    fn notify_depot_tracks(&mut self, train: &mut Train, from: usize) {
+        for (trip, timetable) in train.chain.iter().enumerate().skip(from) {
             for real in timetable.depot_stops() {
                 if let Some(platform) = &timetable.real_stop(real).platform {
                     train.platforms.push((StopKey { trip, real }, platform.clone()));
                 }
             }
         }
-        for (key, platform) in &train.platforms {
+        for (key, platform) in train.platforms.iter().filter(|p| p.0.trip >= from) {
             let d = self.platform_message(train, *key, platform);
             self.events.push((msg::TRAIN_PLATFORM, d));
         }
@@ -1104,7 +1115,7 @@ impl Traffic {
         Data::new()
             .with("trainId", train.id)
             .with("tripKey", trip.game_key())
-            .with("tripDay", self.clock.date_of_day(train.day_index))
+            .with("tripDay", self.clock.date_of_day(train.day_of(key.trip)))
             .with("stopIndex", (trip.real[key.real] + 1).min(255))
             .with("platform", platform)
     }
@@ -1121,13 +1132,14 @@ impl Traffic {
 
     // -- day plans -----------------------------------------------------------------------
 
-    /// Load the circulations of today and tomorrow (the next day starts before midnight).
+    /// Load the circulations of yesterday (its last trains run on after midnight), today and
+    /// tomorrow, as the game does (ControlCenter._generateTimetables).
     pub fn ensure_days(&mut self) {
         if !self.day_plans {
             return;
         }
         let today = self.clock.day_index();
-        for day in [today, today + 1] {
+        for day in today - 1..=today + 1 {
             if !self.loaded_days.contains(&day) {
                 self.loaded_days.push(day);
                 self.load_day(day);
@@ -1147,9 +1159,23 @@ impl Traffic {
         let places: HashMap<i64, i64> = trips.iter().zip(0..).map(|(t, i)| (t.id, i)).collect();
         self.list_length = self.list_length.max(trips.len() as i64);
         let now = self.clock.minutes;
-        let mut added = 0;
+        let (mut added, mut joined) = (0, 0);
         let n_chains = chains.len();
+        // the trains of the day before that go on with a trip of this one, by the keys of both
+        let mut go_on: HashMap<(String, String), u16> = HashMap::new();
+        for train in self.pending.iter().chain(self.trains.values()).filter(|t| t.days.last() == Some(&(day - 1)) && t.trip().is_some()) {
+            let last = train.chain.last().unwrap();
+            if let Some(next) = self.data.next_day_trip(last) {
+                go_on.entry((last.game_key(), next.game_key())).or_insert(train.id);
+            }
+        }
         for mut chain in chains {
+            let before = self.data.day_before_trip(&chain[0]).map(|t| (t.game_key(), chain[0].game_key()));
+            if let Some(id) = before.and_then(|keys| go_on.remove(&keys)) {
+                self.join(id, chain, day, &places);
+                joined += 1;
+                continue;
+            }
             // started before the server did: drop the trips already over
             while !chain.is_empty() && day as f64 * 1440.0 + chain[0].real_time(chain[0].real.len() - 1) <= now {
                 chain.remove(0);
@@ -1166,12 +1192,38 @@ impl Traffic {
         }
         self.sort_pending();
         self.log.push(format!(
-            "[Traffic] {}: {} trips in {} circulations, {} trains planned",
+            "[Traffic] {}: {} trips in {} circulations, {} trains planned, {} run on from the day before",
             crate::dates::iso(date),
             trips.len(),
             n_chains,
-            added
+            added,
+            joined
         ));
+    }
+
+    /// A train of the day before goes on with these trips after midnight.
+    fn join(&mut self, id: u16, mut chain: Vec<Arc<Timetable>>, day: i64, places: &HashMap<i64, i64>) {
+        let running = self.trains.remove(&id);
+        let on_map = running.is_some();
+        let Some(mut train) = running.or_else(|| self.pending.iter().position(|t| t.id == id).map(|i| self.pending.swap_remove(i))) else { return };
+        let from = train.chain.len();
+        // both days have their own copy of the other's trip: link the ones that run
+        let (last, first) = (train.chain[from - 1].id, chain[0].id);
+        Arc::make_mut(train.chain.last_mut().unwrap()).followup_id = Some(first);
+        Arc::make_mut(&mut chain[0]).source_id = Some(last);
+        train.places.resize(from, 0);
+        train.places.extend(chain.iter().map(|t| places[&t.id]));
+        train.days.resize(from, day - 1);
+        train.days.extend(std::iter::repeat(day).take(chain.len()));
+        train.chain.extend(chain);
+        train.ahead_end = false;
+        train.ahead_from = f64::MIN;
+        if on_map {
+            self.notify_depot_tracks(&mut train, from);
+            self.trains.insert(id, train);
+        } else {
+            self.pending.push(train);
+        }
     }
 
     /// Only this train runs, from the given stop (index into the first trip's `real`) on, and no
@@ -1205,8 +1257,8 @@ impl Traffic {
             id,
             cars: vec![],
             course,
+            days: vec![day; chain.len()],
             chain,
-            day_index: day,
             composition,
             base_composition,
             length: comp.length.filter(|l| *l != 0.0).unwrap_or(100.0),
@@ -1343,7 +1395,7 @@ impl Traffic {
         }
         let trips: i64 = self.list_length.max(1) * 3; // the day before, this one and the next
         let from = self.rng.gen_range(0..trips);
-        due.sort_by_key(|t| (t.day_index * self.list_length + t.places.get(t.trip_index).copied().unwrap_or(0) - from).rem_euclid(trips));
+        due.sort_by_key(|t| (t.day() * self.list_length + t.places.get(t.trip_index).copied().unwrap_or(0) - from).rem_euclid(trips));
     }
 
     fn sort_pending(&mut self) {
@@ -1386,7 +1438,7 @@ impl Traffic {
         for mut train in pending {
             let until = train.stop_departure(train.stop_key()) - now;
             let trip = train.trip().unwrap();
-            let parked = trip.is_parking && train.stop_index == 0 && until > 0.0 && train.day_index as f64 * 1440.0 + trip.first_arrival() <= now;
+            let parked = trip.is_parking && train.stop_index == 0 && until > 0.0 && train.day() as f64 * 1440.0 + trip.first_arrival() <= now;
             let ends_here = train.trip_index + 1 >= train.chain.len() && trip.is_last(train.stop_index);
             if (parked || ((0.0..SPAWN_AT_START).contains(&until) && !ends_here)) && !self.already_runs(&train) {
                 match self.try_spawn(train) {
@@ -1442,11 +1494,15 @@ impl Traffic {
     /// last station and time, so of two equal ones only one runs.
     fn already_runs(&self, train: &Train) -> bool {
         let Some(trip) = train.trip() else { return false };
-        let linked = |next: fn(&Timetable) -> Option<i64>| {
-            std::iter::successors(Some(trip), move |t| next(t).and_then(|id| self.data.timetables.get(&id))).take(5).map(|t| t.game_key())
+        // with their days: the links go over midnight
+        let link = |t: &Timetable, day: i64, on: bool| {
+            let next = self.data.timetables.get(&if on { t.followup_id } else { t.source_id }?)?;
+            Some((next, if on { day + t.days_until(next) } else { day - next.days_until(t) }))
         };
-        let keys: HashSet<String> = linked(|t| t.source_id).chain(linked(|t| t.followup_id)).collect();
-        self.trains.values().any(|o| o.day_index == train.day_index && o.trip().is_some_and(|t| keys.contains(&t.game_key())))
+        let linked = |on: bool| std::iter::successors(Some((trip, train.day())), move |&(t, day)| link(t, day, on)).take(5).map(|(t, day)| (day, t.game_key()));
+        let mut keys: HashSet<(i64, String)> = linked(false).chain(linked(true)).collect();
+        keys.extend((train.trip_index..train.chain.len()).take(5).map(|i| (train.day_of(i), train.chain[i].game_key())));
+        self.trains.values().any(|o| o.trip().is_some_and(|t| keys.contains(&(o.day(), t.game_key()))))
     }
 
     /// Its stop's departure passed without room for the train: it may appear at the next stop,
@@ -1683,7 +1739,7 @@ impl Traffic {
             train.cars = self.draw_cars(&train.composition, &train.base_composition);
             let m = self.spawn_message(&train);
             self.emit(msg::TRAIN_SPAWN, m);
-            self.notify_depot_tracks(&mut train);
+            self.notify_depot_tracks(&mut train, 0);
             if train.boards_at_stop() {
                 self.open_doors(&mut train, false);
             } else {
@@ -5235,14 +5291,77 @@ mod tests {
         assert!(count[0] > 20 && count[1] > 20, "{count:?}");
     }
 
+    /// The game's trains go on with their next trip over midnight, and a server started after
+    /// midnight has the last trains of the day before (ControlCenter._generateTimetables).
+    #[test]
+    fn trains_run_on_over_midnight() {
+        for (name, at_night) in [("Berlin", 25), ("Hamburg", 7), ("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 10)] {
+            let Some(mut tr) = city(name, 23.75 * 60.0) else {
+                println!("SKIP: no data of {name}");
+                continue;
+            };
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let mut joined = 0;
+            for t in tr.pending.iter().chain(tr.trains.values()) {
+                assert!(t.days.len() == t.chain.len() && t.places.len() == t.chain.len());
+                for i in 1..t.chain.len() {
+                    let (before, next) = (&t.chain[i - 1], &t.chain[i]);
+                    let ends = t.stop_arrival(StopKey { trip: i - 1, real: before.real.len() - 1 });
+                    assert!(t.stop_departure(StopKey { trip: i, real: 0 }) >= ends, "{name}: {}", t.describe());
+                    assert_eq!((before.followup_id, next.source_id), (Some(next.id), Some(before.id)));
+                    joined += (t.days[i] > t.days[i - 1]) as usize;
+                }
+            }
+            println!("{name}: {joined} trains go on over midnight");
+            assert!(joined > 0 || name.starts_with("mods"), "{name}");
+            // it is the same train before and after
+            let mut before: HashSet<u16> = HashSet::new();
+            let mut went_on = 0;
+            for _ in 0..(35 * 60) {
+                tr.clock.advance(1.0);
+                tr.update(1.0);
+                before.extend(tr.trains.values().filter(|t| t.day() == 0).map(|t| t.id));
+                went_on += tr.trains.values().filter(|t| t.day() == 1 && before.remove(&t.id)).count();
+            }
+            println!("{name}: {went_on} did by {}", tr.clock);
+            assert!(went_on > 0 || name.starts_with("mods"), "{name}");
+            // at the same time the next night, started just then
+            let mut tr = city(name, 20.0).unwrap();
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let of_yesterday = tr.trains.values().filter(|t| t.day() == -1).count();
+            println!("{name}: {} trains at {}, {of_yesterday} of the day before", tr.trains.len(), tr.clock);
+            assert!(tr.trains.len() >= at_night && of_yesterday > 0, "{name}");
+        }
+    }
+
+    /// Without continueToFollowup another train runs the next trip.
+    #[test]
+    fn trains_end_where_the_next_trip_is_not_theirs() {
+        let cut = |_: &mut MapData, data: &mut GameData| data.timetables.values_mut().for_each(|t| Arc::get_mut(t).unwrap().continues = false);
+        let Some(mut tr) = changed_city("Berlin", 7.0 * 60.0, cut) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        tr.ensure_days();
+        assert!(tr.pending.len() > 1000 && tr.pending.iter().all(|t| t.chain.len() == 1));
+    }
+
     fn berlin(minute: f64) -> Option<Traffic> {
         city("Berlin", minute)
     }
 
     fn city(name: &str, minute: f64) -> Option<Traffic> {
+        changed_city(name, minute, |_, _| {})
+    }
+
+    /// The city with something its map does not have.
+    fn changed_city(name: &str, minute: f64, change: impl FnOnce(&mut MapData, &mut GameData)) -> Option<Traffic> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
         let (map, data) = (crate::maps::find_export(name, &dir)?, crate::maps::find_data(name, &dir)?);
-        let (map, mut data) = (MapData::load(&map).ok()?, GameData::load(&data).ok()?);
+        let (mut map, mut data) = (MapData::load(&map).ok()?, GameData::load(&data).ok()?);
+        change(&mut map, &mut data);
         let off_map = data.mark_off_map(&map);
         let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), minute, 1.0);
         Some(Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map))
@@ -5298,7 +5417,7 @@ mod tests {
             for _ in 0..1000 {
                 let mut due: Vec<Train> = tr.pending.drain(..2).collect();
                 for (t, place) in due.iter_mut().zip(places) {
-                    (t.day_index, t.trip_index, t.places) = (0, 0, vec![place]);
+                    (t.days, t.trip_index, t.places) = (vec![0], 0, vec![place]);
                 }
                 tr.in_list_order(&mut due);
                 count += (due[0].places[0] == places[0]) as i32;
@@ -5872,7 +5991,7 @@ mod tests {
             }
             let mut trips = HashSet::new();
             for t in tr.trains.values() {
-                assert!(trips.insert((t.day_index, t.trip().unwrap().game_key())), "{} runs twice", t.describe());
+                assert!(trips.insert((t.day(), t.trip().unwrap().game_key())), "{} runs twice", t.describe());
             }
         }
         assert!(known.len() > 40 && parked > 0 && early > 0, "{} {parked} {early}", known.len());

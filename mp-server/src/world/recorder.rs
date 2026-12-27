@@ -43,7 +43,7 @@ pub struct Recorder {
 
 /// The game's id of a train's current trip, with its date (Timetable.getLatestUniqueId).
 fn trip_id(traffic: &Traffic, train: &Train) -> Option<String> {
-    let (y, m, d) = dates::civil_from_days(traffic.clock.date_of_day(train.day_index));
+    let (y, m, d) = dates::civil_from_days(traffic.clock.date_of_day(train.day()));
     Some(format!("{:02}-{m:02}-{d:02}_{}", y % 100, train.trip()?.game_key()))
 }
 

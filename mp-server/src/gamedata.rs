@@ -234,6 +234,9 @@ pub struct Timetable {
     pub service_no: Option<i64>,
 }
 
+/// min a trip may start before the one it follows ends (the map's own links are not checked)
+const LINK_SLACK: f64 = 60.0;
+
 fn timetable_ref(v: Option<&Value>) -> Option<i64> {
     as_i64(obj_get(v?, "$timetable"))
 }
@@ -372,6 +375,14 @@ impl Timetable {
             Some(a) => self.offset() + a,
             None => self.departure_time,
         }
+    }
+
+    /// How many days after this trip's a trip that follows it belongs to: a trip's times count from
+    /// the midnight of its own day.
+    pub fn days_until(&self, next: &Timetable) -> i64 {
+        let Some(last) = self.stops.get(self.last_index()) else { return 0 };
+        let ends = self.offset() + last.arrival.unwrap_or(last.departure);
+        ((ends - LINK_SLACK - next.first_arrival()) / 1440.0).ceil().max(0.0) as i64
     }
 
     /// The game's Timetable:getLatestUniqueId() without its date prefix: first station and
@@ -734,13 +745,19 @@ impl GameData {
             .then(|| (self.calendar_first, self.calendar_first + self.calendar.len() as i64 - 1))
     }
 
-    /// Split a day's trips into chains run by one train each (source -> followup links).
-    /// Links to trips outside the list (the previous or next day) are cut.
+    /// Split a day's trips into chains run by one train each (source -> followup links), as far
+    /// as the train goes on (continueToFollowup). Links to trips outside the list (the previous
+    /// or next day) are cut; traffic.rs joins them (`next_day_trip`).
     pub fn circulations(&self, trips: &[Arc<Timetable>]) -> Vec<Vec<Arc<Timetable>>> {
+        Self::chains(trips, false)
+    }
+
+    /// `all`: along every link, also where another train runs the next trip.
+    fn chains(trips: &[Arc<Timetable>], all: bool) -> Vec<Vec<Arc<Timetable>>> {
         let by_id: HashMap<i64, &Arc<Timetable>> = trips.iter().map(|t| (t.id, t)).collect();
         let mut chains = Vec::new();
         for t in trips {
-            if t.source_id.is_some_and(|s| by_id.contains_key(&s)) {
+            if t.source_id.and_then(|s| by_id.get(&s)).is_some_and(|s| all || s.continues) {
                 continue;
             }
             let mut chain = Vec::new();
@@ -751,11 +768,25 @@ impl GameData {
                     break;
                 }
                 chain.push(c.clone());
-                cur = c.followup_id.and_then(|f| by_id.get(&f).copied());
+                cur = c.followup_id.filter(|_| all || c.continues).and_then(|f| by_id.get(&f).copied());
             }
             chains.push(chain);
         }
         chains
+    }
+
+    /// The trip of the next day the train of this one goes on with (ControlCenterTrip,
+    /// timetableTerminated). Each day plan has its own copy of it, with another id: the key tells
+    /// which trip of the next day's plan it is.
+    pub fn next_day_trip(&self, trip: &Timetable) -> Option<&Arc<Timetable>> {
+        let next = self.timetables.get(&trip.followup_id.filter(|_| trip.continues)?)?;
+        (trip.days_until(next) == 1).then_some(next)
+    }
+
+    /// The same backwards: the trip of the day before whose train runs this one.
+    pub fn day_before_trip(&self, trip: &Timetable) -> Option<&Arc<Timetable>> {
+        let before = self.timetables.get(&trip.source_id?)?;
+        (before.continues && before.days_until(trip) == 1).then_some(before)
     }
 
     /// Course numbers (Umlauf) of a day, by trip id, as the game gives them
@@ -764,7 +795,7 @@ impl GameData {
     /// day, also those not run at the server's density.
     pub fn course_numbers(&self, trips: &[Arc<Timetable>]) -> HashMap<i64, u16> {
         let mut by_line: HashMap<String, Vec<Vec<Arc<Timetable>>>> = HashMap::new();
-        for chain in self.circulations(trips) {
+        for chain in Self::chains(trips, true) {
             let line = chain.iter().find(|t| !t.is_service_run && !t.line.is_empty()).unwrap_or(&chain[0]).line.clone();
             by_line.entry(line).or_default().push(chain);
         }
@@ -909,6 +940,33 @@ mod tests {
         assert_eq!((of(5), of(1)), (2, 3));
         assert_eq!((of(4), of(6)), (1, 314));
         assert!(data.composition_draws.is_none(), "an older export has none");
+    }
+
+    /// Trips one train runs, trips another one goes on with, and trips of the next day.
+    #[test]
+    fn links_between_trips() {
+        let tt = |id: i64, time: i64, next: Option<i64>, prev: Option<i64>, goes_on: bool| {
+            serde_json::json!({ "id": id, "line": "U1", "departureTime": time, "continueToFollowup": goes_on,
+                "followupTimetable": next.map(|n| serde_json::json!({ "$timetable": n })),
+                "sourceTimetable": prev.map(|n| serde_json::json!({ "$timetable": n })),
+                "stops": [{ "station": { "$station": "A" }, "platform": 1, "departure": 0 }, { "station": { "$station": "B" }, "platform": 1, "departure": 30 }] })
+        };
+        let v = serde_json::json!({
+            "format": FORMAT, "version": FORMAT_VERSION,
+            "timetables": { "1": tt(1, 600, Some(2), None, true), "2": tt(2, 640, Some(3), Some(1), false), "3": tt(3, 680, None, Some(2), true),
+                "4": tt(4, 1430, Some(5), None, true), "5": tt(5, 25, None, Some(4), true), "6": tt(6, 1430, Some(7), None, false), "7": tt(7, 25, None, Some(6), true) },
+            "dayPlans": { "1": [1, 2, 3, 4, 5, 6, 7] },
+        });
+        let data = GameData::from_value(&v, "test".into()).unwrap();
+        let trips: Vec<_> = [1, 2, 3].iter().map(|id| data.timetables[id].clone()).collect();
+        let ids = |chains: Vec<Vec<Arc<Timetable>>>| chains.iter().map(|c| c.iter().map(|t| t.id).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(ids(data.circulations(&trips)), [vec![1, 2], vec![3]]);
+        let numbers = data.course_numbers(&trips);
+        assert!(numbers[&1] == numbers[&3], "still one course (_rebuildCourseNumberCache)");
+        let next = |id: i64| data.next_day_trip(&data.timetables[&id]).map(|t| t.id);
+        let before = |id: i64| data.day_before_trip(&data.timetables[&id]).map(|t| t.id);
+        assert_eq!([next(1), next(4), next(6)], [None, Some(5), None], "the same day, the next, another train");
+        assert_eq!([before(2), before(5), before(7)], [None, Some(4), None]);
     }
 
     /// A small file: shared stop lists, virtual stops, day plans, validation against a map
