@@ -22,7 +22,8 @@ MP_Config.PLAYER_NAME			= nil;		-- nil: "Player" + random number
 MP_Config.MAX_NAME_LENGTH		= 32;
 MP_Config.MAX_CHAT_LENGTH		= 200;
 
-MP_Config.SPAWN_STATION			= nil;		-- short station name to start at in the multiplayer mode; nil: first station
+MP_Config.SPAWN_STATION			= nil;		-- short station name to start at in the multiplayer mode, on every map; nil: START_STATIONS
+MP_Config.START_STATIONS		= { Hamburg = "BA" };	-- by map (contentName), Hamburg: Barmbek; other maps: first station
 MP_Config.SPAWN_PLATFORM		= nil;		-- platform number as text; nil: the station's spawn platform
 
 MP_Config.DISCOVERY_INTERVAL	= 1.0;		-- s between discovery broadcasts

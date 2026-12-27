@@ -619,14 +619,18 @@ function MP_GameMode.pickSpawnStation(map, wanted)
 		return stations[wanted];
 	end;
 
-	local names = {};
+	-- hidden stations are the ones trains only pass or the player shouldn't see, such as the
+	-- S-Bahn's on the Hamburg map: only if there is no other
+	local names, hidden = {}, {};
 	for name, station in pairs(stations) do
 		if type(station) == "table" and station.platforms ~= nil and next(station.platforms) ~= nil then
-			table.insert(names, name);
+			table.insert((station.isHidden or station.isDuplicate) and hidden or names, name);
 		end;
 	end;
 	table.sort(names);
-	return names[1] ~= nil and stations[names[1]] or nil;
+	table.sort(hidden);
+	local first = names[1] or hidden[1];
+	return first ~= nil and stations[first] or nil;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -662,7 +666,7 @@ function MP_GameMode:start()
 		mapInstance			= mapDataTable.class:new(),
 		date				= Utils.getMidnightTime(MP_World:getOSTime() or os.time()),
 		weather				= MP_World:getWeather(),
-		station				= MP_Config.SPAWN_STATION,
+		station				= MP_Config.SPAWN_STATION or MP_Config.START_STATIONS[mapDataTable.contentName],
 		platform			= MP_Config.SPAWN_PLATFORM,
 		sandboxStartMode	= ESSB_SandboxStartMode ~= nil and ESSB_SandboxStartMode.Walk or 1,
 	};

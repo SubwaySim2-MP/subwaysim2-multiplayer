@@ -15,7 +15,7 @@ The launcher checks the mod and starts the game, which joins by itself. The mod 
 nothing unless the launcher started the game: no network, no keys, no changes to the game
 (`Lua/MP_Gate.lua`). Single-player is untouched, also with the mod installed.
 
-In the game you start on foot at a station. To take over a train, sit down in its cab
+In the game you start on foot at a station, in Hamburg at Barmbek. To take over a train, sit down in its cab
 while it stands at a platform with open doors and confirm, as in the sandbox. You drive it
 from then on, also its next services, as long as it has one. At the end of each service the
 game's summary of your drive appears, and you choose whether to continue with the train's

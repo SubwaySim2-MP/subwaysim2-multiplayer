@@ -1,5 +1,5 @@
 """Test of the scenario class in Lua/MP_GameMode.lua with stand-ins for the game: the menu
-keys while a menu is open.
+keys while a menu is open, and the station the player starts at.
 
   pip install lupa
   python tests/test_gamemode.py
@@ -117,6 +117,28 @@ def main():
     check(ev("g_scenario.driversViewSettings") is None and ev("g_GUI.popups") == 0, "Escape closes them")
     ex('press("F1")')
     check(ev("g_GUI.activeScreen") == "sandbox", "after that the menu keys work again")
+
+    print("== the station to start at")
+    ex('''function start(mapName, stations)
+      g_GUI.activeScreen, MP_Session.server.mapName = nil, mapName
+      TestMap.new = function() return setmetatable({ stations = stations }, TestMap._mt) end
+      assert(MP_GameMode:start())
+      local station = MP_GameMode.pickSpawnStation(g_scenario.map, g_scenario.gameConfig.station)
+      return station and station.nameShort
+    end
+    function station(name, platforms, hidden, duplicate)
+      return { nameShort = name, platforms = platforms, isHidden = hidden, isDuplicate = duplicate }
+    end
+    ONE = { ["1"] = {} }
+    HAMBURG = { AAW = station("AAW", ONE, true), BA = station("BA", ONE), AL = station("AL", ONE) }
+    BERLIN = { A = station("A", {}, true), Ap = station("Ap", ONE, false, true), Au = station("Au", ONE, false), Zo = station("Zo", ONE) }''')
+    check(ev('start("Hamburg", HAMBURG)') == "BA", "Hamburg: Barmbek")
+    check(ev('start("Berlin", BERLIN)') == "Au", "Berlin: the first visible station with platforms")
+    check(ev('start("Mod.Hamburg", HAMBURG)') == "AL", "another map: no hidden station, even if it is the first by name")
+    check(ev('start("Mod", { X = station("X", ONE, true), Y = station("Y", {}) })') == "X", "only hidden stations with platforms: one of them")
+    check(ev('start("Mod", {})') is None, "no stations: none")
+    ex('MP_Config.SPAWN_STATION = "AAW"')
+    check(ev('start("Hamburg", HAMBURG)') == "AAW", "SPAWN_STATION goes before all")
 
     print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILED: {fails}")
     return 1 if fails else 0
