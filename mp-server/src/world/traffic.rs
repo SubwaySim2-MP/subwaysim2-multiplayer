@@ -62,13 +62,17 @@ const BRAKE: f64 = 0.8; // m/s2, service braking used for planning
 const BRAKE_MAX: f64 = 1.3; // m/s2, what the controller may use to recover
 const MIN_DWELL: f64 = 8.0; // s at stops with doors, none without (TrainAIController.updateWaitForDeparture)
 const LEAVE_EARLY: f64 = 1.5; // min before the departure that trains without boarding passengers may leave
-const DEPARTURE_SIGNAL_RANGE: f64 = 250.0; // m ahead of the stop a signal must be clear to leave early
+const DEPARTURE_SIGNAL_RANGE: f64 = 250.0; // m ahead of the stop a signal must be clear to leave
+const DEPARTURE_SIGNAL_RANGE_INDEPENDENT: f64 = 50.0; // m: the same on track without routes
 pub const SIGNAL_MARGIN: f64 = 8.5; // stop this far before the end of authority at a signal (TrainAIController._driveRaw)
 const CREEP: f64 = 1.0; // m/s: final approach speed to a stop point
 const SPAWN_FROM: f64 = 1.5; // min before the departure a train may appear (ControlCenter.spawnBeforeDepartureMax)
 const SPAWN_UNTIL: f64 = 0.5; // min before the departure it no longer may (spawnBeforeDepartureMin)
 const SPAWN_AT_START: f64 = 8.0; // min before their departure trains appear when the world starts (spawnBeforeDepartureMaxInitial)
-const SPAWN_SIGNAL_RANGE: f64 = 200.0; // m from the platform to the signal its route ends at (_spawn_lockPlatformRoute)
+const SPAWN_BEHIND: f64 = 200.0; // m behind a new train to the signal its route starts at (_spawn_lockPlatformRoute)
+const SPAWN_AHEAD: f64 = 5000.0; // m ahead of it to the signal the route ends at (findTerminatingSignal)
+const SPAWN_SIGNAL_OVERRUN: f64 = 4.0; // m a signal may stand behind the end of the train and still count
+const SPAWN_SEGMENTS: usize = 50; // segments looked at for it
 const PASS_REACHED: f64 = 15.0; // m before a stop point a passing train counts as there (TrainAIController._driveRaw)
 pub const PLAYER_STOP_TOLERANCE: f64 = 30.0; // m short of the stop point a player's train counts as arrived
 const PLAYER_STOP_STILL: f64 = 2.0; // s standing still before it counts
@@ -832,6 +836,8 @@ pub struct Traffic {
     block_signals: HashMap<SegId, Vec<f64>>,
     /// main signals with routes, by directed segment: (distance, signal index)
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
+    /// places of the signals where a route can end (canTerminateRoute), by segment
+    end_signals: HashMap<SegId, Vec<f64>>,
     pub signal_speeds: SignalSpeeds,
     clearance: Clearance,
     crossings: Crossings,
@@ -876,6 +882,7 @@ impl Traffic {
     pub fn new(map: Arc<MapData>, data: Arc<GameData>, clock: WorldClock, density: i64, seed: u64, off_map: Vec<String>) -> Self {
         let mut block_signals: HashMap<SegId, Vec<f64>> = HashMap::new();
         let mut route_signals: HashMap<SegId, Vec<(f64, usize)>> = HashMap::new();
+        let mut end_signals: HashMap<SegId, Vec<f64>> = HashMap::new();
         let mut sign_limits: HashMap<SegId, Vec<SignLimit>> = HashMap::new();
         for (seg, sigs) in &map.signals_by_segment {
             let mut mains: Vec<f64> = sigs.iter().map(|&i| &map.signals[i]).filter(|s| !s.routes.is_empty()).map(|s| s.distance).collect();
@@ -888,6 +895,11 @@ impl Traffic {
             withroutes.sort_by(|a, b| a.0.total_cmp(&b.0));
             if !withroutes.is_empty() {
                 route_signals.insert(*seg, withroutes);
+            }
+            let mut ends: Vec<f64> = sigs.iter().map(|&i| &map.signals[i]).filter(|s| s.terminates_route || !s.routes.is_empty()).map(|s| s.distance).collect();
+            ends.sort_by(f64::total_cmp);
+            if !ends.is_empty() {
+                end_signals.insert(*seg, ends);
             }
             let mut signs: Vec<SignLimit> = sigs
                 .iter()
@@ -987,6 +999,7 @@ impl Traffic {
             log,
             block_signals,
             route_signals,
+            end_signals,
             signal_speeds,
             clearance,
             crossings,
@@ -1613,31 +1626,43 @@ impl Traffic {
         Some((arrived, current))
     }
 
-    /// Can the game lock the platform's route for a new train (_spawn_lockPlatformRoute): from
-    /// its place to the signal ahead, where the switches lead now? Without a signal in range
-    /// only its place counts (the game would not let it appear at all).
-    fn platform_route_free(&self, id: u16, pos: Pos, place: &[Piece], occupancy: &Occupancy) -> bool {
-        let mut ahead = Vec::new();
-        let (mut seg, mut s) = (pos.0, -pos.1);
-        while s < SPAWN_SIGNAL_RANGE {
-            let from = (-s).max(0.0);
-            let signals = self.block_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]);
-            if let Some(d) = signals.iter().copied().filter(|&d| d > from && s + d < SPAWN_SIGNAL_RANGE).reduce(f64::min) {
-                ahead.push(self.router.canonical_piece(seg, from, d));
-                ahead.extend_from_slice(place);
-                return !taken(&ahead, occupancy, id) && !self.held_by_others(&ahead, id, &[]) && self.lock_conflict(id, &ahead, &[]).is_none();
+    /// Can the game lock the platform's route for a new train (_spawn_lockPlatformRoute): from the
+    /// signal behind it (or its place, without one in range) to the next one ahead where a route
+    /// can end, where the switches lead now? Without one ahead it does not appear. On track
+    /// without routes only its place counts.
+    fn platform_route_free(&self, id: u16, pos: Pos, trail: &[SegId], length: f64, place: &[Piece], occupancy: &Occupancy) -> bool {
+        let mut pieces = place.to_vec();
+        if !self.is_independent(pos) {
+            let tail = self.router.tail_of(pos, trail, length);
+            let rear = tail.last().and_then(|&(seg, lo, _)| Some((self.router.reverse(seg)?, self.router.length(seg) - lo)));
+            pieces.extend(rear.and_then(|rear| self.way_to_end_signal(rear, SPAWN_BEHIND)).unwrap_or_default());
+            let Some(ahead) = self.way_to_end_signal(pos, SPAWN_AHEAD) else { return false };
+            pieces.extend(ahead);
+        }
+        !taken(&pieces, occupancy, id) && !self.held_by_others(&pieces, id, &[]) && self.lock_conflict(id, &pieces, &[]).is_none()
+    }
+
+    /// The track to the next signal where a route can end, where the switches lead now
+    /// (ControlCenter.findTerminatingSignal).
+    fn way_to_end_signal(&self, from: Pos, range: f64) -> Option<Vec<Piece>> {
+        let (mut seg, mut lo) = (from.0, (from.1 - SPAWN_SIGNAL_OVERRUN).max(0.0));
+        let mut left = range + from.1 - lo;
+        let mut pieces = Vec::new();
+        for _ in 0..SPAWN_SEGMENTS {
+            let ends = self.end_signals.get(&seg).map_or(&[][..], |v| v.as_slice());
+            if let Some(&d) = ends.iter().find(|&&d| d >= lo) {
+                pieces.push(self.router.canonical_piece(seg, lo, d));
+                return (d - lo <= left).then_some(pieces);
             }
             let length = self.router.length(seg);
-            if length > from {
-                ahead.push(self.router.canonical_piece(seg, from, length));
+            pieces.push(self.router.canonical_piece(seg, lo, length));
+            left -= length - lo;
+            if left < 0.0 {
+                return None;
             }
-            s += length;
-            match self.switches.next(seg) {
-                Some(next) => seg = next,
-                None => break,
-            }
+            (seg, lo) = (self.switches.next(seg)?, 0.0);
         }
-        !self.held_by_others(place, id, &[]) && self.lock_conflict(id, place, &[]).is_none()
+        None
     }
 
     /// Ok: spawned; Err(Some): keep waiting; Err(None): dropped.
@@ -1702,7 +1727,7 @@ impl Traffic {
                 .into_iter()
                 .map(|(s, lo, hi)| self.router.canonical_piece(s, lo, hi))
                 .collect();
-            if conflicts(&pieces, &occupancy, None).is_some() || !self.platform_route_free(train.id, pos, &pieces, &occupancy) {
+            if conflicts(&pieces, &occupancy, None).is_some() || !self.platform_route_free(train.id, pos, &trail, train.length, &pieces, &occupancy) {
                 continue;
             }
             train.front = pos;
@@ -3977,6 +4002,11 @@ impl Traffic {
         now >= train.depart_at - if may_leave_early { LEAVE_EARLY } else { 0.0 }
     }
 
+    /// Track without routes at this place (CCUtils.getOperationMode)?
+    fn is_independent(&self, pos: Pos) -> bool {
+        self.map.segments.get(&pos.0).is_some_and(|s| s.operation_mode(pos.1) == Some(INDEPENDENT))
+    }
+
     /// Does the next main signal within 250 m (where the switches lead now) let the train
     /// leave? The doors stay open until then. Not asked at the end of a trip. The server sets
     /// routes only up to the next stop, so a signal behind that one doesn't count.
@@ -3984,9 +4014,10 @@ impl Traffic {
         if train.stop_index + 1 >= train.n_real() || train.preclear_at.is_none() {
             return true;
         }
+        let range = if self.is_independent(train.front) { DEPARTURE_SIGNAL_RANGE_INDEPENDENT } else { DEPARTURE_SIGNAL_RANGE };
         let range = match &train.next_leg {
-            Some(_) => train.target.unwrap_or(f64::INFINITY).min(DEPARTURE_SIGNAL_RANGE),
-            None => DEPARTURE_SIGNAL_RANGE,
+            Some(_) => train.target.unwrap_or(f64::INFINITY).min(range),
+            None => range,
         };
         let (mut seg, mut s) = (train.front.0, -train.front.1);
         while s < range {
