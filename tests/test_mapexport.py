@@ -172,7 +172,8 @@ end
 
 local sigA = newMain(signal("Sig_A", "MainSignal", 1, 10, { canTerminateRoute = function() return true end }))
 local sigC = signal("Sig_C", "MainSignal", 2, 45, { canTerminateRoute = function() return true end })
-local sigD = signal("Sig_D", "MainSignal", 3, 70, { canTerminateRoute = function() return true end })
+local sigD = signal("Sig_D", "MainSignal", 3, 70, { canTerminateRoute = function() return true end,
+                                                 isRelevantForFilter = function(self, filter) return filter.shuntingMode or false end })
 local sigV = signal("Lf_1", "SpeedLimitSignal", 1, 50, { getSpeedLimit = function() return 40 end,
                                                         getSpeedLimitType = function() return 2 end,
                                                         immediateSpeedLimitIncrease = true, supersedesAllLimits = true })
@@ -332,6 +333,7 @@ def main():
     print("Route speed probe")
     rs = a.get("routeSpeeds") or {}
     rows = {r[0]: (r[1], r[2]) for r in rs.get("speeds") or []}
+    check([s["id"] for s in export_json["signals"] if s.get("forShunting")] == ["Sig_D"], "signals for shunting trains only")
     flags = {s["id"]: (s.get("limitImmediate"), s.get("limitSupersedes")) for s in export_json["signals"]}
     check(flags["Lf_1"] == (True, True) and flags["Sig_A"] == (None, None), f"how a sign's limit takes effect ({flags})")
     check(rs.get("free") == ["Hp1", 70], f"no route speed: Hp1 70 ({rs.get('free')})")

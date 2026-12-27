@@ -419,6 +419,11 @@ function MPX_MapExport:exportSignals(state)
 		if signal.canTerminateRoute ~= nil then
 			entry.terminatesRoute = try(state, "canTerminateRoute", signal.canTerminateRoute, signal) and true or false;
 		end;
+		-- one that counts for shunting trains only (MainSignal.isRelevantForFilter)
+		if signal.isRelevantForFilter ~= nil and not try(state, "isRelevantForFilter", signal.isRelevantForFilter, signal, { shuntingMode = false })
+				and try(state, "isRelevantForFilter", signal.isRelevantForFilter, signal, { shuntingMode = true }) then
+			entry.forShunting = true;
+		end;
 		local routes, onSightRoutes = {}, {};
 		for i, route in ipairs(signal.departingRoutes or {}) do
 			local onSight, speed = MPX_MapExport.isOnSight(route);

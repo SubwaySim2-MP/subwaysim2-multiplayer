@@ -2426,11 +2426,21 @@ impl Traffic {
         s.main && s.terminates_route
     }
 
+    /// Does a route section of the train end at the signal at route distance s? At one for shunting
+    /// only where the train shunts to the stop before it, others run past it (`match_route`).
+    fn ends_section_of(&self, train: &Train, s: f64, sig: usize) -> bool {
+        let shunts_there = || {
+            let stop = self.stop_before(train, s).filter(|&(_, at)| self.route_signals_between(train, at + 0.5, s - 0.5) == 0);
+            stop.is_some_and(|(key, _)| train.chain[key.trip].on_sight(key.real))
+        };
+        self.ends_section(sig) && (!self.map.signals[sig].shunting_sign || shunts_there())
+    }
+
     /// The ends of the route sections from route distance s on, at most `n`.
     fn section_ends(&self, train: &Train, s: f64, n: usize) -> Vec<f64> {
         let end = self.route_length(train);
         let mut ends: Vec<f64> =
-            self.signals_along(train, s + 0.5, end).into_iter().filter(|x| x.2 && self.ends_section(x.1)).map(|x| x.0).take(n).collect();
+            self.signals_along(train, s + 0.5, end).into_iter().filter(|x| x.2 && self.ends_section_of(train, x.0, x.1)).map(|x| x.0).take(n).collect();
         if ends.len() < n {
             ends.push(end);
         }
@@ -2466,7 +2476,7 @@ impl Traffic {
         let ends: Vec<f64> = match stops.len() {
             0 => return minutes(0.0, s),
             1 => vec![],
-            _ => self.signals_along(train, stops[0].0, s - 0.5).into_iter().filter(|x| x.2 && self.ends_section(x.1)).map(|x| x.0).collect(),
+            _ => self.signals_along(train, stops[0].0, s - 0.5).into_iter().filter(|x| x.2 && self.ends_section_of(train, x.0, x.1)).map(|x| x.0).collect(),
         };
         let (mut eta, mut from) = (0.0f64, 0.0);
         for (i, &(at, departure)) in stops.iter().enumerate() {
@@ -2575,9 +2585,12 @@ impl Traffic {
         })
     }
 
-    /// Main signals that end a section between the train and its route's signal at s_sig.
+    /// Main signals that can end a section between the train and its route's signal at s_sig; those
+    /// for shunting only while its trip shunts to the last stop planned (ControlCenterTrip.getCurrentFilter).
     fn blocks_in_front(&self, train: &Train, s_sig: f64, sig: usize) -> usize {
-        self.signals_along(train, 0.0, s_sig - 0.5).iter().filter(|x| x.2 && x.1 != sig && self.ends_section(x.1)).count()
+        let shunts = train.stop_points().last().is_some_and(|p| train.chain[p.key.trip].on_sight(p.key.real));
+        let counts = |i: usize| i != sig && self.ends_section(i) && (shunts || !self.map.signals[i].shunting_sign);
+        self.signals_along(train, 0.0, s_sig - 0.5).iter().filter(|x| x.2 && counts(x.1)).count()
     }
 
     /// The rules of one signal's route for the train (allowsClearanceForSection,
@@ -3911,13 +3924,14 @@ impl Traffic {
     /// the odo at which it leaves the next one.
     fn route_sections(&self, train: &Train) -> (usize, f64) {
         let last_stop = train.stop_points().last().map_or(0.0, |p| p.s);
-        let ends: Vec<f64> = self.signals_along(train, 0.0, last_stop).iter().filter(|x| x.2 && self.ends_section(x.1)).map(|x| x.0).collect();
+        let ends: Vec<f64> = self.signals_along(train, 0.0, last_stop).iter().filter(|x| x.2 && self.ends_section_of(train, x.0, x.1)).map(|x| x.0).collect();
         // the ends of sections under the train, in m behind its front; it reaches to its last bogie
         let length = train.length - END_TO_BOGIE;
         let mut under: Vec<f64> = Vec::new();
         let mut back = 0.0;
         for (seg, lo, hi) in self.router.tail_of(train.front, &train.trail, train.length) {
-            for &i in self.map.signals_by_segment.get(&seg).into_iter().flatten().filter(|&&i| self.ends_section(i)) {
+            let ends = |i: usize| self.ends_section(i) && !self.map.signals[i].shunting_sign;
+            for &i in self.map.signals_by_segment.get(&seg).into_iter().flatten().filter(|&&i| ends(i)) {
                 let d = self.map.signals[i].distance;
                 if lo < d && d < hi && back + hi - d < length {
                     under.push(back + hi - d);
@@ -4022,7 +4036,7 @@ impl Traffic {
         let exit = left.and_then(|stop| Some((stop, train.exit_departure(stop)?)));
         self.leave(train);
         train.exit = exit.filter(|_| train.state != State::Dwell).and_then(|(stop, departure)| {
-            let signal = self.signals_along(train, 0.0, f64::MAX).into_iter().find(|x| x.2 && self.ends_section(x.1))?;
+            let signal = self.signals_along(train, 0.0, f64::MAX).into_iter().find(|x| x.2 && self.ends_section_of(train, x.0, x.1))?;
             Some(Exit { stop, departure, signal_odo: train.odo + signal.0 })
         });
         if train.state != State::Dwell {
@@ -4475,7 +4489,7 @@ impl Traffic {
         }
         let along = self.signals_along(train, s_eoa - 0.5, to_stop);
         let name = |x: &(f64, usize, bool)| self.map.signals[x.1].name.as_deref();
-        let Some(signal) = along.iter().find(|x| x.2 && x.0 <= s_eoa + 0.5 && self.ends_section(x.1)).and_then(name) else { return };
+        let Some(signal) = along.iter().find(|x| x.2 && x.0 <= s_eoa + 0.5 && self.ends_section_of(train, x.0, x.1)).and_then(name) else { return };
         let on_it = |d: &Detour| along.iter().any(|x| name(x) == Some(d.via[0].as_str()));
         let detours: Vec<Detour> = self.data.detours.iter().filter(|d| d.signal == signal && d.wait_time <= waited && !on_it(d)).cloned().collect();
         for detour in detours {
@@ -5951,7 +5965,7 @@ mod tests {
                 let points = t.stop_points();
                 if points.len() > 2 {
                     let (before, last) = (points[points.len() - 2].s, points[points.len() - 1].s);
-                    let to_last = tr.signals_along(t, before + 0.01, last).iter().filter(|x| x.2 && tr.ends_section(x.1)).count();
+                    let to_last = tr.signals_along(t, before + 0.01, last).iter().filter(|x| x.2 && tr.ends_section_of(t, x.0, x.1)).count();
                     assert!(sections - to_last <= SECTIONS_AHEAD, "train {}: {sections} sections, {to_last} to the last stop", t.id);
                     seen[1] += 1;
                 }
@@ -5998,6 +6012,9 @@ mod tests {
         assert_eq!(tr.clearance.max_blocks_ahead, Some(3));
         let mut seen: HashSet<(u16, String, i64)> = HashSet::new();
         let mut ahead = [0; 3];
+        let signs: Vec<&str> = tr.map.signals.iter().filter(|s| s.shunting_sign).map(|s| s.id.split("_C_").next().unwrap()).collect();
+        assert_eq!(signs, ["BP_ShuntingStopSign"; 3]);
+        let mut past_sign = 0;
         for _ in 0..(15 * 60 * 2) {
             let before: HashMap<u16, f64> = tr.trains.values().map(|t| (t.id, t.odo)).collect();
             tr.clock.advance(0.5);
@@ -6010,10 +6027,13 @@ mod tests {
                     let n = tr.blocks_in_front(t, e.odo - t.odo, tr.map.signal_index[&e.signal]);
                     assert!(n < 3, "train {} {}: route set {n} blocks ahead ({:.0} m)", t.id, e.signal, e.odo - odo);
                     ahead[n] += 1;
+                    // the sign for shunting trains before Roedingsmarkt is no block for the others
+                    let sign = |x: &(f64, usize, bool)| x.2 && tr.map.signals[x.1].shunting_sign;
+                    past_sign += (n == 2 && tr.signals_along(t, 0.0, e.odo - t.odo).iter().any(sign)) as usize;
                 }
             }
         }
-        assert!(ahead[2] > 20, "{ahead:?}");
+        assert!(ahead[2] > 20 && past_sign > 5, "{ahead:?} {past_sign}");
         assert!(tr.stats.route_waits.get("maxBlocksAhead").is_some_and(|&n| n > 0), "{:?}", tr.stats.route_waits);
         assert!(berlin(7.0 * 60.0).is_none_or(|b| b.clearance.max_blocks_ahead.is_none()), "Berlin has an interlocking");
     }

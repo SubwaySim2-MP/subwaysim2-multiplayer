@@ -5,7 +5,7 @@
 //! twice, `reverse` links the two directions. Distances are metres from the segment start
 //! in its own direction, as in the game's RailwaySystem.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
@@ -173,6 +173,9 @@ pub struct Signal {
     /// SignalDataContainer: route speed (since 2026-12-17)
     pub signal_speed_limit: Option<f64>,
     pub shunting_only: bool,
+    /// a main signal that counts for shunting trains only (MainSignal.isRelevantForFilter), such as
+    /// Hamburg's stop sign for trains that turn
+    pub shunting_sign: bool,
     /// main signals: aspect name -> speed
     pub aspects: Option<Vec<(String, Option<f64>)>>,
     /// main signals: aspect name -> speed at which the AI passes it (speedLimitAI), where one has it
@@ -422,6 +425,7 @@ impl MapData {
                 routes,
                 signal_speed_limit: as_f64(obj_get(s, "signalSpeedLimit")),
                 shunting_only: truthy(obj_get(s, "shuntingOnly")),
+                shunting_sign: truthy(obj_get(s, "forShunting")),
                 aspects,
                 aspect_types,
                 auto_block: truthy(obj_get(s, "autoBlock")),
@@ -434,7 +438,16 @@ impl MapData {
                 supersedes_limits: truthy(obj_get(s, "limitSupersedes")),
             });
         }
-        let signal_index = signals.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        let signal_index: HashMap<String, usize> = signals.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        // exports before 2026-12-27 don't say which signals are for shunting: only shunting routes lead there
+        let targets = |shunting: bool| -> HashSet<usize> {
+            let routes = signals.iter().flat_map(|s| &s.routes).filter(|r| r.shunting == shunting);
+            routes.filter_map(|r| signal_index.get(r.target.as_ref()?).copied()).collect()
+        };
+        let (shunting, normal) = (targets(true), targets(false));
+        for i in shunting.difference(&normal) {
+            signals[*i].shunting_sign |= signals[*i].main;
+        }
         let mut stations = HashMap::new();
         for s in arr(obj_get(v, "stations")) {
             let Some(name) = as_str(obj_get(s, "nameShort")) else { continue };
