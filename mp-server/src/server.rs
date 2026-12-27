@@ -26,6 +26,8 @@
 //! game on the server's own PC gets through (its broadcast comes from one of this PC's
 //! addresses, not loopback); LAN players use the launcher.
 //!
+//! Moderation (see `moderation`): the console can kick and ban players.
+//!
 //! All state lives in one task: the socket tasks and the console send `Event`s to it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,6 +48,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::{MapCheck, Verdict};
+use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans};
 use crate::web;
 use crate::world::traffic::State;
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
@@ -68,7 +71,8 @@ pub const AUTH_LOCK: Duration = Duration::from_secs(60);
 /// browsers asking for the live map within this time get the same answer
 const LIVE_CACHE: Duration = Duration::from_millis(400);
 const STEP: Duration = Duration::from_millis(50);
-const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | quit";
+const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | \
+                    kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
 
 pub fn log(text: impl AsRef<str>) {
     let mut out = std::io::stdout().lock();
@@ -195,6 +199,7 @@ pub struct Server {
     ws_auth: HashMap<u64, WsAuth>,
     /// wrong passwords by address: (count, last)
     auth_failures: HashMap<IpAddr, (u32, Instant)>,
+    bans: Bans,
     /// UDP senders turned away (password; logged once each)
     udp_refused: HashSet<SocketAddr>,
     /// this PC's addresses (password: the only UDP senders let in), and when last read
@@ -228,6 +233,13 @@ impl Server {
                 Some(p) => format!("{} (WebSocket {id})", p.addr),
                 None => format!("WebSocket {id}"),
             },
+        }
+    }
+
+    fn ip_of(&self, addr: PeerAddr) -> Option<IpAddr> {
+        match addr {
+            PeerAddr::Udp(a) => Some(a.ip()),
+            PeerAddr::Ws(id) => self.ws.get(&id).map(|p| p.addr.ip()),
         }
     }
 
@@ -382,6 +394,9 @@ impl Server {
     }
 
     fn on_datagram(&mut self, addr: PeerAddr, datagram: &[u8]) {
+        if matches!(addr, PeerAddr::Ws(id) if !self.ws.contains_key(&id)) {
+            return; // the server has closed it, this was still on the way
+        }
         if !self.admitted(addr) {
             return;
         }
@@ -508,6 +523,11 @@ impl Server {
             s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
             log(format!("Rejected join from {}: {reason}", s.describe(addr)));
         };
+        let ip = self.ip_of(addr);
+        if let Some(reason) = ip.and_then(|ip| self.bans.check(ip)) {
+            reject(self, reason);
+            return;
+        }
         let protocol = data.int("version");
         if protocol != PROTOCOL_VERSION as i64 {
             reject(self, format!("Protocol version {protocol}, server has {PROTOCOL_VERSION}"));
@@ -705,6 +725,80 @@ impl Server {
         self.broadcast_reliable(msg::CHAT, &Data::new().with("fromId", 0).with("text", &text));
     }
 
+    // -- moderation ------------------------------------------------------------------------
+
+    /// Removes a player and tells why; its connection is closed.
+    fn kick(&mut self, addr: PeerAddr, reason: &str) {
+        let Some(nonce) = self.peers.get(&addr).map(|p| p.nonce) else { return };
+        // the player's channel goes with the player: not reliable, so three times
+        for _ in 0..3 {
+            self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", reason));
+        }
+        self.remove_peer(addr, &format!("removed: {reason}"), false);
+        if let PeerAddr::Ws(id) = addr {
+            self.ws.remove(&id); // closes once everything is written
+        }
+    }
+
+    /// The player with this id or name (case ignored), or why there is none.
+    fn find_player(&self, who: &str) -> Result<PeerAddr, String> {
+        if let Some(p) = who.parse::<u16>().ok().and_then(|id| self.peers.values().find(|p| p.id == id)) {
+            return Ok(p.addr);
+        }
+        let named: Vec<&Peer> = self.peers.values().filter(|p| p.name.to_lowercase() == who.to_lowercase()).collect();
+        match named[..] {
+            [p] => Ok(p.addr),
+            [] => Err(format!("No player '{who}': the id or the name, in quotes if it has spaces (see players)")),
+            _ => Err(format!("Several players are called '{who}': use the id (see players)")),
+        }
+    }
+
+    fn console_kick(&mut self, arg: &str) {
+        let (who, reason) = split_word(arg);
+        match self.find_player(who) {
+            Ok(addr) => {
+                let reason = if reason.is_empty() { String::new() } else { format!(": {}", sanitize(reason, MAX_CHAT_LENGTH)) };
+                self.kick(addr, &format!("You were removed from this server{reason}"));
+            }
+            Err(e) => log(e),
+        }
+    }
+
+    fn console_ban(&mut self, arg: &str) {
+        let (who, rest) = split_word(arg);
+        let (first, after) = split_word(rest);
+        let (duration, reason) = match parse_duration(first) {
+            Some(d) => (d, after),
+            None => (moderation::BAN_DEFAULT, rest),
+        };
+        let reason = sanitize(reason, MAX_CHAT_LENGTH);
+        let (ip, name) = match who.parse::<IpAddr>() {
+            Ok(ip) => (ip, "-".to_string()),
+            Err(_) => {
+                let addr = match self.find_player(who) {
+                    Ok(addr) => addr,
+                    Err(e) => return log(e),
+                };
+                let (Some(ip), Some(name)) = (self.ip_of(addr), self.peers.get(&addr).map(|p| p.name.clone())) else { return };
+                if is_local(ip) {
+                    return log(format!(
+                        "{name} comes from {ip}, the address of this network or of a proxy: a ban would keep out everybody behind it. \
+                         Use kick, or 'ban {ip}' if you mean all of them"
+                    ));
+                }
+                (ip, name)
+            }
+        };
+        self.bans.add(ip, duration, &name, &reason);
+        log(format!("Banned {} ({name}) for {}, until the server restarts at most", address_key(ip), describe_duration(duration)));
+        let text = self.bans.check(ip).unwrap_or_default();
+        let banned: Vec<PeerAddr> =
+            self.peer_addrs().into_iter().filter(|&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).collect();
+        for addr in banned {
+            self.kick(addr, &text);
+        }
+    }
+
     // -- tick ------------------------------------------------------------------------------
 
     fn tick(&mut self) {
@@ -831,6 +925,17 @@ impl Server {
                     log(format!("Weather now {}", weather_name(p)));
                 }
             },
+            "kick" if !arg.is_empty() => self.console_kick(arg),
+            "ban" if !arg.is_empty() => self.console_ban(arg),
+            "unban" if !arg.is_empty() => log(match arg.parse::<IpAddr>() {
+                Ok(ip) if self.bans.remove(ip) => format!("{} may join again", address_key(ip)),
+                Ok(ip) => format!("{ip} is not banned"),
+                Err(_) => "unban <address> (see bans)".to_string(),
+            }),
+            "bans" => {
+                let list = self.bans.list();
+                log(if list.is_empty() { "Nobody is banned".to_string() } else { list.join("\n") });
+            }
             "quit" | "exit" | "stop" => self.running = false,
             "" => {}
             _ => log(HELP),
@@ -1021,6 +1126,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         ws: HashMap::new(),
         ws_auth: HashMap::new(),
         auth_failures: HashMap::new(),
+        bans: Bans::default(),
         udp_refused: HashSet::new(),
         own_addresses: (HashSet::new(), None),
         peers: HashMap::new(),

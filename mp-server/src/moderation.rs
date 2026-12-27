@@ -1,0 +1,159 @@
+//! Against players who disturb others: bans. The server decides what to do with it.
+//!
+//! There are no accounts: a player is known by the address only. Bans live in memory, a
+//! restart of the server ends them.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
+/// How long a ban lasts when the console doesn't say.
+pub const BAN_DEFAULT: Duration = Duration::from_secs(24 * 3600);
+const BAN_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// What stands for one player in bans: the address, of IPv6 the network
+/// (a home gets a whole /64 and changes the address in it all the time).
+pub fn address_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+/// An address that says nothing about who it is: this PC, the LAN, or a proxy (docker's or a
+/// web server's) that all players may come through.
+pub fn is_local(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified(),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00 || (a.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// "30m", "2h", "7d"; None if it is no duration.
+pub fn parse_duration(text: &str) -> Option<Duration> {
+    let unit = match text.chars().last()? {
+        'm' => 60,
+        'h' => 3600,
+        'd' => 24 * 3600,
+        _ => return None,
+    };
+    let n: u64 = text[..text.len() - 1].parse().ok().filter(|&n| n > 0)?;
+    Some(Duration::from_secs(n.saturating_mul(unit)).min(BAN_MAX))
+}
+
+/// "45 min", "3 h", "2 days": rounded up, for a player who has to wait.
+pub fn describe_duration(d: Duration) -> String {
+    let minutes = d.as_secs().div_ceil(60).max(1);
+    match minutes {
+        0..=119 => format!("{minutes} min"),
+        120..=2879 => format!("{} h", minutes.div_ceil(60)),
+        _ => format!("{} days", minutes.div_ceil(24 * 60)),
+    }
+}
+
+/// The first word of a console line, or what is in quotes (names may have spaces), and the rest.
+pub fn split_word(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    if let Some((word, rest)) = text.strip_prefix('"').and_then(|t| t.split_once('"')) {
+        return (word, rest.trim());
+    }
+    text.split_once(char::is_whitespace).map_or((text, ""), |(word, rest)| (word, rest.trim()))
+}
+
+#[derive(Debug, Clone)]
+struct Ban {
+    until: Instant,
+    /// who it was meant for
+    name: String,
+    reason: String,
+}
+
+#[derive(Default)]
+pub struct Bans {
+    bans: HashMap<IpAddr, Ban>,
+}
+
+impl Bans {
+    pub fn add(&mut self, ip: IpAddr, duration: Duration, name: &str, reason: &str) {
+        let until = Instant::now() + duration.min(BAN_MAX);
+        self.bans.insert(address_key(ip), Ban { until, name: name.into(), reason: reason.into() });
+    }
+
+    pub fn remove(&mut self, ip: IpAddr) -> bool {
+        self.bans.remove(&address_key(ip)).is_some()
+    }
+
+    /// What a banned player is told, None: not banned.
+    pub fn check(&mut self, ip: IpAddr) -> Option<String> {
+        let now = Instant::now();
+        self.bans.retain(|_, b| b.until > now);
+        self.bans.get(&address_key(ip)).map(|b| {
+            let reason = if b.reason.is_empty() { String::new() } else { format!(": {}", b.reason) };
+            format!("You are banned from this server for another {}{reason}", describe_duration(b.until - now))
+        })
+    }
+
+    pub fn list(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        self.bans.retain(|_, b| b.until > now);
+        let mut lines: Vec<String> = self
+            .bans
+            .iter()
+            .map(|(ip, b)| format!("  {ip}  {}  another {}  {}", b.name, describe_duration(b.until - now), b.reason).trim_end().to_string())
+            .collect();
+        lines.sort();
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(address_key(ip("::ffff:203.0.113.7")), ip("203.0.113.7"));
+        assert_eq!(address_key(ip("2001:db8:1:2:aaaa::1")), address_key(ip("2001:db8:1:2:bbbb::9")));
+        assert_ne!(address_key(ip("2001:db8:1:2::1")), address_key(ip("2001:db8:1:3::1")));
+        for local in ["127.0.0.1", "192.168.1.5", "172.18.0.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"] {
+            assert!(is_local(ip(local)), "{local}");
+        }
+        assert!(!is_local(ip("203.0.113.7")) && !is_local(ip("2001:db8::1")));
+    }
+
+    #[test]
+    fn console_words() {
+        assert_eq!(split_word("3 2h too loud"), ("3", "2h too loud"));
+        assert_eq!(split_word("\"Carl C\"  7d"), ("Carl C", "7d"));
+        assert_eq!(split_word("Anna"), ("Anna", ""));
+        assert_eq!(split_word("\"open"), ("\"open", ""));
+        assert_eq!(parse_duration("30m"), Some(Duration::from_secs(1800)));
+        assert_eq!(parse_duration("7d"), Some(Duration::from_secs(7 * 86400)));
+        assert_eq!(parse_duration("99999999999999999d"), Some(BAN_MAX));
+        for bad in ["", "0m", "m", "5", "-1h", "über", "2ü"] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+        assert_eq!(describe_duration(Duration::from_secs(61)), "2 min");
+        assert_eq!(describe_duration(Duration::from_secs(24 * 3600 - 1)), "24 h");
+        assert_eq!(describe_duration(Duration::from_secs(7 * 86400)), "7 days");
+    }
+
+    #[test]
+    fn bans_by_address() {
+        let mut b = Bans::default();
+        b.add(ip("203.0.113.7"), Duration::from_secs(3600), "Carl", "blocks the line");
+        assert_eq!(b.check(ip("::ffff:203.0.113.7")).as_deref(), Some("You are banned from this server for another 60 min: blocks the line"));
+        assert!(b.check(ip("203.0.113.8")).is_none());
+        assert!(b.list().len() == 1 && b.list()[0].contains("Carl"));
+        assert!(b.remove(ip("203.0.113.7")) && !b.remove(ip("203.0.113.7")));
+        b.add(ip("203.0.113.9"), Duration::ZERO, "Dora", "");
+        assert!(b.check(ip("203.0.113.9")).is_none() && b.list().is_empty(), "over");
+    }
+}

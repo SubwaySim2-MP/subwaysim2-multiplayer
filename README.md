@@ -77,7 +77,14 @@ default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD
 `--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`, `--web-map`,
 `--map-file`, `--data-file`.
 Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
-`timescale <x>`, `weather <preset>`, `quit`. Ctrl+C (or SIGTERM) stops it.
+`timescale <x>`, `weather <preset>`, `kick <player> [reason]`,
+`ban <player or address> [30m, 2h, 7d] [reason]`, `unban <address>`, `bans`, `quit`.
+Ctrl+C (or SIGTERM) stops it.
+
+A player is named by the id (see `players`) or the name, in quotes if it has spaces. A ban
+is for the address (of IPv6 the /64 network), 24 hours if you name no time, on this server
+only and until it restarts. Players who come through a proxy all have its address: the
+server then refuses to ban a player, `kick` still works.
 
 ### Config file
 

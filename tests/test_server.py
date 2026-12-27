@@ -210,6 +210,31 @@ def password_checks():
                               "--relay-port", "47901"], capture_output=True, text=True, timeout=30,
                              env={**os.environ, "MP_GAME_DIR": tmp, "MP_PASSWORD": ""})
         check("needs a password" in out.stdout, "launcher without a password stops before starting anything")
+
+        print("== console: kick and ban")
+        server.command('kick nobody')
+        check(H.wait(3, lambda: server.has("No player 'nobody'"), [c3, c4]), "unknown player")
+        server.command('kick "right" blocks the line')      # the name, case ignored
+        check(H.run([c3, c4], 5, lambda: c3.ev("MP_Session.role") is None), "kicked player is out")
+        check(c3.ev("MP_Session.lastStopReason") == "You were removed from this server: blocks the line", "and told why")
+        check(H.wait(5, lambda: r3.has("session closed"), [c3, c4]) and c4.ev("MP_Session.state") == "connected",
+              "its connection is closed, the other player stays")
+        c3.ex("MP_Session:join()")
+        check(H.run([c3, c4], 10, lambda: c3.ev("MP_Session.state") == "connected"), "may join again after a kick")
+        server.command("ban Right 2h spam")
+        check(H.wait(3, lambda: server.has("the address of this network or of a proxy"), [c3, c4])
+              and c3.ev("MP_Session.state") == "connected", "no ban of a player with a local address")
+        server.command("ban 127.0.0.1 2h spam")
+        check(H.run([c3, c4], 5, lambda: c3.ev("MP_Session.role") is None), "banned address is out")
+        c3.ex("MP_Session:join()")
+        H.run([c3, c4], 10, lambda: c3.ev("MP_Session.role") is None)
+        reason = c3.ev("MP_Session.lastStopReason") or ""
+        check("You are banned from this server for another 2 h: spam" in reason, f"and can't come back ({reason})")
+        server.command("bans")
+        server.command("unban 127.0.0.1")
+        check(H.wait(3, lambda: server.has("127.0.0.1 may join again"), [c3, c4]) and server.has("another 2 h  spam"), "bans, unban")
+        c3.ex("MP_Session:join()")
+        check(H.run([c3, c4], 10, lambda: c3.ev("MP_Session.state") == "connected"), "joined again")
         for c in (c3, c4):
             c.ex("MP_Session:stop('test')")
     finally:
