@@ -32,7 +32,7 @@ async fn connection_stays_open_while_the_map_loads() {
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let (_stop, stopped) = watch::channel(false);
     let cfg = RelayConfig { server: url, port: 0, bind: "127.0.0.1".into(), local_only: true, password: None };
-    tokio::spawn(run(cfg, events_tx, stopped));
+    tokio::spawn(run(cfg, events_tx, None, stopped));
     let Some(RelayEvent::Listening(relay)) = events.recv().await else { panic!("relay not up") };
 
     let game = UdpSocket::bind("127.0.0.1:0").await.unwrap();

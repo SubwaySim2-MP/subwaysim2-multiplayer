@@ -62,7 +62,8 @@ def launcher_checks(server, a):
     game_dir = tempfile.mkdtemp(prefix="mp_launcher_test_")
     mods = os.path.join(game_dir, "Mods")
     os.makedirs(mods)
-    env = dict(os.environ, MP_GAME_DIR=game_dir)
+    # the "game" the launcher looks for is this Python with its clients
+    env = dict(os.environ, MP_GAME_DIR=game_dir, MP_GAME_PROCESS=os.path.basename(sys.executable))
     out = subprocess.run([H.binary("mp-launcher"), "play", f"ws://127.0.0.1:{WS_PORT}", "--name", "Carl", "--no-game",
                           "--relay-port", str(LAUNCH_RELAY_PORT)], capture_output=True, text=True, timeout=30, env=env)
     check(out.returncode != 0 and "the mod is not installed" in out.stdout and not os.listdir(mods),
@@ -106,6 +107,17 @@ def launcher_checks(server, a):
         c2.ex("MP_Session.LAUNCH_CHECK_INTERVAL = 0.2")
         H.run([a, c2], 2)
         check(c2.ev("MP_Session.role") is None, "the same launch is not joined again")
+
+        if os.name == "nt":
+            print("== the game's broadcast doesn't reach the relay: the launcher has it called")
+            check(not launcher.has("answered a direct call"), "no calls needed so far")
+            lost = H.Client("Dora", LAUNCH_RELAY_PORT)
+            lost.native.broadcast_lost = True
+            lost.ex("MP_Session:join()")
+            check(H.run([a, lost], 12, lambda: lost.ev("MP_Session.state") == "connected"), "joined without a broadcast")
+            check(launcher.has("answered a direct call"), "launcher reports it")
+            check(a.ev("MP_Session.state") == "connected", "calls don't disturb a connected game")
+            lost.ex('MP_Session:stop("test")')
 
         launcher.command("stop")
         check(H.wait(10, lambda: launcher.has("[stopped]")), "launcher stopped")

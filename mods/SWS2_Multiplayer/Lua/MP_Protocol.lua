@@ -23,7 +23,7 @@
 MP_Protocol = MP_Protocol or {};
 
 MP_Msg = {
-	DISCOVER		= 1,	-- client -> broadcast
+	DISCOVER		= 1,	-- client -> broadcast; relay -> client: a call, answered with the client's own
 	SERVER_INFO		= 2,	-- server -> client
 	JOIN_REQUEST	= 3,	-- client -> server, repeated until answered
 	JOIN_ACCEPT		= 4,	-- server -> client

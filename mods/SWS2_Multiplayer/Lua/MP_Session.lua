@@ -11,6 +11,9 @@
 -- a few seconds; the server (same PC or LAN) answers to the game's address, the client
 -- joins the first server that answered. JOIN_REQUEST is repeated until it is answered;
 -- a new nonce starts a new session (reliable channel from 0) on both sides.
+-- The broadcast may not even reach the relay on the same PC (Windows sends it through one
+-- network adapter: a VPN's, or an inactive one). The relay then calls the game's socket with
+-- a DISCOVER of its own, and the client answers it with its DISCOVER, without a broadcast.
 --
 --
 -- Author:	divadsn
@@ -165,6 +168,7 @@ function MP_Session:join()
 	self.role			= "client";
 	self.state			= "scanning";
 	self.foundServers	= {};		-- connection -> SERVER_INFO data
+	self.calledBy		= {};		-- connection -> true: relays that called, see onMessage
 	self.scanNonce		= makeNonce();
 	self.scanEnd		= MP_Net.now() + MP_Config.DISCOVERY_DURATION;
 	self.discoveryTimer	= 0;
@@ -217,6 +221,17 @@ function MP_Session:onMessage(connection, msgType, data)
 			self.foundServers[connection] = data;
 			MP_Session.notify("Found server '%s' (%d/%d players, map %s, protocol %d).",
 				data.serverName, data.players, data.maxPlayers, data.mapName ~= "" and data.mapName or "-", data.version);
+		end;
+
+	elseif msgType == MP_Msg.DISCOVER then
+		-- a relay on this PC calls: the broadcast didn't get to it, or its answer not here
+		if self.state == "scanning" and next(self.foundServers) == nil then
+			if not self.calledBy[connection] then
+				self.calledBy[connection] = true;
+				self.scanEnd = MP_Net.now() + MP_Config.DISCOVERY_DURATION;		-- time for the server's answer
+				MP_Net.log("Called by the relay (%s), searching through it.", tostring(connection));
+			end;
+			MP_Net:send(connection, MP_Msg.DISCOVER, { nonce = self.scanNonce, version = MP_Config.PROTOCOL_VERSION });
 		end;
 
 	elseif msgType == MP_Msg.JOIN_ACCEPT then

@@ -152,7 +152,9 @@ game's main menu. The mod only reacts to that key in developer mode: create
 mp-relay --server ws://my-server.example.org:47820 [--password <password>]
 ```
 
-The relay holds UDP port 47820 on the player's PC, so the game finds it. The players need
+The relay holds UDP port 47820 on the player's PC, so the game finds it. The game can only search
+with a broadcast, which a VPN or an inactive network adapter may swallow. On Windows the launcher then finds
+the game itself and has its relay call it over 127.0.0.1; the plain relay only waits for the broadcast. The players need
 no open ports. For TLS, put a reverse proxy (Caddy, nginx) in front of the WebSocket port
 and use `wss://`.
 

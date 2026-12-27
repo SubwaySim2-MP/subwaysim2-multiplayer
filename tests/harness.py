@@ -119,6 +119,7 @@ class NativeNetwork:
         self.name = name
         self.sock = None
         self.target_port = None
+        self.broadcast_lost = False       # as with a VPN or an inactive network adapter in first place
         self.writer, self.has_header = Writer(), False
         self.reader = None
         self.conns, self.addrs = {}, {}   # conn id -> addr, addr -> conn id
@@ -172,7 +173,9 @@ class NativeNetwork:
         self._sendto(self._take(), self.conns[conn])
 
     def send_broadcast(self, _):
-        self._sendto(self._take(), ("255.255.255.255", self.target_port))
+        data = self._take()
+        if not self.broadcast_lost:
+            self._sendto(data, ("255.255.255.255", self.target_port))
 
     def read(self, kind):
         return getattr(self.reader, self.KINDS[kind])()

@@ -5,7 +5,8 @@
 //! `My Games/SubwaySim 2/MP_Launch.lua` every 2 s. With `mode = "join"` and a launch id it
 //! has not joined yet, it broadcasts DISCOVER to the launch file's port: the launcher's
 //! relay, which only answers this PC's game (LAN servers are on 47820, so they don't
-//! answer). Everything else is the normal join through the relay.
+//! answer). If the broadcast doesn't get there, the launcher has its relay call the game (games.rs).
+//! Everything else is the normal join through the relay.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,13 +21,14 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::games;
+
 /// UDP port of the launcher's relay (the game broadcasts there; LAN servers use 47820)
 pub const RELAY_PORT: u16 = 47830;
 pub const SERVER_PORT: u16 = 47820;
 /// The mod's name: its pak's, and that of its folder in `My Games/SubwaySim 2/Mods`.
 pub const MOD_NAME: &str = "SWS2_Multiplayer";
 pub const STEAM_APP_ID: u32 = 2707070;
-pub const GAME_PROCESSES: &[&str] = &["SubwaySim2-Win64-Shipping.exe", "SubwaySim2.exe"];
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `Documents/My Games/SubwaySim 2` (MP_GAME_DIR overrides it, for tests).
@@ -274,7 +276,7 @@ pub fn game_running() -> bool {
         let out = hidden(&mut std::process::Command::new("tasklist")).args(["/NH", "/FO", "CSV"]).output();
         if let Ok(out) = out {
             let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return GAME_PROCESSES.iter().any(|p| text.contains(&format!("\"{}\"", p.to_ascii_lowercase())));
+            return games::GAME_PROCESSES.iter().any(|p| text.contains(&format!("\"{}\"", p.to_ascii_lowercase())));
         }
         false
     }
@@ -383,7 +385,8 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         password,
     };
     let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<RelayEvent>();
-    let mut relay = tokio::spawn(mp_relay::run(cfg, relay_tx, stop.clone()));
+    let (call_tx, call_rx) = mpsc::unbounded_channel::<SocketAddr>();
+    let mut relay = tokio::spawn(mp_relay::run(cfg, relay_tx, Some(call_rx), stop.clone()));
     // up when it listens; an error ends the task first
     tokio::select! {
         ev = relay_rx.recv() => {
@@ -414,12 +417,38 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
     say(Report::Ready);
     say(Report::Step("Waiting for the game".into()));
 
+    // the game's search may not reach the relay: look for its sockets and have them called
+    let (open_tx, mut open_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+    tokio::spawn(async move {
+        loop {
+            let open = tokio::task::spawn_blocking(|| games::udp_sockets(&games::game_processes())).await;
+            if open_tx.send(open.unwrap_or_default()).is_err() {
+                return; // not playing any more
+            }
+            tokio::time::sleep(games::CALL_INTERVAL).await;
+        }
+    });
+    let mut caller = games::Caller::default();
+
     let result = loop {
         tokio::select! {
             ev = relay_rx.recv() => match ev {
-                Some(ev) => say(Report::Relay(ev)),
+                Some(ev) => {
+                    let called = caller.on_event(&ev);
+                    say(Report::Relay(ev));
+                    if called {
+                        say(Report::Log(
+                            "The game's search did not get here (a VPN or an inactive network adapter?), but it answered a direct call.".into(),
+                        ));
+                    }
+                }
                 None => break Ok(()),
             },
+            Some(open) = open_rx.recv() => {
+                for game in caller.due(open, Instant::now()) {
+                    let _ = call_tx.send(game);
+                }
+            }
             r = &mut relay => break match r {
                 Ok(r) => r,
                 Err(e) => Err(e.to_string()),

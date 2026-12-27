@@ -15,6 +15,7 @@
 
 mod app;
 mod core;
+mod games;
 
 use std::io::Write as _;
 use std::process::ExitCode;

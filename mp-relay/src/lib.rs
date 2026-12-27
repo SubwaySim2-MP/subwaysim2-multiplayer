@@ -12,6 +12,10 @@
 //! datagrams wait in a queue. The protocol (join, reliable channel, ...) is end to end
 //! between game and server; the relay knows nothing about it.
 //!
+//! The broadcast may not arrive, not even on the same PC. Who knows the game's address (the
+//! launcher) can have the relay call it: it sends the game a DISCOVER from its port, and a mod
+//! that has found no server yet answers with its own, as if the relay had heard the broadcast.
+//!
 //! `local_only`: only datagrams from this PC are relayed (the game's broadcast also
 //! reaches other PCs on the LAN, which may run a relay of their own).
 //!
@@ -25,9 +29,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use mp_proto::{unframe, HEADER};
+use mp_proto::{encode, msg, unframe, Data, HEADER, PROTOCOL_VERSION};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -223,8 +227,25 @@ async fn session(
     close(format!("{why}; {up} datagrams to the server, {down} back"));
 }
 
-/// Run until `stop` turns true. Errors only when the UDP port cannot be opened.
-pub async fn run(cfg: RelayConfig, events: UnboundedSender<RelayEvent>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+/// The next address to call; waits forever without a caller.
+async fn next_call(calls: &mut Option<UnboundedReceiver<SocketAddr>>) -> SocketAddr {
+    if let Some(rx) = calls {
+        if let Some(game) = rx.recv().await {
+            return game;
+        }
+    }
+    *calls = None;
+    std::future::pending().await
+}
+
+/// Run until `stop` turns true. `calls`: addresses of games to call, see above. Errors only
+/// when the UDP port cannot be opened.
+pub async fn run(
+    cfg: RelayConfig,
+    events: UnboundedSender<RelayEvent>,
+    mut calls: Option<UnboundedReceiver<SocketAddr>>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), String> {
     let url = server_url(&cfg.server);
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let udp = UdpSocket::bind(&addr).await.map_err(|e| {
@@ -254,6 +275,8 @@ pub async fn run(cfg: RelayConfig, events: UnboundedSender<RelayEvent>, mut stop
         })
     };
 
+    let call = encode(msg::DISCOVER, &Data::new().with("nonce", 0).with("version", PROTOCOL_VERSION), None)
+        .map_err(|e| e.to_string())?;
     let mut local = local_addresses();
     let mut local_checked = Instant::now();
     let mut ignored: HashSet<SocketAddr> = HashSet::new();
@@ -266,6 +289,9 @@ pub async fn run(cfg: RelayConfig, events: UnboundedSender<RelayEvent>, mut stop
                 if *stop.borrow() {
                     break;
                 }
+            }
+            game = next_call(&mut calls) => {
+                let _ = udp.send_to(&call, game).await;
             }
             ev = ev_rx.recv() => match ev {
                 Some(Ev::FromGame(from, d)) => {

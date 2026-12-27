@@ -62,7 +62,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         let _ = tokio::signal::ctrl_c().await;
         let _ = stop_tx.send(true);
     });
-    run(cfg, ev_tx, stop_rx).await?;
+    run(cfg, ev_tx, None, stop_rx).await?;
     log("Relay stopped.");
     Ok(())
 }
