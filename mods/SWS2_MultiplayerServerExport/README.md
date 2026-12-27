@@ -31,7 +31,8 @@ of a Sandbox game do; `mp-compare` (see the repository's README) compares it wit
 It writes `MP_Record_<map>_<date>_<time>_<part>.lua` to `Documents/My Games/SubwaySim 2/`, a
 new part every five minutes of the game's time. Trains far from the camera run without
 bodies; the game simplifies them, so `mp-compare` lists their driving times separately. A
-ride along as a passenger, or a walk along the platforms, gives more of the full ones.
+ride along as a passenger, or a walk along the platforms, gives more of the full ones. Mods
+that change the AI traffic show up as differences: best record without them.
 
 ## License
 

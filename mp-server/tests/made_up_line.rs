@@ -1,7 +1,8 @@
 //! Rules of the game's Lua that no map uses today, on a made-up line of three stations: what
 //! signs do to a train's limits (temporary ones, raising at the first bogie, ending every other
 //! limit), waiting time and approval before the route out of a stop, routes into a track with a
-//! train on it, and destinations an interlocking route is not for.
+//! train on it, and destinations an interlocking route is not for. Also how trains brake, two
+//! signs at one place, and switches on track without routes.
 //!
 //!   A (aim at 300, signal A1 at 310)   segments 1 (400 m), 2 (1000 m)
 //!   B (aim at 500, signal B1 at 510)   segment 3 (1000 m)
@@ -51,11 +52,13 @@ struct Line {
     limits: Value,
     trips: Vec<Value>,
     routes: Value,
+    /// no signals, but switches on both ends of a segment 5 beside segment 3, set like this
+    switches: Option<Value>,
 }
 
 impl Line {
     fn new(trips: Vec<Value>) -> Line {
-        Line { signs: vec![], limits: json!({ "start": 70 }), trips, routes: json!([]) }
+        Line { signs: vec![], limits: json!({ "start": 70 }), trips, routes: json!([]), switches: None }
     }
 
     fn data(&self) -> GameData {
@@ -82,8 +85,20 @@ impl Line {
             vec![signal("A1", 1, 310.0, Some(("B1", [1, 3]))), signal("B1", 3, 510.0, Some(("C1", [3, 4]))), signal("C1", 4, 510.0, None)];
         signals[0]["routes"][0]["segments"] = json!([1, 2, 3]);
         signals.extend(self.signs.iter().cloned());
+        if self.switches.is_some() {
+            signals.clear();
+            for s in &mut segments {
+                s["channels"]["OperationMode"] = json!({ "start": 2 });
+            }
+            segments[2]["next"] = json!([3, 5]);
+            segments[5]["next"] = json!([12, 15]);
+            for (id, next) in [(5, vec![]), (15, vec![])] as [(i64, Vec<i64>); 2] {
+                segments.push(json!({ "id": id, "length": 1000.0, "reverse": 20 - id, "next": next, "channels": { "OperationMode": { "start": 2 } } }));
+            }
+        }
         let platform = |segment: i64, aim: f64| json!([{ "number": 1, "segments": [segment], "aimSegments": [segment], "aimDistances": [aim] }]);
         let map = json!({ "format": "SWS2_Multiplayer.map", "version": 1, "mapName": "Line", "segments": segments, "signals": signals,
+            "switchStates": self.switches.clone().unwrap_or(json!({})),
             "stations": [{ "nameShort": "A", "platforms": platform(1, 300.0) }, { "nameShort": "B", "platforms": platform(3, 500.0) },
                          { "nameShort": "C", "platforms": platform(4, 500.0) }] });
         let map = MapData::from_value(&map, "test".into()).unwrap();
@@ -164,6 +179,86 @@ fn temporary_signs_are_kept_apart() {
         }
     });
     assert!(seen.iter().all(|&n| n > 5), "{seen:?}");
+}
+
+/// Where one limit ends at once and another one starts at the same place, the new one stays, however the
+/// map lists them (Berlin, after Schlesisches Tor).
+#[test]
+fn a_limit_that_starts_where_another_ends_stays() {
+    for turned in [false, true] {
+        let mut line = Line::new(a_to_b());
+        line.signs = vec![sign("a", 200.0, 30.0, 2, json!({})), sign("b", 500.0, 999.0, 2, json!({ "limitImmediate": true })), sign("c", 500.0, 50.0, 2, json!({}))];
+        if turned {
+            line.signs.swap(1, 2);
+        }
+        let mut seen = 0;
+        run(&line, |_, t| {
+            if past(t, 500.0) > TRAIN {
+                assert_eq!(kmh(t.sign_limit), Some(50.0));
+                seen += 1;
+            }
+        });
+        assert!(seen > 5);
+    }
+}
+
+/// Trains brake with 0.8 m/s² right to the stop, however long the server's steps are
+/// (TrainAIController.deceleration).
+#[test]
+fn trains_brake_as_in_the_game() {
+    for dt in [0.1, 0.2, 0.5] {
+        let line = Line::new(a_to_b());
+        let mut tr = line.traffic();
+        let id = start(&mut tr, 1);
+        let mut braking = Vec::new();
+        while tr.trains[&id].stop_index == 0 || tr.trains[&id].state != State::Dwell {
+            tr.clock.advance(dt);
+            tr.update(dt);
+            let t = &tr.trains[&id];
+            if let Some(rest) = t.target.filter(|&s| t.stop_index == 1 && (3.0..100.0).contains(&s)) {
+                braking.push(t.speed * t.speed / 2.0 / rest);
+            }
+        }
+        assert!(braking.len() > 10);
+        assert!(braking.iter().all(|a| (0.79..0.81).contains(a)), "steps of {dt} s: {braking:.2?}");
+    }
+}
+
+/// On track without routes a train sets the switches itself: it stops 5 m before one that is set
+/// wrong, or 25 m before where only the way back is, sets it after 3 s and goes on 5 s later
+/// (TrainAIController._driveToLocation). The next train finds it set.
+#[test]
+fn trains_set_the_switches_on_track_without_routes() {
+    // segment 5 branches off behind segment 2, or joins in front of segment 3; the export names a
+    // switch by the way back over it
+    for (state, before) in [(json!({ "12": 5 }), Some(5.0)), (json!({ "3": 15 }), Some(25.0)), (json!({}), None)] {
+        let mut line = Line::new(vec![trip(0.0, vec![stop("A", 0.0, json!({})), stop("B", 5.0, json!({}))]), trip(20.0, vec![stop("A", 0.0, json!({})), stop("B", 5.0, json!({}))])]);
+        line.switches = Some(state.clone());
+        let mut tr = line.traffic();
+        for (trip, stops_at) in [(1, before), (2, None)] {
+            while trip == 2 && tr.clock.minutes < 1440.0 + START + 17.0 {
+                tr.clock.advance(DT);
+            }
+            let id = start(&mut tr, trip);
+            let (mut stood, mut at) = (0.0, None);
+            while tr.trains[&id].stop_index == 0 || tr.trains[&id].state != State::Dwell {
+                step(&mut tr);
+                let t = &tr.trains[&id];
+                if t.state == State::Running && t.speed < 0.01 && t.front.0 == 2 {
+                    stood += DT;
+                    at = Some(1000.0 - t.front.1);
+                }
+            }
+            match (at, stops_at) {
+                (Some(at), Some(before)) => {
+                    assert!((at - before - 0.5_f64).abs() < 0.1, "{state}: stands {at:.1} m before the switch");
+                    assert!((7.5..9.0).contains(&stood), "{state}: stands {stood:.1} s");
+                }
+                (at, before) => assert_eq!(at, before, "{state}, trip {trip}"),
+            }
+            tr.trains.clear();
+        }
+    }
 }
 
 /// A higher limit counts from the last bogie on, or from the first one where the sign says so

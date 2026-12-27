@@ -140,7 +140,8 @@ impl Recorder {
                 }
             }
         }
-        seen.shown.retain(|x| x.1 > train.odo - 50.0);
+        let still_set = |x: &(String, f64, String, f64)| train.signal_routes.iter().any(|e| e.signal == x.0 && (x.1 - e.odo).abs() < 1.0);
+        seen.shown.retain(|x| x.1 > train.odo - 50.0 || still_set(x));
     }
 }
 

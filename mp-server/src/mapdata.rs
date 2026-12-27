@@ -76,6 +76,11 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// CCT_OperationMode: 1 with routes, 2 without; nothing or 0 counts as 1.
+    pub fn operation_mode(&self, distance: f64) -> Option<f64> {
+        self.channels.get("OperationMode").and_then(|c| c.at(distance))
+    }
+
     pub fn is_switch(&self) -> bool {
         self.next.len() > 1
     }

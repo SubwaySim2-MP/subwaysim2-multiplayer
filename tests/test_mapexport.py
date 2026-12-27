@@ -215,6 +215,26 @@ g_scenario = {
     end },
 } } }
 
+-- a day's trips: the control center's list as the game fills it, one template after the other
+function planOneDay()
+  local real = { MPX_GameData.registered, MPX_GameData.validate, MPX_GameData.generateDays }
+  local at = function(day) return os.time({ year = 2026, month = 12, day = day, hour = 0, min = 0, sec = 0 }) end
+  local function trip(id, day, departure)
+    return { id = id, departureTime = departure, getDate = function() return at(day) end }
+  end
+  local list = { trip("S3 old", 25, 1), trip("S3 a", 26, 430), trip("S3 b", 26, 440), trip("S9 a", 26, 420), trip("S9 b", 26, 430), trip("S3 new", 27, 1) }
+  list[2].sourceTimetable, list[3].followupTimetable = list[1], list[6]
+  MPX_GameData.registered = function() return { timetables = list } end
+  MPX_GameData.validate = function() return {} end
+  MPX_GameData.generateDays = function() end
+  local ok, out = pcall(MPX_GameData.planDay, { new = function() end }, at(26), at(26))
+  MPX_GameData.registered, MPX_GameData.validate, MPX_GameData.generateDays = unpack(real)
+  if not ok then return out end
+  local ids = {}
+  for i, tt in ipairs(out) do ids[i] = tt.id end
+  return table.concat(ids, ",")
+end
+
 -- the timetable part needs the real game: a stand-in
 function stubGameData()
   MPX_GameData.run = function(self, state)
@@ -243,6 +263,9 @@ def main():
         with open(os.path.join(EXPORT_LUA, name), encoding="utf-8") as f:
             lua.execute(f.read())
     g = lua.globals()
+    print("Day plan")
+    plan = g.planOneDay()
+    check(plan == "S3 a,S3 b,S9 a,S9 b", f"a day's trips in the order of the game's list ({plan})")
     g.stubGameData()
     export = g.MPX_MapExport
     job = g.MPX_Job

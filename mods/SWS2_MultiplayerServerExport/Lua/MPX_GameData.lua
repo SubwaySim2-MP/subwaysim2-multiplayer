@@ -575,10 +575,11 @@ end;
 
 --- The trips of one day: the timetables registered for `regDate`, generated and
 --- dispatched for the day of `planDate` (same weekday). A train that runs on over
---- midnight keeps its link to that trip, but not the days beyond. Sorted by departure; trips
---- leaving the same minute in a fixed order (the game's unique id, then the line), so
---- every export of the same game lists them alike. Returns the trips and the
---- timetables the game would refuse ({ [timetable] = reason }).
+--- midnight keeps its link to that trip, but not the days beyond. In the order of the
+--- game's list (the map's templates one after the other): of the trips that are due at the
+--- same time, its dispatcher sends the one first that it comes to first there
+--- (ControlCenter.dispatchTrainsAsync). Returns the trips and the timetables the game would
+--- refuse ({ [timetable] = reason }).
 function MPX_GameData.planDay(mapClass, regDate, planDate)
 	local map = mapClass:new();
 	local cc = MPX_GameData.registered(map, regDate);
@@ -586,10 +587,11 @@ function MPX_GameData.planDay(mapClass, regDate, planDate)
 	local t = midnight(planDate);
 	local date = os.date("*t", t);
 	MPX_GameData.generateDays(cc, date.year, date.month, date.day);
-	local out = {};
-	for _, tt in pairs(cc.timetables) do
+	local out, places = {}, {};
+	for place, tt in pairs(cc.timetables) do
 		if tt:getDate() == t then
 			table.insert(out, tt);
+			places[tt] = place;
 		else
 			if tt.sourceTimetable ~= nil and tt.sourceTimetable:getDate() ~= t then
 				tt.sourceTimetable = nil;
@@ -599,17 +601,7 @@ function MPX_GameData.planDay(mapClass, regDate, planDate)
 			end;
 		end;
 	end;
-	local keys = {};
-	for _, tt in ipairs(out) do
-		local ok, id = pcall(tt.getLatestUniqueId, tt);
-		keys[tt] = (ok and type(id) == "string" and id or "") .. "|" .. tostring(tt.line);
-	end;
-	table.sort(out, function(a, b)
-		if a.departureTime ~= b.departureTime then
-			return a.departureTime < b.departureTime;
-		end;
-		return keys[a] < keys[b];
-	end);
+	table.sort(out, function(a, b) return places[a] < places[b]; end);
 	return out, refused;
 end;
 

@@ -96,6 +96,12 @@ const TURN_ACTIVATE: f64 = 10.0; // s in the new cab before departing
 const WALK_FAST: f64 = 3.0; // s the walk takes at most at stops with fastTurnAround
 const WALK_SPEED: f64 = 1.3888888888888888; // m/s the driver walks to the other cab
 const SECTIONS_AHEAD: usize = 10; // a trip plans the way to one more stop while it has at most as many route sections (ControlCenterTrip.executeCurrentCommand)
+const INDEPENDENT: f64 = 2.0; // OperationMode of track without routes: trains set the switches there themselves (CCT_OperationMode.Independent)
+const SWITCH_BEFORE: f64 = 5.0; // m before the end of the segment a train stops to set the switch behind it (TrainAIController._driveToLocation)
+const SWITCH_BEFORE_TRAILING: f64 = 25.0; // m: the same where only the way back is set wrong
+const SWITCH_SET: f64 = 3.0; // s it stands before it sets the switch
+const SWITCH_WAIT: f64 = 5.0; // s it stands on after that
+const STOPS_SHORT: f64 = 0.5; // m before the place it aims at an AI train stands (TrainAIController._driveRaw)
 const PLAYER_LEFT: f64 = 15.0; // m behind the stop point a player's train has left the stop, whatever the timetable
 const PLAYER_PASSED: f64 = 60.0; // m behind the stop point a player's train that moves on has passed the stop
 const PLAYER_BACK: f64 = 3.0; // m: a player's train this far behind its front here has moved back
@@ -183,8 +189,6 @@ pub struct Leg {
     pub direction: usize,
     /// stops it passes on the way, with their distance along the path
     pub vias: Vec<(StopKey, f64)>,
-    /// route sections it runs over (main signals that end one)
-    sections: usize,
     /// leads past a signal where routes only end: no way for the game
     stranded: bool,
 }
@@ -465,8 +469,14 @@ pub struct Train {
     ahead: VecDeque<Leg>,
     /// nothing more to plan behind `ahead`: the train turns there, or its last trip ends
     ahead_end: bool,
-    /// segments left of the route when plan_ahead last looked
-    ahead_seen: usize,
+    /// places of the trips of its chain in their day's list
+    places: Vec<i64>,
+    /// odo from which plan_ahead has to look again: its rear leaves a route section there
+    ahead_from: f64,
+    /// minute at which it sets the switch it stands before, on track without routes
+    switch_at: Option<f64>,
+    /// minute until which it stands on after setting one
+    switch_until: f64,
     /// odo of the stop point it stands at
     stop_odo: f64,
     /// minute from which the departure route may be set (-inf: at once)
@@ -562,6 +572,8 @@ impl Train {
         self.route = leg.segments.to_vec();
         self.target = Some(leg.length);
         self.vias = leg.vias.iter().map(|&(key, s)| (key, self.odo + s)).collect();
+        self.ahead_from = f64::MIN;
+        self.switch_at = None;
     }
 
     /// Absolute minutes (day_index based) of the departure from a stop of the chain.
@@ -793,6 +805,8 @@ pub struct Traffic {
     /// trains waiting to spawn, by spawn time
     pub pending: Vec<Train>,
     loaded_days: Vec<i64>,
+    /// trips in the longest day plan loaded
+    list_length: i64,
     /// false: only the trains given run (run_only)
     day_plans: bool,
     pub stats: Stats,
@@ -818,6 +832,8 @@ pub struct Traffic {
     /// signals and markers by name
     signal_names: HashMap<String, usize>,
     switches: Switches,
+    /// track that ends without routes: trains set the switch behind it themselves
+    independent: HashSet<SegId>,
     self_block: SelfBlock,
     pub route_set_time: f64,
     /// minutes the game keeps a route locked behind a train, per signal
@@ -878,7 +894,10 @@ impl Traffic {
                     supersedes: s.supersedes_limits,
                 })
                 .collect();
-            signs.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.limit.total_cmp(&b.limit)));
+            // at one place the end of a limit (999, at once) comes before the new one, which so
+            // stays. The game sorts by distance only; it does so in the one place there is (after
+            // Berlin's Schlesisches Tor)
+            signs.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(b.limit.total_cmp(&a.limit)));
             if !signs.is_empty() {
                 sign_limits.insert(*seg, signs);
             }
@@ -909,6 +928,7 @@ impl Traffic {
         };
         let release_times = map.signals.iter().map(|s| release(s) / 60.0).collect();
         let switches = Switches::new(map.clone());
+        let independent = map.segments.values().filter(|s| s.operation_mode(s.length - 0.01) == Some(INDEPENDENT)).map(|s| s.id).collect();
         let signal_speeds = SignalSpeeds::new(map.clone(), Some(&data));
         let clearance = Clearance::new(&map, &data);
         let crossings = Crossings::new(map.clone());
@@ -945,6 +965,7 @@ impl Traffic {
             trains: BTreeMap::new(),
             pending: Vec::new(),
             loaded_days: Vec::new(),
+            list_length: 0,
             day_plans: true,
             repaints: HashMap::new(),
             stats: Stats::default(),
@@ -962,6 +983,7 @@ impl Traffic {
             locks: HashMap::new(),
             signal_names,
             switches,
+            independent,
             self_block,
             route_set_time,
             release_times,
@@ -1122,6 +1144,8 @@ impl Traffic {
             .filter(|t| t.runs_at_density(self.density) && !t.real.is_empty())
             .collect();
         let chains = self.data.circulations(&trips);
+        let places: HashMap<i64, i64> = trips.iter().zip(0..).map(|(t, i)| (t.id, i)).collect();
+        self.list_length = self.list_length.max(trips.len() as i64);
         let now = self.clock.minutes;
         let mut added = 0;
         let n_chains = chains.len();
@@ -1135,6 +1159,7 @@ impl Traffic {
             }
             let course = courses.get(&chain[0].id).copied().unwrap_or(0);
             let mut train = self.new_train(chain, day, course);
+            train.places = train.chain.iter().map(|t| places[&t.id]).collect();
             self.catch_up(&mut train, if self.started { SPAWN_UNTIL } else { 0.0 });
             self.pending.push(train);
             added += 1;
@@ -1245,7 +1270,10 @@ impl Traffic {
             preclear_at: None,
             ahead: VecDeque::new(),
             ahead_end: false,
-            ahead_seen: 0,
+            places: Vec::new(),
+            ahead_from: f64::MIN,
+            switch_at: None,
+            switch_until: f64::MIN,
             stop_odo: 0.0,
             turn_pending: false,
             departure_offsets: vec![],
@@ -1306,6 +1334,18 @@ impl Traffic {
         train.stop_departure(train.stop_key()) - SPAWN_FROM
     }
 
+    /// The trains that are due, in the order the game comes to them: it goes through its list of
+    /// trips again and again (ControlCenter.dispatchTrainsAsync), 20 trips a frame, so where it
+    /// is when they come due is chance.
+    fn in_list_order(&mut self, due: &mut [Train]) {
+        if due.len() < 2 {
+            return;
+        }
+        let trips: i64 = self.list_length.max(1) * 3; // the day before, this one and the next
+        let from = self.rng.gen_range(0..trips);
+        due.sort_by_key(|t| (t.day_index * self.list_length + t.places.get(t.trip_index).copied().unwrap_or(0) - from).rem_euclid(trips));
+    }
+
     fn sort_pending(&mut self) {
         self.pending.sort_by(|a, b| Self::spawn_minute(a).total_cmp(&Self::spawn_minute(b)));
     }
@@ -1364,14 +1404,10 @@ impl Traffic {
         if !std::mem::replace(&mut self.started, true) {
             self.spawn_at_start(now);
         }
-        let pending = std::mem::take(&mut self.pending);
-        let mut keep = Vec::new();
-        for mut train in pending {
+        let (mut due, mut keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|t| Self::spawn_minute(t) <= now);
+        self.in_list_order(&mut due);
+        for mut train in due {
             let t0 = Self::spawn_minute(&train);
-            if t0 > now {
-                keep.push(train);
-                continue;
-            }
             // the game places no train at the end of its last trip, except parked ones
             let ends_here = train.trip_index + 1 >= train.chain.len() && train.trip().is_some_and(|t| !t.is_parking && t.is_last(train.stop_index));
             if ends_here {
@@ -1617,7 +1653,7 @@ impl Traffic {
             train.trail = trail;
             train.rear_leads = direction == 2;
             train.route = vec![pos.0];
-            train.leg = Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, platform, direction, vias: vec![], sections: 0, stranded: false });
+            train.leg = Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, platform, direction, vias: vec![], stranded: false });
             train.target = Some(0.0);
             train.state = State::Dwell;
             train.speed = 0.0;
@@ -3152,8 +3188,55 @@ impl Traffic {
         signs.into_iter().flatten().fold(train.vmax.min(self.track_limit(train)), f64::min)
     }
 
-    /// Speed the train may have now, from limits here and braking curves ahead.
-    fn allowed_speed(&self, train: &Train) -> (f64, f64) {
+    /// On track without routes: where the train stops for a switch that is set wrong for it, or
+    /// for its way back (route distance), and the track on both sides of it
+    /// (TrainAIController._driveToLocation).
+    fn wrong_switch(&self, train: &Train, horizon: f64) -> Option<(f64, [SegId; 2])> {
+        if self.independent.is_empty() || self.map.segments.get(&train.front.0)?.operation_mode(train.front.1).is_none_or(|m| m == 0.0 || m == 1.0) {
+            return None;
+        }
+        let target = train.target.unwrap_or(0.0);
+        let mut s = -train.front.1;
+        for w in train.route.windows(2) {
+            let length = self.router.length(w[0]);
+            if s > horizon || s + length > target {
+                return None;
+            }
+            if self.independent.contains(&w[0]) {
+                let before = if self.switches.next(w[0]) != Some(w[1]) {
+                    Some(SWITCH_BEFORE)
+                } else {
+                    let back = (self.router.reverse(w[1]), self.router.reverse(w[0]));
+                    matches!(back, (Some(from), Some(to)) if self.switches.next(from) != Some(to)).then_some(SWITCH_BEFORE_TRAILING)
+                };
+                if let Some(before) = before {
+                    let at = s + (length - before).max(0.1) - STOPS_SHORT;
+                    return Some((at, [w[0], w[1]]));
+                }
+            }
+            s += length;
+        }
+        None
+    }
+
+    /// The train stands before a switch that is set wrong: it sets it after a moment, and goes
+    /// on a little later.
+    fn set_switch(&mut self, train: &mut Train, now: f64) {
+        // the switch's track may begin a little further on (STOPS_SHORT)
+        let Some((_, pair)) = self.wrong_switch(train, 1.0).filter(|&(at, _)| at <= 0.05 && train.speed < 0.05) else {
+            train.switch_at = None;
+            return;
+        };
+        if now >= *train.switch_at.get_or_insert(now + SWITCH_SET / 60.0) {
+            self.switches.set_path(&pair);
+            train.switch_at = None;
+            train.switch_until = now + SWITCH_WAIT / 60.0;
+        }
+    }
+
+    /// Speed the train may have at the end of a step of dt seconds, from limits here and braking
+    /// curves ahead, and the distance to the next stop.
+    fn allowed_speed(&self, train: &Train, dt: f64) -> (f64, f64) {
         let here = self.current_limit(train);
         let mut allowed = here;
         let horizon = train.speed * train.speed / (2.0 * BRAKE) + 150.0;
@@ -3167,6 +3250,12 @@ impl Traffic {
         let s_eoa = train.eoa - train.odo;
         let s_eoa = s_eoa - if train.eoa_is_signal { margin(s_eoa) } else { 0.0 };
         constraints.push((s_eoa, 0.0));
+        if let Some((at, _)) = self.wrong_switch(train, horizon) {
+            constraints.push((at, 0.0));
+        }
+        if self.clock.minutes < train.switch_until {
+            constraints.push((0.0, 0.0));
+        }
         for &(key, odo) in &train.vias {
             if odo - train.odo > PASS_REACHED {
                 constraints.push((odo - train.odo, train.stop_at(key).pass_by_speed * KMH));
@@ -3215,9 +3304,13 @@ impl Traffic {
         }
         // the front is past the sign, the first bogie not yet
         constraints.extend(train.pending_limits.iter().filter(|c| c.part == TrainPart::FirstBogie).filter_map(|c| Some((0.0, c.limit?))));
+        // on the curve where the step ends, not where it starts: otherwise it would brake a step too
+        // late (v² = v0² + 2 a (dist - way), way = (speed + v) / 2 dt; the game: _driveRaw)
+        let half = BRAKE * dt / 2.0;
         for &(dist, v) in &constraints {
-            let dist = dist.max(0.0);
-            allowed = allowed.min((v * v + 2.0 * BRAKE * dist).sqrt());
+            let rest = dist.max(0.0) - train.speed * dt / 2.0;
+            let curve = (half * half + v * v + 2.0 * BRAKE * rest).max(0.0).sqrt() - half;
+            allowed = allowed.min(if dist > 0.0 { curve.max(v) } else { v });
         }
         let zero_dist = constraints.iter().filter(|c| c.1 == 0.0).map(|c| c.0.max(0.0)).fold(f64::INFINITY, f64::min);
         if zero_dist > 0.3 {
@@ -3313,6 +3406,9 @@ impl Traffic {
         dist += ds;
         while dist > self.router.length(seg) + 1e-9 && train.route.len() > 1 {
             dist -= self.router.length(seg);
+            if self.independent.contains(&seg) {
+                self.switches.set_path(&train.route[..2]); // a player's train: its driver set it
+            }
             train.route.remove(0);
             seg = train.route[0];
             train.trail.push(seg);
@@ -3386,7 +3482,8 @@ impl Traffic {
         train.next_leg = None;
         train.ahead.clear();
         train.ahead_end = false;
-        train.ahead_seen = 0;
+        train.ahead_from = f64::MIN;
+        train.switch_at = None;
         train.vias.clear();
         train.passed_stop = None;
         train.reserved.clear();
@@ -3545,27 +3642,44 @@ impl Traffic {
             }
         }
         let (_, length, segments, reverse_first, platform, direction, vias, stranded) = best?;
-        let sections = segments
-            .iter()
-            .flat_map(|seg| self.map.signals_by_segment.get(seg).into_iter().flatten())
-            .filter(|&&sig| self.ends_section(sig))
-            .count();
-        Some(Leg { segments, length, stop: stop.key, reverse_first, platform, direction, vias, sections, stranded })
+        Some(Leg { segments, length, stop: stop.key, reverse_first, platform, direction, vias, stranded })
+    }
+
+    /// The route sections of the train's trip (#ControlCenterTrip.routeSections): those up to the
+    /// last stop planned, and those it has not left yet (RouteSection.onTrainHasLeft). Also
+    /// the odo at which it leaves the next one.
+    fn route_sections(&self, train: &Train) -> (usize, f64) {
+        let last_stop = train.stop_points().last().map_or(0.0, |p| p.s);
+        let ends: Vec<f64> = self.signals_along(train, 0.0, last_stop).iter().filter(|x| x.2 && self.ends_section(x.1)).map(|x| x.0).collect();
+        // the ends of sections under the train, in m behind its front; it reaches to its last bogie
+        let length = train.length - END_TO_BOGIE;
+        let mut under: Vec<f64> = Vec::new();
+        let mut back = 0.0;
+        for (seg, lo, hi) in self.router.tail_of(train.front, &train.trail, train.length) {
+            for &i in self.map.signals_by_segment.get(&seg).into_iter().flatten().filter(|&&i| self.ends_section(i)) {
+                let d = self.map.signals[i].distance;
+                if lo < d && d < hi && back + hi - d < length {
+                    under.push(back + hi - d);
+                }
+            }
+            back += hi - lo;
+        }
+        let next = under.iter().map(|b| length - b).chain(ends.first().map(|s| s + length)).fold(f64::INFINITY, f64::min);
+        (ends.len() + under.len() + 1, train.odo + next)
     }
 
     /// Plan on behind the stop the train runs to or stands at, as the game does: its trip has
     /// the route sections to one more stop while there are at most ten of them, and those of
     /// the next trip too, up to where the train changes ends.
     fn plan_ahead(&mut self, train: &mut Train) {
-        if train.ahead_end || train.ahead_seen == train.route.len() {
+        if train.ahead_end || train.odo < train.ahead_from {
             return;
         }
         loop {
-            train.ahead_seen = train.route.len();
             let stands = train.state == State::Dwell;
-            let planned = train.ahead.iter().chain(&train.next_leg).map(|l| l.sections).sum::<usize>();
-            let to_stop = if stands { 0 } else { self.signals_along(train, 0.0, train.target.unwrap_or(0.0)).iter().filter(|x| x.2 && self.ends_section(x.1)).count() };
-            if planned + to_stop > SECTIONS_AHEAD {
+            let (sections, next_left) = self.route_sections(train);
+            if sections > SECTIONS_AHEAD {
+                train.ahead_from = next_left;
                 return;
             }
             let Some(here) = train.leg.clone() else { return };
@@ -3598,7 +3712,7 @@ impl Traffic {
         let key = Self::key_after(train, last.stop)?;
         let first = train.stop_at(key);
         if key.trip > last.stop.trip && first.is_where(train.stop_at(last.stop), &last.platform) {
-            return Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, vias: vec![], sections: 0, ..last.clone() });
+            return Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, vias: vec![], ..last.clone() });
         }
         // as if it stood there
         let end = train.route.iter().position(|&seg| seg == pos.0)?;
@@ -3693,7 +3807,7 @@ impl Traffic {
                 train.leg = Some(Leg { reverse_first: false, ..pre });
                 train.state = State::Running;
                 train.stopped_since = None;
-                train.ahead_seen = 0;
+                train.ahead_from = f64::MIN;
                 return;
             }
         }
@@ -3724,7 +3838,7 @@ impl Traffic {
     /// When the route out of the station may be set: departureSignalDelay before the
     /// departure (InterlockingManager._allowsDepartureClearance: math.random(min, max) s).
     fn schedule_preclear(&self, train: &mut Train) {
-        train.ahead_seen = 0;
+        train.ahead_from = f64::MIN;
         // the route out may be set from the longest departure signal delay before the
         // departure on; the delay of its own route decides (clearance_denied)
         if train.stop().is_some_and(|s| !s.stop_at_station && !s.wait_for_departure) {
@@ -3940,7 +4054,7 @@ impl Traffic {
     /// Give up the path behind route distance s, a stop point, with its routes (another path).
     fn drop_ahead(&mut self, train: &mut Train, s: f64) {
         train.ahead_end = false;
-        train.ahead_seen = 0;
+        train.ahead_from = f64::MIN;
         if s <= 0.0 {
             train.next_leg = None;
         }
@@ -4385,7 +4499,6 @@ impl Traffic {
             train.trail.pop();
             let seg = *train.trail.last().unwrap();
             train.route.insert(0, seg);
-            train.ahead_seen += 1;
             dist = self.router.length(seg);
         }
         let moved = d - (left - dist).max(0.0);
@@ -4617,7 +4730,7 @@ impl Traffic {
         }
 
         self.follow_self_block(train, occupancy);
-        let (allowed, zero_dist) = self.allowed_speed(train);
+        let (allowed, zero_dist) = self.allowed_speed(train, dt);
         let v = train.speed;
         let mut v_new = if allowed >= v { allowed.min(v + ACCEL * dt) } else { allowed.max(v - BRAKE_MAX * dt) };
         let mut ds = ((v + v_new) / 2.0 * dt).max(0.0);
@@ -4630,6 +4743,7 @@ impl Traffic {
             self.advance(train, ds);
         }
         train.speed = v_new;
+        self.set_switch(train, now);
 
         self.release_behind(train);
 
@@ -5132,6 +5246,69 @@ mod tests {
         let off_map = data.mark_off_map(&map);
         let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), minute, 1.0);
         Some(Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map))
+    }
+
+    /// A trip has the route sections to one more stop while there are at most ten of them, those
+    /// the train is still in counted (ControlCenterTrip.executeCurrentCommand).
+    #[test]
+    fn trips_plan_ten_sections_ahead() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let mut seen = [0; 2];
+        for i in 0..(10 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            if i % 20 != 0 {
+                continue;
+            }
+            for t in tr.trains.values().filter(|t| t.state == State::Running && t.driver.is_none()) {
+                let (sections, _) = tr.route_sections(t);
+                // it moved on after it looked: what it left since can be one section
+                if !t.ahead_end {
+                    assert!(sections >= SECTIONS_AHEAD, "train {}: only {sections} sections planned", t.id);
+                    seen[0] += 1;
+                }
+                // without the last stop it had room for one more
+                let points = t.stop_points();
+                if points.len() > 2 {
+                    let (before, last) = (points[points.len() - 2].s, points[points.len() - 1].s);
+                    let to_last = tr.signals_along(t, before + 0.01, last).iter().filter(|x| x.2 && tr.ends_section(x.1)).count();
+                    assert!(sections - to_last <= SECTIONS_AHEAD, "train {}: {sections} sections, {to_last} to the last stop", t.id);
+                    seen[1] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
+
+    /// Of two trains due at the same time the game mostly takes the one first in its list, but it
+    /// may be anywhere in the list just then.
+    #[test]
+    fn trains_due_together_appear_in_the_order_of_the_list() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        tr.ensure_days();
+        tr.list_length = 1000;
+        let mut first = |places: [i64; 2]| {
+            let mut count = 0;
+            for _ in 0..1000 {
+                let mut due: Vec<Train> = tr.pending.drain(..2).collect();
+                for (t, place) in due.iter_mut().zip(places) {
+                    (t.day_index, t.trip_index, t.places) = (0, 0, vec![place]);
+                }
+                tr.in_list_order(&mut due);
+                count += (due[0].places[0] == places[0]) as i32;
+                tr.pending.splice(0..0, due);
+            }
+            count
+        };
+        assert!(first([10, 11]) > 980);
+        assert!(first([11, 10]) < 20);
+        assert!((600..730).contains(&first([0, 999]))); // a third of the list lies between them
     }
 
     /// Hamburg has no interlocking, but routes are set at most 3 blocks ahead of a train.
