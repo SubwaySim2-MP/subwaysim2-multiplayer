@@ -139,7 +139,7 @@ def password_checks():
     """A server with a config file: password, max players, and every Berlin composition
     repainted (a made-up repaint name: TRAIN_SPAWN carries it plus the base composition)."""
     check = H.check
-    data = json.load(open(os.path.join(H.DATA_DIR, "MP_Data_Berlin.json"), encoding="utf-8"))
+    data = json.load(open(os.path.join(H.DATA_DIR, "MP_Data_Berlin.lua"), encoding="utf-8-sig"))    # JSON inside
     used = sorted({c for t in data["timetables"].values() for c in (t.get("trainCompositions") or {})})
     tmp = tempfile.mkdtemp(prefix="mp_pw_")
     cfg = os.path.join(tmp, "mp-server.toml")
