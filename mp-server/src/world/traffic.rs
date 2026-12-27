@@ -246,6 +246,8 @@ pub struct RouteEntry {
     pub on_sight: bool,
     /// km/h the signal shows, None: no limit
     pub speed: Option<f64>,
+    /// km/h at which the game's AI passes the aspect shown (speedLimitAI), whatever the signal's speed
+    pub ai_speed: Option<f64>,
     /// self-block signal: (speed with free blocks, speed with one free block)
     pub self_block: Option<(Option<f64>, Option<f64>)>,
     /// set with a train on its track (allowOnSight): the clients' game may set it too
@@ -3012,6 +3014,7 @@ impl Traffic {
                     allow_occupied: train.on_sight_now,
                     shown: None,
                     speed: None,
+                    ai_speed: None,
                     self_block: None,
                     aspect: self.choose_aspect(train, sig, index, odo, s_to, &train.recent_signals),
                     came_from: train.recent_signals.clone(),
@@ -3140,6 +3143,8 @@ impl Traffic {
             let shown = self.signal_speeds.shown_aspect(signal, entry.route, &section, aspect, entry.on_sight);
             shown.filter(|a| !signal.is_stop_aspect(a)).map(str::to_string)
         };
+        let aspect = entry.shown.as_deref().or(aspect);
+        entry.ai_speed = signal.aspects_ai.iter().find(|a| Some(a.0.as_str()) == aspect).map(|a| a.1);
     }
 
     /// Where the trains physically are (no reservations), with `extra` (the train being
@@ -3377,7 +3382,7 @@ impl Traffic {
             if e.clear_at > now && -1.0 < rel && rel <= horizon {
                 constraints.push((rel - margin(rel), 0.0));
             }
-            if let Some(v) = e.speed {
+            if let Some(v) = e.speed.into_iter().chain(e.ai_speed).reduce(f64::min) {
                 if 0.0 < rel && rel <= horizon {
                     constraints.push((rel - margin(rel), v * KMH));
                 }
@@ -5441,6 +5446,40 @@ mod tests {
         }
         println!("{to_passengers} at once into a passenger trip, {to_service} into a service run");
         assert!(to_passengers > 2 && to_service > 2);
+    }
+
+    /// A map can have the AI pass an aspect slower than the signal says (speedLimitAI).
+    #[test]
+    fn the_ai_passes_signals_at_its_own_speed() {
+        const SLOW: f64 = 20.0;
+        let slow = |map: &mut MapData, _: &mut GameData| {
+            for s in &mut map.signals {
+                s.aspects_ai = s.aspects.iter().flatten().map(|(name, _)| (name.clone(), SLOW)).collect();
+            }
+        };
+        let Some(mut tr) = changed_city("Berlin", 7.0 * 60.0, slow) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let (mut passed, mut faster_between) = (0, 0);
+        for _ in 0..(5 * 60 * 4) {
+            let ahead: HashMap<u16, f64> = tr
+                .trains
+                .values()
+                .filter_map(|t| Some((t.id, t.signal_routes.iter().filter(|e| e.ai_speed.is_some() && e.choose_at.is_none()).map(|e| e.odo).find(|&o| o > t.odo)?)))
+                .collect();
+            tr.clock.advance(0.25);
+            tr.update(0.25);
+            for t in tr.trains.values().filter(|t| t.driver.is_none()) {
+                faster_between += (t.speed > 1.5 * SLOW * KMH) as usize;
+                if ahead.get(&t.id).is_some_and(|&odo| odo <= t.odo && t.odo - odo < 5.0) {
+                    // it brakes to that speed a little before the signal and speeds up behind it
+                    assert!(t.speed <= SLOW * KMH + 1.5, "{}: {:.0} km/h", t.describe(), t.speed / KMH);
+                    passed += 1;
+                }
+            }
+        }
+        assert!(passed > 50 && faster_between > 100, "{passed} {faster_between}");
     }
 
     fn berlin(minute: f64) -> Option<Traffic> {

@@ -399,10 +399,19 @@ function MPX_MapExport:exportSignals(state)
 			local aspects = {};
 			for name, aspect in pairs(signal.aspects) do
 				if type(aspect) == "table" then
-					aspects[tostring(name)] = { speed = aspect.speedLimit, type = aspect.aspect };
+					aspects[tostring(name)] = { speed = aspect.speedLimit, type = aspect.aspect, speedAI = tonumber(aspect.speedLimitAI) };
 				end;
 			end;
 			entry.aspects = aspects;
+		end;
+		-- how much the game avoids a way past it (RoutingPrioritySignal)
+		if signal.getRoutingPriority ~= nil then
+			local priority = tonumber(try(state, "getRoutingPriority", signal.getRoutingPriority, signal));
+			if priority == math.huge then
+				entry.routingClosed = true;
+			elseif priority ~= nil and priority ~= 0 then
+				entry.routingPriority = priority;
+			end;
 		end;
 		if signal.getIsAutoBlockEnabled ~= nil then
 			entry.autoBlock = try(state, "getIsAutoBlockEnabled", signal.getIsAutoBlockEnabled, signal) and true or false;

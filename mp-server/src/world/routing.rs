@@ -15,6 +15,9 @@ use crate::mapdata::{MapData, SegId};
 /// metres; nothing on a map needs a longer path between two stops
 pub const MAX_SEARCH: f64 = 30000.0;
 
+/// m a way counts longer for each step of routing priority on it (RoutePathfinding._evaluateTrigger)
+const PRIORITY_LENGTH: f64 = 10.0;
+
 /// m: a stop point just past a signal is one before it (the game's aim points are)
 const AT_SIGNAL: f64 = 1.5;
 
@@ -45,10 +48,13 @@ fn round1(x: f64) -> i64 {
 
 pub struct Router {
     pub map: Arc<MapData>,
-    paths: RefCell<HashMap<(SegId, i64, SegId, i64), Path>>,
+    paths: RefCell<HashMap<(SegId, i64, SegId, i64, bool), Path>>,
     oriented: RefCell<HashMap<(SegId, i64, SegId, i64), Pos>>,
     /// signals where routes only end, by directed segment
     dead_ends: HashMap<SegId, Vec<f64>>,
+    /// (distance, m it counts longer) of the places a map wants avoided, by directed segment;
+    /// infinite: closed
+    detours: HashMap<SegId, Vec<(f64, f64)>>,
     /// the track at each waypoint asked for
     waypoints: RefCell<Vec<(Waypoint, Option<SegId>)>>,
 }
@@ -61,9 +67,16 @@ impl Router {
                 dead_ends.entry(seg).or_default().push(s.distance);
             }
         }
+        let mut detours: HashMap<SegId, Vec<(f64, f64)>> = HashMap::new();
+        for s in map.signals.iter().filter(|s| s.routing_priority != 0.0) {
+            if let Some(seg) = s.segment {
+                detours.entry(seg).or_default().push((s.distance, s.routing_priority * PRIORITY_LENGTH));
+            }
+        }
         Self {
             map,
             dead_ends,
+            detours,
             paths: RefCell::new(HashMap::new()),
             oriented: RefCell::new(HashMap::new()),
             waypoints: RefCell::new(Vec::new()),
@@ -153,12 +166,23 @@ impl Router {
     /// Shortest forward path from position src to position dst: (length, segments) with the
     /// src segment first, or None. Past a signal where routes only end if there is no other: the
     /// game looks for a way along the signals first (ControlCenterTrip._createRouteSectionsInternal).
+    /// Along the signals the map's routing priorities count too.
     pub fn path(&self, src: Pos, dst: Pos) -> Path {
-        let key = (src.0, round1(src.1), dst.0, round1(dst.1));
+        self.path_by(src, dst, true)
+    }
+
+    /// `priorities`: with the map's routing priorities. Over waypoints the game looks at the track only.
+    fn path_by(&self, src: Pos, dst: Pos, priorities: bool) -> Path {
+        let priorities = priorities && !self.detours.is_empty();
+        let key = (src.0, round1(src.1), dst.0, round1(dst.1), priorities);
         if let Some(r) = self.paths.borrow().get(&key) {
             return r.clone();
         }
-        let result = self.search(src, dst, true).or_else(|| self.search(src, dst, false));
+        let result = priorities
+            .then(|| self.search(src, dst, true, true))
+            .flatten()
+            .or_else(|| self.search(src, dst, true, false))
+            .or_else(|| self.search(src, dst, false, false));
         self.paths.borrow_mut().insert(key, result.clone());
         result
     }
@@ -179,7 +203,7 @@ impl Router {
             if target.0 == at.0 && target.1 <= at.1 && target != dst {
                 continue; // on that track already
             }
-            let (way, segs) = self.path(at, target)?;
+            let (way, segs) = self.path_by(at, target, false)?;
             length += way;
             segments.extend_from_slice(&segs[1..]);
             at = target;
@@ -217,8 +241,15 @@ impl Router {
         })
     }
 
-    fn search(&self, src: Pos, dst: Pos, by_signals: bool) -> Path {
-        let blocked = |seg, lo, hi| by_signals && self.dead_end_between(seg, lo, hi);
+    /// m a way counts longer between two distances of a segment.
+    fn detour_between(&self, seg: SegId, lo: f64, hi: f64) -> f64 {
+        self.detours.get(&seg).map_or(0.0, |v| v.iter().filter(|x| lo < x.0 && x.0 <= hi).map(|x| x.1).sum())
+    }
+
+    fn search(&self, src: Pos, dst: Pos, by_signals: bool, priorities: bool) -> Path {
+        let longer = |seg, lo, hi| if priorities { self.detour_between(seg, lo, hi) } else { 0.0 };
+        let blocked = |seg, lo, hi| by_signals && self.dead_end_between(seg, lo, hi) || longer(seg, lo, hi) == f64::INFINITY;
+        let max = MAX_SEARCH + if priorities { self.detours.values().flatten().map(|x| x.1).filter(|x| x.is_finite()).sum() } else { 0.0 };
         let ((sseg, sdist), (dseg, ddist)) = (src, dst);
         if sseg == dseg && ddist >= sdist - 1e-6 && !blocked(sseg, sdist, ddist) {
             return Some(((ddist - sdist).max(0.0), Arc::new(vec![sseg])));
@@ -227,7 +258,7 @@ impl Router {
         if blocked(sseg, sdist, f64::INFINITY) {
             return None;
         }
-        let start_cost = start.length - sdist;
+        let start_cost = start.length - sdist + longer(sseg, sdist, f64::INFINITY);
         let mut best: HashMap<SegId, f64> = HashMap::new();
         let mut prev: HashMap<SegId, SegId> = HashMap::new();
         let mut heap = BinaryHeap::new();
@@ -239,7 +270,7 @@ impl Router {
             }
         }
         while let Some(HeapItem(cost, seg)) = heap.pop() {
-            if cost > *best.get(&seg).unwrap_or(&f64::INFINITY) || cost > MAX_SEARCH {
+            if cost > *best.get(&seg).unwrap_or(&f64::INFINITY) || cost > max {
                 continue;
             }
             if seg == dseg && !blocked(seg, 0.0, ddist) {
@@ -256,13 +287,18 @@ impl Router {
                     }
                 }
                 path.reverse();
-                return Some((cost + ddist, Arc::new(path)));
+                let length = if priorities {
+                    start.length - sdist + path[1..path.len() - 1].iter().map(|&s| self.length(s)).sum::<f64>()
+                } else {
+                    cost
+                };
+                return Some((length + ddist, Arc::new(path)));
             }
             if blocked(seg, 0.0, f64::INFINITY) {
                 continue;
             }
             let Some(s) = self.map.segments.get(&seg) else { continue };
-            let c2 = cost + s.length;
+            let c2 = cost + s.length + longer(seg, 0.0, f64::INFINITY);
             for &n in &s.next {
                 if c2 < *best.get(&n).unwrap_or(&f64::INFINITY) {
                     best.insert(n, c2);
@@ -367,5 +403,37 @@ impl Switches {
             segments.push(seg);
         }
         Some((length + dst.1, segments))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two tracks from 1 to 4: 2 is 100 m long, 3 is 300 m. What a map wants avoided counts 10 m
+    /// longer per step, a closed way only when there is no other (RoutePathfinding).
+    #[test]
+    fn routing_priorities() {
+        let path = |priority: serde_json::Value, also_closed: bool| {
+            let segment = |id: i64, length: f64, next: &[i64]| serde_json::json!({ "id": id, "length": length, "next": next });
+            let mut avoid = serde_json::json!({ "id": "a", "class": "RoutingPrioritySignal", "segment": 2, "distance": 50.0 });
+            avoid.as_object_mut().unwrap().extend(priority.as_object().unwrap().clone());
+            let mut signals = vec![avoid];
+            if also_closed {
+                signals.push(serde_json::json!({ "id": "b", "class": "RoutingPrioritySignal", "segment": 3, "distance": 50.0, "routingClosed": true }));
+            }
+            let v = serde_json::json!({ "format": crate::mapdata::FORMAT, "version": 1, "mapName": "Test", "stations": [], "signals": signals,
+                "segments": [segment(1, 50.0, &[2, 3]), segment(2, 100.0, &[4]), segment(3, 300.0, &[4]), segment(4, 50.0, &[])] });
+            let router = Router::new(Arc::new(MapData::from_value(&v, "test".into()).unwrap()));
+            let (length, segments) = router.path((1, 10.0), (4, 20.0)).unwrap();
+            let over = router.path_over((1, 10.0), (4, 20.0), &[2]).unwrap();
+            assert_eq!((over.0, over.1[1]), (160.0, 2), "over a waypoint only the track counts");
+            (length, segments[1])
+        };
+        assert_eq!(path(serde_json::json!({}), false), (160.0, 2));
+        assert_eq!(path(serde_json::json!({ "routingPriority": 19 }), false), (160.0, 2), "190 m more, and its real length");
+        assert_eq!(path(serde_json::json!({ "routingPriority": 21 }), false), (360.0, 3));
+        assert_eq!(path(serde_json::json!({ "routingClosed": true }), false), (360.0, 3));
+        assert_eq!(path(serde_json::json!({ "routingClosed": true }), true), (160.0, 2), "all closed: the shortest");
     }
 }

@@ -58,6 +58,14 @@ impl Channel {
     }
 }
 
+impl Channel {
+    /// The lowest value above 0 between two distances.
+    pub fn min_between(&self, lo: f64, hi: f64) -> Option<f64> {
+        let changes = self.distances.iter().zip(&self.values).filter(|c| lo < *c.0 && *c.0 < hi).filter_map(|c| *c.1);
+        self.at(lo).into_iter().chain(changes).filter(|v| *v > 0.0).reduce(f64::min)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Segment {
     pub id: SegId,
@@ -167,6 +175,10 @@ pub struct Signal {
     pub shunting_only: bool,
     /// main signals: aspect name -> speed
     pub aspects: Option<Vec<(String, Option<f64>)>>,
+    /// main signals: aspect name -> speed at which the AI passes it (speedLimitAI), where one has it
+    pub aspects_ai: Vec<(String, f64)>,
+    /// what a way past it counts more, in 10 m (RoutingPrioritySignal); infinite: closed
+    pub routing_priority: f64,
     /// main signals: aspect name -> Signal_AspectType
     pub aspect_types: Vec<(String, i64)>,
     pub auto_block: bool,
@@ -389,7 +401,13 @@ impl MapData {
                 .and_then(|a| a.as_object())
                 .map(|m| m.iter().filter_map(|(k, a)| Some((k.clone(), as_i64(obj_get(a, "type"))?))).collect())
                 .unwrap_or_default();
+            let aspects_ai = obj_get(s, "aspects")
+                .and_then(|a| a.as_object())
+                .map(|m| m.iter().filter_map(|(k, a)| Some((k.clone(), as_f64(obj_get(a, "speedAI"))?))).collect())
+                .unwrap_or_default();
             signals.push(Signal {
+                aspects_ai,
+                routing_priority: if truthy(obj_get(s, "routingClosed")) { f64::INFINITY } else { as_f64(obj_get(s, "routingPriority")).unwrap_or(0.0) },
                 id: id.to_string(),
                 name: as_str(obj_get(s, "name")).map(str::to_string),
                 cls: as_str(obj_get(s, "class")).map(str::to_string),

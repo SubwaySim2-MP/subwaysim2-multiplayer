@@ -165,6 +165,38 @@ fn route_speeds() {
     assert_eq!((counted.unprobed, counted.route_signals), (1, 2), "route signals without probe data are counted");
 }
 
+/// The track can have a signal speed of its own (channel SpeedLimit_Signal, 0 for none), in
+/// either direction: it counts along the whole route, with the route's own.
+#[test]
+fn track_signal_speeds() {
+    let gd = game(json!([]), Value::Null);
+    let shown = |channel: Value, back: Value, before: Option<f64>| {
+        let mut a = main_signal("A", "X#A", "B", Some(berlin_like()));
+        a["segment"] = json!(1);
+        a["distance"] = json!(50.0);
+        a["routes"][0]["segments"] = json!([1, 3]);
+        a["routes"][0]["targetDistance"] = json!(40.0);
+        let mut signals = vec![a, main_signal("B", "X#B", "Z", None)];
+        signals.extend(before.map(|v| route_speed("S", v)));
+        let segments = json!([
+            { "id": 1, "length": 100, "reverse": 2, "next": [3], "channels": { "SpeedLimit_Signal": channel } },
+            { "id": 2, "length": 100, "reverse": 1, "next": [] },
+            { "id": 3, "length": 100, "reverse": 4, "next": [] },
+            { "id": 4, "length": 100, "reverse": 3, "next": [2], "channels": { "SpeedLimit_Signal": back } },
+        ]);
+        let path: &[&str] = if before.is_some() { &["S", "B"] } else { &["B"] };
+        Speeds::new(map(signals, segments), &gd).speed("A", path)
+    };
+    let from = |at: f64, value: f64| json!({ "start": 0, "changes": [[at, value]] });
+    assert_eq!(shown(from(20., 0.), Value::Null, None), Some(70.), "none");
+    assert_eq!(shown(from(80., 30.), Value::Null, None), Some(30.), "behind the signal");
+    assert_eq!(shown(json!({ "start": 30, "changes": [[20, 0]] }), Value::Null, None), Some(70.), "only before the signal");
+    assert_eq!(shown(Value::Null, from(70., 35.), None), Some(35.), "of the other direction");
+    assert_eq!(shown(Value::Null, json!({ "start": 35, "changes": [[50, 0]] }), None), Some(70.), "behind the next signal");
+    assert_eq!(shown(from(80., 30.), Value::Null, Some(20.)), Some(20.), "the lower one counts");
+    assert_eq!(shown(from(80., 30.), Value::Null, Some(60.)), Some(30.), "the lower one counts");
+}
+
 /// The route the game always runs on sight, and a train whose stop asks for it.
 #[test]
 fn on_sight_speeds() {

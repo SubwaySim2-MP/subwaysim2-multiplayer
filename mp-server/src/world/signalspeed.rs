@@ -41,11 +41,12 @@ use super::routing::{Piece, Pos, Router, Switches};
 
 use crate::gamedata::GameData;
 use crate::json::{arr, as_str, obj_get};
-use crate::mapdata::{MapData, RouteSpeeds, Shown, Signal};
+use crate::mapdata::{MapData, Route, RouteSpeeds, Shown, Signal};
 
 /// InterlockingManager.MATCH_LOOKAHEAD_SECTIONS
 pub const MATCH_LOOKAHEAD_SECTIONS: usize = 4;
 pub const NO_LIMIT: f64 = 999.0;
+const SIGNAL_SPEED_CHANNEL: &str = "SpeedLimit_Signal";
 /// m: InterlockingManager.CLEAR_UNTIL_EXTENSION
 const CLEAR_UNTIL_EXTENSION: f64 = 500.0;
 /// segments: InterlockingManager.APPROACH_HOP_LIMIT
@@ -249,6 +250,24 @@ impl SignalSpeeds {
         speed
     }
 
+    /// The track's own signal speed along a route, in either direction
+    /// (ControlCenter.getSpeedLimitForPath: channel SpeedLimit_Signal, 0 for none).
+    fn track_signal_speed(&self, sig: &Signal, route: Option<&Route>) -> Option<f64> {
+        let route = route?;
+        let mut lowest: Option<f64> = None;
+        for (i, id) in route.segments.iter().enumerate() {
+            let Some(segment) = self.map.segments.get(id) else { continue };
+            let lo = if i == 0 { sig.distance } else { 0.0 };
+            let hi = if i + 1 == route.segments.len() { route.target_distance.unwrap_or(segment.length) } else { segment.length };
+            let back = segment.reverse.and_then(|r| self.map.segments.get(&r)).map(|r| (r, segment.length - hi, segment.length - lo));
+            for (segment, lo, hi) in [Some((segment, lo, hi)), back].into_iter().flatten() {
+                let Some(channel) = segment.channels.get(SIGNAL_SPEED_CHANNEL) else { continue };
+                lowest = channel.min_between(lo, hi).into_iter().chain(lowest).reduce(f64::min);
+            }
+        }
+        lowest.filter(|v| *v < NO_LIMIT)
+    }
+
     /// The limit a probed signal shows for a route signal speed (None: no route speed).
     /// Between probed speeds the next higher one decides the aspect; where the signal
     /// passed the probed speed on as its limit, it passes this one on too.
@@ -314,7 +333,8 @@ impl SignalSpeeds {
             return Some(&shown.0);
         }
         let free = || probe.free.as_ref().map(|f| f.0.as_str());
-        let Some(speed) = self.route_signal_speed(section) else { return free() };
+        let speed = self.route_signal_speed(section).into_iter().chain(self.track_signal_speed(sig, route)).reduce(f64::min);
+        let Some(speed) = speed else { return free() };
         let next = probe.speeds.iter().filter(|r| r.0 >= speed).min_by(|a, b| a.0.total_cmp(&b.0));
         next.or_else(|| probe.speeds.iter().max_by(|a, b| a.0.total_cmp(&b.0))).map(|r| r.1.as_str()).or_else(free)
     }
@@ -354,7 +374,7 @@ impl SignalSpeeds {
                 break;
             }
         }
-        let signal_speed = self.route_signal_speed(&section);
+        let signal_speed = self.route_signal_speed(&section).into_iter().chain(self.track_signal_speed(sig, route)).reduce(f64::min);
         let Some(probe) = probe else {
             self.stats.unprobed += 1;
             let v = limit(signal_speed);
