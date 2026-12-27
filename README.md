@@ -116,18 +116,22 @@ server then refuses to ban a player, `kick` still works.
   until they take control again. At the end of the service, or if they don't answer the summary, the
   server gets the train back. `idle_takeover = 180` sets the seconds, 0 switches it off.
   Creeping counts as standing. Changing ends doesn't: the walk to the other cab is free, and
-  there the time starts anew. If the train still doesn't get on, the server takes it back;
-  three times within half an hour, and the player waits 10 minutes for the next train.
+  there the time starts anew. If the train still doesn't get on, the server takes it back
+  (`idle_take_back = 90` seconds, 0: never).
 - **Wrong ways:** a player's train can't be driven into another one and moves back 50 m at
-  most, whatever its game reports. Who drives where the train has no way is warned, and
-  loses the train if they aren't back after a minute.
+  most, whatever its game reports (`keep_apart = false` allows it). Who drives where the
+  train has no way is warned, and loses the train if they aren't back in time
+  (`wrong_way_take_back = 60` seconds, 0: never).
+- **Strikes:** whoever holds up the others with an idle or stray train three times within half
+  an hour waits 10 minutes for the next train. `strikes = 3` and `strike_pause = 10` change
+  that, 0 switches it off.
 - **Absent players:** who touches no key, mouse or controller for 20 minutes is removed;
   two minutes before, a message in the game asks whether they are there. They can join again.
   `afk_kick = 20` sets the minutes, 0 switches it off. Riding along or watching the AI drive
   is fine as long as you look around now and then.
 - **Limits:** `max_players_per_address = 4` players from one address on the internet (0: any
-  number). Chat, joining and take-overs are limited per player, and a connection that floods
-  the server is closed.
+  number). Joining and take-overs are limited per player, and a connection that floods the
+  server is closed; those protect the server and are fixed.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:

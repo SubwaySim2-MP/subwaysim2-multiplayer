@@ -48,10 +48,26 @@ web_map = false
 # A player who stands although the departure time is past and the signal is clear holds up
 # the trains behind. After this many seconds the AI drives the train in the player's game;
 # a minute before, the player is warned. The player can take control again whenever the
-# train stands. If the train still doesn't get on, the server takes it back. Three times
-# within half an hour, and the player has to wait 10 minutes for the next train. The time for
-# changing ends doesn't count. 0 switches this off.
+# train stands. The time for changing ends doesn't count. 0 switches this off.
 # idle_takeover = 180
+
+# If the train still doesn't get on, the server takes it back after this many seconds.
+# 0: the player keeps it.
+# idle_take_back = 90
+
+# A player who drives where the train has no way is warned and has this many seconds to come
+# back, then the server takes the train back. 0: the player keeps it.
+# wrong_way_take_back = 60
+
+# A player whose trains held up the others this often within half an hour (the two cases
+# above) loses the train and has to wait this many minutes for the next one. 0 for either
+# switches it off.
+# strikes = 3
+# strike_pause = 10
+
+# Players' trains can't be driven into other trains, and move back 50 m at most in all.
+# false allows it; trains can then stand in each other.
+# keep_apart = true
 
 # Repaints: for a train composition the timetables ask for, the compositions the server
 # spawns instead, with weights. In SubwaySim 2 a repaint is its own train composition

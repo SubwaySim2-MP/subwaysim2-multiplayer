@@ -19,6 +19,26 @@ pub const STRIKES: usize = 3;
 pub const STRIKE_TIME: Duration = Duration::from_secs(30 * 60);
 pub const STRIKE_PAUSE: Duration = Duration::from_secs(10 * 60);
 
+/// What a host can change in the config file about players who disturb others (the rest is in
+/// `Traffic`). The limits that keep the server itself alive are fixed.
+#[derive(Debug, Clone)]
+pub struct Rules {
+    /// players from one address (0: any number; local addresses always)
+    pub max_players_per_address: usize,
+    /// s without any input until a player is removed (0: never)
+    pub afk_kick: f64,
+    /// trains a player may hold up within STRIKE_TIME until they have to wait (0: any number)
+    pub strikes: usize,
+    /// how long they wait then
+    pub strike_pause: Duration,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self { max_players_per_address: 4, afk_kick: 20.0 * 60.0, strikes: STRIKES, strike_pause: STRIKE_PAUSE }
+    }
+}
+
 /// Something that may happen `burst` times at once and `rate` times a second in the long run.
 #[derive(Debug, Clone)]
 pub struct Bucket {
@@ -150,30 +170,39 @@ impl Bans {
 
 /// Who may not take over a train for now, by `key`: the address, or the player where that says
 /// nothing.
-#[derive(Default)]
 pub struct Strikes {
+    /// this many are once too often, 0: never
+    max: usize,
+    pause: Duration,
     given: HashMap<String, Vec<Instant>>,
     paused: HashMap<String, Instant>,
 }
 
 impl Strikes {
+    pub fn new(max: usize, pause: Duration) -> Self {
+        Self { max: if pause.is_zero() { 0 } else { max }, pause, given: HashMap::new(), paused: HashMap::new() }
+    }
+
     /// A train stood too long because of this player. True: that was once too often.
     pub fn add(&mut self, key: &str) -> bool {
         self.add_at(key, Instant::now())
     }
 
     fn add_at(&mut self, key: &str, now: Instant) -> bool {
+        if self.max == 0 {
+            return false;
+        }
         self.given.retain(|_, v| {
             v.retain(|&t| now.saturating_duration_since(t) < STRIKE_TIME);
             !v.is_empty()
         });
         let given = self.given.entry(key.to_string()).or_default();
         given.push(now);
-        if given.len() < STRIKES {
+        if given.len() < self.max {
             return false;
         }
         self.given.remove(key);
-        self.paused.insert(key.to_string(), now + STRIKE_PAUSE);
+        self.paused.insert(key.to_string(), now + self.pause);
         true
     }
 
@@ -289,7 +318,7 @@ mod tests {
     fn strikes_and_pause() {
         let start = Instant::now();
         let at = |min: u64| start + Duration::from_secs(min * 60);
-        let mut s = Strikes::default();
+        let mut s = Strikes::new(STRIKES, STRIKE_PAUSE);
         assert!(!s.add_at("a", at(0)) && !s.add_at("a", at(20)) && !s.add_at("b", at(20)));
         assert!(!s.add_at("a", at(31)), "the first one is too long ago");
         assert!(s.add_at("a", at(32)));
@@ -297,6 +326,12 @@ mod tests {
         assert_eq!(s.paused_at("b", at(33)), None);
         assert_eq!(s.paused_at("a", at(43)), None);
         assert!(!s.add_at("a", at(44)), "counts from the start again");
+        let mut s = Strikes::new(1, Duration::from_secs(120));
+        assert!(s.add_at("a", at(0)), "the first one already");
+        assert_eq!((s.paused_at("a", at(1)), s.paused_at("a", at(2))), (Some(Duration::from_secs(60)), None));
+        for mut off in [Strikes::new(0, STRIKE_PAUSE), Strikes::new(3, Duration::ZERO)] {
+            assert!((0..9).all(|_| !off.add_at("a", at(0))) && off.paused_at("a", at(0)).is_none(), "switched off");
+        }
     }
 
     #[test]

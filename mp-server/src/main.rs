@@ -274,11 +274,7 @@ async fn main_async(args: Args) -> Result<(), String> {
             log(format!("World starts {} at x{}", world.clock(), fmt_g(world.clock().timescale)));
             let mut world = world;
             world.traffic.repaints = repaints;
-            world.traffic.idle_takeover = file.idle_takeover();
-            log(match world.traffic.idle_takeover {
-                s if s > 0.0 => format!("Idle players: the AI drives after {} s at a clear signal", fmt_g(s)),
-                _ => "Idle players: may stand as long as they like (idle_takeover = 0)".to_string(),
-            });
+            file.apply_to_traffic(&mut world.traffic);
             Some(world)
         }
         _ => {
@@ -292,8 +288,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         port: args.port,
         ws_port: args.ws_port,
         max_players: args.max_players.or(file.max_players).unwrap_or(16).clamp(1, 255),
-        max_players_per_address: file.max_players_per_address.unwrap_or(4),
-        afk_kick: file.afk_kick(),
+        rules: file.rules(),
         map_name,
         password: file.password(),
         web_map: args.web_map || file.web_map,
@@ -303,10 +298,9 @@ async fn main_async(args: Args) -> Result<(), String> {
     if cfg.password.is_some() && cfg.ws_port == 0 {
         log("The server has a password but no WebSocket port (--ws-port 0): only a game on this PC can join.");
     }
-    log(match cfg.afk_kick {
-        s if s > 0.0 => format!("Absent players: removed after {} min without input", fmt_g(s / 60.0)),
-        _ => "Absent players: may stay as long as they like (afk_kick = 0)".to_string(),
-    });
+    for line in FileConfig::describe_rules(&cfg.rules, world.as_ref().map(|w| &w.traffic)) {
+        log(line);
+    }
     serve(cfg, world).await
 }
 

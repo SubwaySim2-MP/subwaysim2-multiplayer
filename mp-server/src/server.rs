@@ -50,7 +50,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::{MapCheck, Verdict};
-use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans, Bucket, Connections, Strikes};
+use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans, Bucket, Connections, Rules, Strikes};
 use crate::web;
 use crate::world::traffic::{Offence, State};
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
@@ -207,10 +207,8 @@ pub struct Config {
     /// 0: no WebSocket listener
     pub ws_port: u16,
     pub max_players: usize,
-    /// players from one address (0: any number; local addresses always)
-    pub max_players_per_address: usize,
-    /// s without any input until a player is removed (0: never)
-    pub afk_kick: f64,
+    /// about players who disturb others
+    pub rules: Rules,
     pub map_name: String,
     /// players must log in with it (None: open server)
     pub password: Option<String>,
@@ -604,7 +602,7 @@ impl Server {
             reject(self, "Server is full".into());
             return;
         }
-        let per_address = self.cfg.max_players_per_address;
+        let per_address = self.cfg.rules.max_players_per_address;
         if let Some(ip) = ip.filter(|&ip| per_address > 0 && !is_local(ip)) {
             let same = self.peers.keys().filter(|&&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).count();
             if same >= per_address {
@@ -828,7 +826,9 @@ impl Server {
         let why = match what {
             Offence::Astray => {
                 log(format!("{name} drives train {train_id} where it has no way"));
-                self.tell(addr, "Your train is not on its route. Drive back within a minute, or the server takes it back");
+                let left = self.world.as_ref().map_or(0.0, |w| w.traffic.wrong_way_take_back);
+                let left = describe_duration(Duration::from_secs_f64(left));
+                self.tell(addr, &format!("Your train is not on its route. Drive back within {left}, or the server takes it back"));
                 return;
             }
             Offence::Idle => "doesn't drive on",
@@ -849,7 +849,7 @@ impl Server {
         if ok {
             log(format!("Train {train_id} taken back from {name}{}", if too_often { ", who has to wait for the next one" } else { "" }));
             let pause = if too_often {
-                format!(". You can take over a train again in {}", describe_duration(moderation::STRIKE_PAUSE))
+                format!(". You can take over a train again in {}", describe_duration(self.cfg.rules.strike_pause))
             } else {
                 String::new()
             };
@@ -872,13 +872,14 @@ impl Server {
 
     /// Players who do nothing for a long time take up a place: asked first, then removed.
     fn check_afk(&mut self, now: Instant) {
-        if self.cfg.afk_kick <= 0.0 {
+        let afk_kick = self.cfg.rules.afk_kick;
+        if afk_kick <= 0.0 {
             return;
         }
         for addr in self.peer_addrs() {
             let Some(peer) = self.peers.get_mut(&addr) else { continue };
             // nobody can do anything while the map loads
-            let limit = if peer.loading { self.cfg.afk_kick.max(LOADING_TIMEOUT) } else { self.cfg.afk_kick };
+            let limit = if peer.loading { afk_kick.max(LOADING_TIMEOUT) } else { afk_kick };
             let idle = now.saturating_duration_since(peer.active).as_secs_f64();
             let warning = AFK_WARNING.min(limit / 2.0);
             if idle >= limit {
@@ -1282,6 +1283,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
     tokio::spawn(signals(tx.clone()));
 
     let start = world.as_ref().map_or_else(Instant::now, World::server_start);
+    let strikes = Strikes::new(cfg.rules.strikes, cfg.rules.strike_pause);
     let mut server = Server {
         cfg,
         udp,
@@ -1289,7 +1291,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         ws_auth: HashMap::new(),
         auth_failures: HashMap::new(),
         bans: Bans::default(),
-        strikes: Strikes::default(),
+        strikes,
         udp_refused: HashSet::new(),
         own_addresses: (HashSet::new(), None),
         peers: HashMap::new(),

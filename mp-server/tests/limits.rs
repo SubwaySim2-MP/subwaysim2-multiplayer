@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use mp_proto::{decode, encode, msg, unframe, Data, PROTOCOL_VERSION};
+use mp_server::moderation::Rules;
 use mp_server::server::{serve, Config};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -19,8 +20,7 @@ async fn start(afk_kick: f64) -> String {
         port: 0,
         ws_port,
         max_players: 4,
-        max_players_per_address: 1,
-        afk_kick,
+        rules: Rules { max_players_per_address: 1, afk_kick, ..Rules::default() },
         map_name: String::new(),
         password: None,
         web_map: false,

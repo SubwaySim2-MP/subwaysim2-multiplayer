@@ -12,6 +12,11 @@
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
 //! check_map_mod = false        # let players with another version of the map's mod in
 //! idle_takeover = 180          # s until the AI drives for a player who stands at a clear signal, 0: never
+//! idle_take_back = 90          # s until the server takes the train back if that doesn't help, 0: never
+//! wrong_way_take_back = 60     # s until it takes a train back that is not on its route, 0: never
+//! strikes = 3                  # held up trains until a player has to wait for the next one, 0: never
+//! strike_pause = 10            # min they wait
+//! keep_apart = true            # players' trains can't be driven into others
 //!
 //! # Repaints: for a composition a timetable asks for, the compositions spawned instead,
 //! # with weights (a repaint mod's trainComposition, see the game's sample repaint mods).
@@ -26,17 +31,18 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use mp_proto::version;
 
 use crate::gamedata::GameData;
-use crate::world::traffic::{Repaints, IDLE_TAKEOVER};
+use crate::moderation::Rules;
+use crate::world::fmt_g;
+use crate::world::traffic::{Repaints, Traffic, IDLE_GRACE, IDLE_TAKEOVER, STRAY_TIME};
 
 pub const DEFAULT_FILE: &str = "mp-server.toml";
-/// s without any input until a player is removed (afk_kick)
-pub const AFK_KICK: f64 = 20.0 * 60.0;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -60,6 +66,19 @@ pub struct FileConfig {
     /// seconds until the AI drives for a player who stands although the signal lets the
     /// train go; 0: never (default: 180)
     pub idle_takeover: Option<u32>,
+    /// seconds the AI then has to get on until the server takes the train back; 0: never
+    /// (default: 90)
+    pub idle_take_back: Option<u32>,
+    /// seconds a player has to come back from where the train has no way until the server
+    /// takes it back; 0: never (default: 60)
+    pub wrong_way_take_back: Option<u32>,
+    /// trains a player may hold up within half an hour until they have to wait for the next
+    /// one; 0: any number (default: 3)
+    pub strikes: Option<usize>,
+    /// minutes they wait (default: 10)
+    pub strike_pause: Option<u32>,
+    /// players' trains can't be driven into others, or back more than 50 m (default: yes)
+    pub keep_apart: Option<bool>,
     /// composition -> repaint composition -> weight
     pub repaints: BTreeMap<String, BTreeMap<String, f64>>,
 }
@@ -99,14 +118,54 @@ impl FileConfig {
         }
     }
 
-    /// Seconds without any input until a player is removed, 0: never.
-    pub fn afk_kick(&self) -> f64 {
-        self.afk_kick.map_or(AFK_KICK, |minutes| f64::from(minutes) * 60.0)
+    /// What the server does about players who disturb others.
+    pub fn rules(&self) -> Rules {
+        let d = Rules::default();
+        Rules {
+            max_players_per_address: self.max_players_per_address.unwrap_or(d.max_players_per_address),
+            afk_kick: self.afk_kick.map_or(d.afk_kick, |minutes| f64::from(minutes) * 60.0),
+            strikes: self.strikes.unwrap_or(d.strikes),
+            strike_pause: self.strike_pause.map_or(d.strike_pause, |minutes| Duration::from_secs(u64::from(minutes) * 60)),
+        }
     }
 
-    /// Seconds an idle player's train may stand at a clear signal, 0: as long as they like.
-    pub fn idle_takeover(&self) -> f64 {
-        self.idle_takeover.map_or(IDLE_TAKEOVER, f64::from)
+    /// The same for the trains they drive.
+    pub fn apply_to_traffic(&self, traffic: &mut Traffic) {
+        traffic.idle_takeover = self.idle_takeover.map_or(IDLE_TAKEOVER, f64::from);
+        traffic.idle_take_back = self.idle_take_back.map_or(IDLE_GRACE, f64::from);
+        traffic.wrong_way_take_back = self.wrong_way_take_back.map_or(STRAY_TIME, f64::from);
+        traffic.keep_apart = self.keep_apart.unwrap_or(true);
+    }
+
+    /// The rules for the log, one line each.
+    pub fn describe_rules(rules: &Rules, traffic: Option<&Traffic>) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(t) = traffic {
+            lines.push(match (t.idle_takeover, t.idle_take_back) {
+                (s, _) if s <= 0.0 => "Idle players: may stand as long as they like (idle_takeover = 0)".to_string(),
+                (s, back) => format!(
+                    "Idle players: the AI drives after {} s at a clear signal, the train is {}",
+                    fmt_g(s),
+                    if back > 0.0 { format!("taken back after another {} s", fmt_g(back)) } else { "not taken back (idle_take_back = 0)".into() }
+                ),
+            });
+            lines.push(match t.wrong_way_take_back {
+                s if s > 0.0 => format!("Wrong ways: the train is taken back after {} s", fmt_g(s)),
+                _ => "Wrong ways: the train is not taken back (wrong_way_take_back = 0)".to_string(),
+            });
+            if !t.keep_apart {
+                lines.push("Players can drive into other trains (keep_apart = false)".to_string());
+            }
+            lines.push(match (rules.strikes, rules.strike_pause.as_secs() / 60) {
+                (0, _) | (_, 0) => "Holding up others: no wait for the next train".to_string(),
+                (n, pause) => format!("Holding up others: {n} times in half an hour, then {pause} min without a train"),
+            });
+        }
+        lines.push(match rules.afk_kick {
+            s if s > 0.0 => format!("Absent players: removed after {} min without input", fmt_g(s / 60.0)),
+            _ => "Absent players: may stay as long as they like (afk_kick = 0)".to_string(),
+        });
+        lines
     }
 
     /// The repaint table for the traffic, and warnings about it. With game data, names it
@@ -187,6 +246,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rules() {
+        let r = FileConfig::default().rules();
+        assert_eq!((r.max_players_per_address, r.afk_kick, r.strikes, r.strike_pause.as_secs()), (4, 1200.0, 3, 600));
+        let off = "max_players_per_address = 0\nafk_kick = 0\nstrikes = 0\nstrike_pause = 0";
+        let r = FileConfig::parse(off).unwrap().rules();
+        assert_eq!((r.max_players_per_address, r.afk_kick, r.strikes, r.strike_pause.as_secs()), (0, 0.0, 0, 0));
+        let r = FileConfig::parse("afk_kick = 45\nstrikes = 5\nstrike_pause = 2").unwrap().rules();
+        assert_eq!((r.afk_kick, r.strikes, r.strike_pause.as_secs()), (2700.0, 5, 120));
+        assert!(FileConfig::describe_rules(&r, None).contains(&"Absent players: removed after 45 min without input".to_string()));
+        // what is in the example file is what counts without one
+        let example = include_str!("../../mp-server.example.toml");
+        let line = |key: &str| {
+            let start = format!("# {key} = ");
+            let value = example.lines().find_map(|l| l.strip_prefix(start.as_str())).unwrap_or_else(|| panic!("{key} is not in the example"));
+            format!("{key} = {value}\n")
+        };
+        let keys = ["max_players_per_address", "afk_kick", "strikes", "strike_pause", "idle_takeover", "idle_take_back", "wrong_way_take_back", "keep_apart"];
+        let c = FileConfig::parse(&keys.map(line).concat()).unwrap();
+        assert_eq!(format!("{:?}", c.rules()), format!("{:?}", Rules::default()));
+        assert_eq!(
+            (c.idle_takeover, c.idle_take_back, c.wrong_way_take_back, c.keep_apart),
+            (Some(IDLE_TAKEOVER as u32), Some(IDLE_GRACE as u32), Some(STRAY_TIME as u32), Some(true))
+        );
+    }
+
+    #[test]
     fn parse_and_table() {
         let c = FileConfig::parse(
             r#"
@@ -211,12 +296,6 @@ web_map = true
         assert_eq!(c.password(), None);
         assert_eq!(c.max_players, Some(4));
         assert!(c.web_map && !FileConfig::default().web_map);
-        assert_eq!(c.afk_kick(), AFK_KICK);
-        assert_eq!(FileConfig::parse("afk_kick = 0").unwrap().afk_kick(), 0.0);
-        assert_eq!(FileConfig::parse("afk_kick = 45").unwrap().afk_kick(), 2700.0);
-        assert_eq!(c.idle_takeover(), IDLE_TAKEOVER);
-        assert_eq!(FileConfig::parse("idle_takeover = 0").unwrap().idle_takeover(), 0.0);
-        assert_eq!(FileConfig::parse("idle_takeover = 300").unwrap().idle_takeover(), 300.0);
         assert!(FileConfig::parse("idle_takeover = -1").is_err());
         let min = |text: &str| FileConfig::parse(text).unwrap().min_mod_version();
         assert_eq!(c.min_mod_version().as_deref(), Ok(version::MIN_MOD_VERSION));

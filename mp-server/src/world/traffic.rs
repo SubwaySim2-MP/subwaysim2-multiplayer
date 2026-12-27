@@ -121,10 +121,10 @@ pub const IDLE_TAKEOVER: f64 = 180.0; // s (real time) a player's train may stan
 const IDLE_WARNING: f64 = 60.0; // s before that its driver is warned
 const IDLE_PROGRESS: f64 = 100.0; // m a train has to get on for its driver not to count as idle: creeping is no driving
 const IDLE_SPEED: f64 = 1.0; // m/s: at this speed the time stands still until it has got that far
-const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game has to get on, then the server takes the train back
+pub const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game has to get on, then the server takes the train back (idle_take_back)
 const TURN_TIME: f64 = 120.0; // s (real time) a player has for changing ends besides the walk, before standing counts
 const STRAY_DISTANCE: f64 = 50.0; // m a player may drive where the train has no way before a warning
-const STRAY_TIME: f64 = 60.0; // s (real time) after it to come back, then the server takes the train back
+pub const STRAY_TIME: f64 = 60.0; // s (real time) after it to come back, then the server takes the train back (wrong_way_take_back)
 const BODY_GAP: f64 = 0.5; // m a player's train stays away from another one at least
 const BODY_LOOK: f64 = 500.0; // m ahead of it to look for one
 const BODY_INSIDE: f64 = 5.0; // m: deeper inside each other they are there already, it may drive out
@@ -924,6 +924,13 @@ pub struct Traffic {
     pub offences: Vec<(u16, u16, Offence)>,
     /// s (real time) until the AI drives for a player who could go on but stands, 0: never
     pub idle_takeover: f64,
+    /// s (real time) the AI then has to get on until the server takes the train back, 0: never
+    pub idle_take_back: f64,
+    /// s (real time) a player has to come back from where the train has no way until the server
+    /// takes it back, 0: never
+    pub wrong_way_take_back: f64,
+    /// players' trains can't be driven into others, or back without end
+    pub keep_apart: bool,
     block_signals: HashMap<SegId, Vec<f64>>,
     /// main signals with routes, by directed segment: (distance, signal index)
     route_signals: HashMap<SegId, Vec<(f64, usize)>>,
@@ -1098,6 +1105,9 @@ impl Traffic {
             notices: Vec::new(),
             offences: Vec::new(),
             idle_takeover: IDLE_TAKEOVER,
+            idle_take_back: IDLE_GRACE,
+            wrong_way_take_back: STRAY_TIME,
+            keep_apart: true,
             log,
             block_signals,
             route_signals,
@@ -4819,6 +4829,10 @@ impl Traffic {
     /// into them, whatever its driver's game reports. The furthest it may move back is
     /// PLAYER_BACK_MAX in all, not each time.
     fn look_around(&mut self, train: &mut Train) {
+        if !self.keep_apart {
+            (train.room_odo, train.room_back) = (f64::INFINITY, PLAYER_BACK_MAX);
+            return;
+        }
         self.physical_occupancy(train);
         let physical = self.physical.take().unwrap();
         // the other trains on a segment, in its own direction
@@ -4857,13 +4871,14 @@ impl Traffic {
     /// last tick): a warning, then the server takes it back. The others see it stand where it
     /// was, and its routes would block the line for good.
     fn watch_stray(&mut self, train: &mut Train, off: bool, metres: f64, real: f64) {
-        if train.report_new && !off {
+        let limit = self.wrong_way_take_back;
+        if limit <= 0.0 || train.report_new && !off {
             (train.stray, train.stray_for) = (0.0, None);
             return;
         }
         if let Some(s) = train.stray_for {
             train.stray_for = Some(s + real);
-            if s < STRAY_TIME && s + real >= STRAY_TIME {
+            if s < limit && s + real >= limit {
                 self.offences.push((train.driver.unwrap_or(0), train.id, Offence::Lost));
             }
         } else if off {
@@ -5132,9 +5147,9 @@ impl Traffic {
         let driver = train.driver.unwrap_or(0);
         if let Some(s) = train.relieved {
             // the AI changes ends too, if it has to
-            let grace = IDLE_GRACE + if train.cab_rear_leads != train.rear_leads { walk + TURN_DEACTIVATE + TURN_ACTIVATE } else { 0.0 };
+            let grace = self.idle_take_back + if train.cab_rear_leads != train.rear_leads { walk + TURN_DEACTIVATE + TURN_ACTIVATE } else { 0.0 };
             train.relieved = Some(s + real);
-            if s < grace && s + real >= grace {
+            if self.idle_take_back > 0.0 && s < grace && s + real >= grace {
                 self.offences.push((driver, train.id, Offence::Stalled));
             }
             return;
@@ -7026,6 +7041,9 @@ mod tests {
         let again = run(&mut tr, 200, false);
         assert_eq!(again, vec![(Offence::Astray, 9), (Offence::Lost, 129)], "a minute later");
         assert!(tr.trains[&id].odo >= odo - 0.01 && tr.trains[&id].speed == 0.0, "for the others it stands");
+        assert!(run(&mut tr, 200, true).is_empty(), "came back once more");
+        tr.wrong_way_take_back = 0.0;
+        assert!(run(&mut tr, 300, false).is_empty(), "switched off");
         assert!(tr.hand_back(id, Some(7)));
     }
 
@@ -7104,6 +7122,27 @@ mod tests {
         }
         println!("{} wild trains, at another one {touched} times, moved back {far:.1} m at most", wild.len());
         assert!(far > 10.0 && far <= PLAYER_BACK_MAX + 0.1, "{far} m");
+
+        // switched off: into the next one
+        tr.keep_apart = false;
+        let mut inside = false;
+        for _ in 0..600 {
+            for &(id, p) in &wild {
+                let Some(t) = tr.trains.get(&id) else { continue };
+                let at = (t.front.0, t.front.1 + 7.5);
+                if at.1 < tr.router.length(at.0) {
+                    tr.player_report(id, p, at.0, at.1, 15.0, false);
+                } else if let Some(&seg) = t.route.get(1) {
+                    tr.player_report(id, p, seg, at.1 - tr.router.length(at.0), 15.0, false);
+                }
+            }
+            step(&mut tr);
+            inside |= tr.check_overlaps().iter().any(|pair| !before.contains(pair) && wild.iter().any(|w| w.0 == pair.0 || w.0 == pair.1));
+            if inside {
+                break;
+            }
+        }
+        assert!(inside, "keep_apart = false changes nothing");
     }
 
     /// A player who passed a red signal is put back before it by the client: the server's

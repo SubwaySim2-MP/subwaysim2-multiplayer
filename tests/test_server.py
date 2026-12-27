@@ -144,7 +144,8 @@ def password_checks():
     tmp = tempfile.mkdtemp(prefix="mp_pw_")
     cfg = os.path.join(tmp, "mp-server.toml")
     with open(cfg, "w", encoding="utf-8") as f:
-        f.write('name = "Locked test"\nmap = "Berlin"\npassword = "Gleis 3 ¾"\nmax_players = 3\nmin_mod_version = "99.1"\n')
+        f.write('name = "Locked test"\nmap = "Berlin"\npassword = "Gleis 3 ¾"\nmax_players = 3\nmin_mod_version = "99.1"\n'
+                'afk_kick = 45\nidle_take_back = 0\nstrikes = 2\nstrike_pause = 5\nkeep_apart = false\n')
         for c in used:
             f.write(f'\n[repaints."{c}"]\n"Repaint_{c}" = 1\n')
     server = H.Proc("pw-server", [H.binary("mp-server"), "--config", cfg, "--port", str(PW_UDP), "--ws-port", str(PW_WS),
@@ -156,6 +157,8 @@ def password_checks():
         check(H.wait(60, lambda: server.has("WebSocket (mp-relay")), "server with config file up")
         check(server.has("Config: ") and server.has("'Locked test'") and server.has("max 3 players")
               and server.has("World starts 2026-12-16 07:00"), "name, map and max players from the config file")
+        check(server.has("removed after 45 min without input") and server.has("not taken back (idle_take_back = 0)")
+              and server.has("2 times in half an hour, then 5 min") and server.has("keep_apart = false"), "the rules from the config file")
         check(server.has("Repaints: ") and server.has("is not in the game data"),
               "repaints loaded; unknown repaint names reported")
         out = subprocess.run([H.binary("mp-launcher"), "info", f"127.0.0.1:{PW_WS}"], capture_output=True, text=True, timeout=30)
