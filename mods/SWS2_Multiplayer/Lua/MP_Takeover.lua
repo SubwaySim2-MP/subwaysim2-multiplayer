@@ -317,7 +317,11 @@ function MP_Takeover:guard(ai, timetable)
 			return;		-- updateNoPause decides what comes next
 		end;
 		composition.mpNoDestroy = true;
+		-- at stops with leaveCab the game's AI waits until the player has got off
+		-- (TrainAIController.updateWaitForDeparture): one who is away would block the line
+		rawset(composition, "isPlayerInside", function() return false; end);
 		local ok, err = pcall(update, controller, dt);
+		rawset(composition, "isPlayerInside", nil);
 		composition.mpNoDestroy = nil;
 		if not ok then
 			error(err, 0);

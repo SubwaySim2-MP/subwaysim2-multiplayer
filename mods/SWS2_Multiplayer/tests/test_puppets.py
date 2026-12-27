@@ -93,6 +93,7 @@ function TrainAIController:update(dt)
   if self.timetable.runAIService and not self.timetable:shouldRunForCurrentDensity() then
     self.trainComposition:destroy(true); return
   end
+  self.playerInside = self.trainComposition:isPlayerInside()
   if self.wantDestroy then self.trainComposition:destroy(true) end
   if self.finished then self:onTimetableCompleted(); return end
   if self.drive then self.trainComposition:setCurrentSpeed(self.drive) end
@@ -101,6 +102,8 @@ function TrainAIController:onTimetableCompleted() self.trainComposition:destroy(
 function Composition:getCurrentSpeed(abs) return abs and math.abs(self.currentSpeed) or self.currentSpeed end
 function Composition:destroy() self.killPending = true end
 function Composition:foreachVehicle(f) for _, v in ipairs(self.vehicles) do f(v) end end
+function Composition:isPlayerInside() return true end
+function readyCalls() local e = puppet().vehicles[1].events; return e and e.onAIReadyForDeparture or 0 end
 function Composition:callEvent(name) self.events[name] = (self.events[name] or 0) + 1 end
 function Composition:allDoorsClosed()
   for _, v in ipairs(self.vehicles) do if v.dm.closed ~= true then return false end end
@@ -112,6 +115,7 @@ DoorManager = {}
 platformA = { platformSide = 1, vehicles = {} }
 Vehicle = {}
 Vehicle.__index = Vehicle
+function Vehicle:callEvent(name) self.events = self.events or {}; self.events[name] = (self.events[name] or 0) + 1 end
 function Vehicle:getComponent(class) if class == DoorManager then return self.dm end end
 function Vehicle:getCurrentStation()
   if self.composition.currentSpeed == 0 then platformA.vehicles[self] = 2; return "Alex", platformA end
@@ -594,6 +598,7 @@ def main():
           "holds while the doors close")
     run(3)
     check(L.eval("puppet().vehicles[1].dm.closed") is True and g.puppet().x > x_before + 1, "doors shut, then drives on")
+    check(L.eval("readyCalls()") == 1, "and the cars were told once that it leaves (HK: brake release sound)")
     check(L.eval("puppet().vehicles[1].passengerCount") == 56, "load after departure: 70 % of 80 seats")
     check(L.eval("puppet().pis") == 2 and L.eval("puppet().announced") is None, "displays still at stop 2 right after departure")
     run(8)
@@ -1014,6 +1019,10 @@ def main():
     check(L.eval("MP_Takeover.getMode()") == "ai" and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0
           and L.eval("lastMessage()") == "The AI drives U2 (26-12-16_MB:0480_Zo:0500), as you didn't drive on. You can take control again.",
           "then the local AI drives, the player is told")
+    c = g.puppet()
+    c.step(c, dt)
+    check(L.eval("puppet().aiController.playerInside") is False and L.eval("puppet():isPlayerInside()") is True,
+          "it does not wait for the player to get off, everything else still knows who is inside")
     L.execute("n = #freePlay.messages; MP_Takeover:onIdle({ trainId = 5, seconds = 60 })")
     check(L.eval("#freePlay.messages == n"), "no more warnings while it does")
     L.execute("MP_Takeover:prompt(freePlay, cab); freePlay.yes()")

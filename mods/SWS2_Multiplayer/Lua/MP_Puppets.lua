@@ -744,6 +744,7 @@ function MP_PuppetController:drive(dt)
 	self:updateCargo(state);
 	self:updateParked(state);
 	self:keepEmpty(dt);
+	self:watchDeparture(state);
 
 	if self:updateDoors(state, dt) then
 		composition:setCurrentSpeed(0);		-- doors still closing
@@ -1229,6 +1230,26 @@ function MP_PuppetController:applyLoad(load)
 	end);
 end;
 
+--- The train is about to leave its stop, as the game's AI tells its cars then
+--- (TrainAIController.callOnAIReadyForDeparture): Berlin's HK trains release their brakes audibly.
+function MP_PuppetController:readyForDeparture()
+	self.leavesWithoutDoors = nil;
+	self.trainComposition:foreachVehicle(function(vehicle)
+		vehicle:callEvent("onAIReadyForDeparture");
+	end);
+end;
+
+--- A train that opens no doors at its stop: nobody tells the clients when it leaves, it moves off.
+function MP_PuppetController:watchDeparture(state)
+	if state.driverId ~= nil or self.doorPhase ~= "closed" then
+		self.leavesWithoutDoors = nil;
+	elseif state.doors == "closed" and self:standsAtStop(state) then
+		self.leavesWithoutDoors = true;
+	elseif self.leavesWithoutDoors and math.abs(self.lastSpeed) >= 0.1 then
+		self:readyForDeparture();
+	end;
+end;
+
 --- Door handling at stops.
 ---@return boolean hold the train is not ready to move (doors closing)
 function MP_PuppetController:updateDoors(state, dt)
@@ -1261,6 +1282,7 @@ function MP_PuppetController:updateDoors(state, dt)
 		if self.newTripAt ~= nil and self.doorPhase == "open" and now() - self.newTripAt > NEW_TRIP_WAIT
 				and self.cabChangeAt == nil and self.trainComposition:getActiveCab() ~= nil then
 			self.newTripAt = nil;
+			self:readyForDeparture();		-- the trip before is over
 			self:unlockDoors(state, true);
 		end;
 		return false;
@@ -1290,6 +1312,9 @@ function MP_PuppetController:updateDoors(state, dt)
 		self.doorPhase = "closed";
 		self.doorTimer = 0;
 		self:applyLoad(state.load);
+		if state.driverId == nil then
+			self:readyForDeparture();
+		end;
 	end;
 
 	if state.doors == "closed" then
