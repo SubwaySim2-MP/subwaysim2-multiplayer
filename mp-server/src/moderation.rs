@@ -1,4 +1,5 @@
-//! Against players who disturb others: bans. The server decides what to do with it.
+//! Against players who disturb others: bans, and a pause for players who
+//! keep leaving trains standing. The server decides what to do with it.
 //!
 //! There are no accounts: a player is known by the address only. Bans live in memory, a
 //! restart of the server ends them.
@@ -10,6 +11,12 @@ use std::time::{Duration, Instant};
 /// How long a ban lasts when the console doesn't say.
 pub const BAN_DEFAULT: Duration = Duration::from_secs(24 * 3600);
 const BAN_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// Trains taken from one player within STRIKE_TIME until it has to wait STRIKE_PAUSE for the
+/// next one.
+pub const STRIKES: usize = 3;
+pub const STRIKE_TIME: Duration = Duration::from_secs(30 * 60);
+pub const STRIKE_PAUSE: Duration = Duration::from_secs(10 * 60);
 
 /// What stands for one player in bans: the address, of IPv6 the network
 /// (a home gets a whole /64 and changes the address in it all the time).
@@ -109,6 +116,46 @@ impl Bans {
     }
 }
 
+/// Who may not take over a train for now, by `key`: the address, or the player where that says
+/// nothing.
+#[derive(Default)]
+pub struct Strikes {
+    given: HashMap<String, Vec<Instant>>,
+    paused: HashMap<String, Instant>,
+}
+
+impl Strikes {
+    /// A train stood too long because of this player. True: that was once too often.
+    pub fn add(&mut self, key: &str) -> bool {
+        self.add_at(key, Instant::now())
+    }
+
+    fn add_at(&mut self, key: &str, now: Instant) -> bool {
+        self.given.retain(|_, v| {
+            v.retain(|&t| now.saturating_duration_since(t) < STRIKE_TIME);
+            !v.is_empty()
+        });
+        let given = self.given.entry(key.to_string()).or_default();
+        given.push(now);
+        if given.len() < STRIKES {
+            return false;
+        }
+        self.given.remove(key);
+        self.paused.insert(key.to_string(), now + STRIKE_PAUSE);
+        true
+    }
+
+    /// How long the player still has to wait.
+    pub fn paused(&mut self, key: &str) -> Option<Duration> {
+        self.paused_at(key, Instant::now())
+    }
+
+    fn paused_at(&mut self, key: &str, now: Instant) -> Option<Duration> {
+        self.paused.retain(|_, &mut until| until > now);
+        self.paused.get(key).map(|&until| until - now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +202,19 @@ mod tests {
         assert!(b.remove(ip("203.0.113.7")) && !b.remove(ip("203.0.113.7")));
         b.add(ip("203.0.113.9"), Duration::ZERO, "Dora", "");
         assert!(b.check(ip("203.0.113.9")).is_none() && b.list().is_empty(), "over");
+    }
+
+    #[test]
+    fn strikes_and_pause() {
+        let start = Instant::now();
+        let at = |min: u64| start + Duration::from_secs(min * 60);
+        let mut s = Strikes::default();
+        assert!(!s.add_at("a", at(0)) && !s.add_at("a", at(20)) && !s.add_at("b", at(20)));
+        assert!(!s.add_at("a", at(31)), "the first one is too long ago");
+        assert!(s.add_at("a", at(32)));
+        assert_eq!(s.paused_at("a", at(33)), Some(STRIKE_PAUSE - Duration::from_secs(60)));
+        assert_eq!(s.paused_at("b", at(33)), None);
+        assert_eq!(s.paused_at("a", at(43)), None);
+        assert!(!s.add_at("a", at(44)), "counts from the start again");
     }
 }

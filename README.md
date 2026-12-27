@@ -115,6 +115,8 @@ server then refuses to ban a player, `kick` still works.
   is clear gets a warning, and a minute later the AI drives the train in that player's game,
   until they take control again. At the end of the service, or if they don't answer the summary, the
   server gets the train back. `idle_takeover = 180` sets the seconds, 0 switches it off.
+  Creeping counts as standing. If the train still doesn't get on, the server takes it back;
+  three times within half an hour, and the player waits 10 minutes for the next train.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:

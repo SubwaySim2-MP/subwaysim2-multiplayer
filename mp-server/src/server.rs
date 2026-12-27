@@ -26,7 +26,8 @@
 //! game on the server's own PC gets through (its broadcast comes from one of this PC's
 //! addresses, not loopback); LAN players use the launcher.
 //!
-//! Moderation (see `moderation`): the console can kick and ban players.
+//! Moderation (see `moderation`): the console can kick and ban players, and players
+//! who keep leaving trains standing lose them.
 //!
 //! All state lives in one task: the socket tasks and the console send `Event`s to it.
 
@@ -48,9 +49,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::{MapCheck, Verdict};
-use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans};
+use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word, Bans, Strikes};
 use crate::web;
-use crate::world::traffic::State;
+use crate::world::traffic::{Offence, State};
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset, Out, World};
 
 /// until an unacknowledged message is sent again: before the ping is known, and the limits
@@ -200,6 +201,7 @@ pub struct Server {
     /// wrong passwords by address: (count, last)
     auth_failures: HashMap<IpAddr, (u32, Instant)>,
     bans: Bans,
+    strikes: Strikes,
     /// UDP senders turned away (password; logged once each)
     udp_refused: HashSet<SocketAddr>,
     /// this PC's addresses (password: the only UDP senders let in), and when last read
@@ -618,9 +620,13 @@ impl Server {
             }
             msg::TAKEOVER_REQUEST => {
                 let train_id = data.int("trainId") as u16;
-                let (ok, reason, out) = match self.world.as_mut() {
-                    None => (false, "the server runs no trains".to_string(), vec![]),
-                    Some(w) => w.request_takeover(pid, train_id),
+                let key = self.strike_key(addr, pid);
+                let (ok, reason, out) = match (self.strikes.paused(&key), self.world.as_mut()) {
+                    (Some(wait), _) => {
+                        (false, format!("your trains held up the others too often, wait {}", describe_duration(wait)), vec![])
+                    }
+                    (_, None) => (false, "the server runs no trains".to_string(), vec![]),
+                    (_, Some(w)) => w.request_takeover(pid, train_id),
                 };
                 self.world_log();
                 self.send_reliable(
@@ -725,7 +731,50 @@ impl Server {
         self.broadcast_reliable(msg::CHAT, &Data::new().with("fromId", 0).with("text", &text));
     }
 
+    /// Chat message from the server to one player.
+    fn tell(&mut self, addr: PeerAddr, text: &str) {
+        self.send_reliable(addr, msg::CHAT, Data::new().with("fromId", 0).with("text", sanitize(text, MAX_CHAT_LENGTH)));
+    }
+
     // -- moderation ------------------------------------------------------------------------
+
+    /// Who a player's strikes count for: the address, so that joining again doesn't help.
+    fn strike_key(&self, addr: PeerAddr, player: u16) -> String {
+        match self.ip_of(addr).filter(|&ip| !is_local(ip)) {
+            Some(ip) => address_key(ip).to_string(),
+            None => format!("player {player}"),
+        }
+    }
+
+    /// Players who hold up the others (see `traffic::Offence`): their train is taken back; who
+    /// does it again and again has to wait for the next one.
+    fn on_offence(&mut self, player: u16, train_id: u16, what: Offence) {
+        let Some((addr, name)) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone())) else { return };
+        let why = match what {
+            Offence::Idle => "doesn't drive on",
+            Offence::Stalled => "still doesn't get on",
+        };
+        log(format!("{name}'s train {train_id} {why}"));
+        // what follows a warning that counted already doesn't count again
+        let key = self.strike_key(addr, player);
+        let too_often = what != Offence::Stalled && self.strikes.add(&key);
+        if what == Offence::Idle && !too_often {
+            return; // the AI drives in the player's game
+        }
+        let Some(w) = self.world.as_mut() else { return };
+        let (ok, out) = w.hand_back(Some(player), train_id);
+        self.world_log();
+        self.send_world(out);
+        if ok {
+            log(format!("Train {train_id} taken back from {name}{}", if too_often { ", who has to wait for the next one" } else { "" }));
+            let pause = if too_often {
+                format!(". You can take over a train again in {}", describe_duration(moderation::STRIKE_PAUSE))
+            } else {
+                String::new()
+            };
+            self.tell(addr, &format!("The server has taken your train back: it {why}{pause}"));
+        }
+    }
 
     /// Removes a player and tells why; its connection is closed.
     fn kick(&mut self, addr: PeerAddr, reason: &str) {
@@ -808,6 +857,9 @@ impl Server {
                 self.world_log();
                 self.send_world(out);
             }
+        }
+        for (player, train, what) in self.world.as_mut().map(World::take_offences).unwrap_or_default() {
+            self.on_offence(player, train, what);
         }
         if now.duration_since(self.avatars_flushed).as_secs_f64() >= avatars::FLUSH_INTERVAL {
             self.avatars_flushed = now;
@@ -1127,6 +1179,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         ws_auth: HashMap::new(),
         auth_failures: HashMap::new(),
         bans: Bans::default(),
+        strikes: Strikes::default(),
         udp_refused: HashSet::new(),
         own_addresses: (HashSet::new(), None),
         peers: HashMap::new(),

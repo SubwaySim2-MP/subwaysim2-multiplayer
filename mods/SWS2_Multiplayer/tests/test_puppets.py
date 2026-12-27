@@ -1034,6 +1034,17 @@ def main():
     check(L.eval("MP_Takeover.driving") is None and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 1,
           "still away at the end of the service: the server gets the train back, whatever comes next")
 
+    print("== the server takes the train back")
+    L.execute('''MP_World.trains[5].doors = "open"; MP_World.trains[5].driverId = nil; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); sent = {}
+      MP_Takeover:updateNoPause(0.02)''')
+    check(L.eval("MP_Takeover.isDriving(5)") is True, "not named as the driver yet: still ours")
+    L.execute("MP_World.trains[5].driverId = 3; MP_Takeover:updateNoPause(0.02)")
+    check(L.eval("MP_Takeover.isDriving(5)") is True, "named: ours")
+    L.execute("MP_World.trains[5].driverId = nil; MP_Takeover:updateNoPause(0.02)")
+    check(L.eval("MP_Takeover.driving") is None and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0
+          and L.eval("getmetatable(puppet().aiController) == MP_PuppetController"), "taken back: the puppet follows the server, no HANDBACK")
+
     print("== which cab the AI starts from")
     L.execute('''MP_World.trains[5].doors = "open"; MP_World.trains[5].driverId = nil; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
       MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); sent = {}''')

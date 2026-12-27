@@ -119,6 +119,9 @@ const PLAYER_BACK_MAX: f64 = 50.0; // m: the furthest it can (the client puts it
 const PLAYER_BACK_SPEED: f64 = 3.0; // m/s: and no faster
 pub const IDLE_TAKEOVER: f64 = 180.0; // s (real time) a player's train may stand although it may go (idle_takeover)
 const IDLE_WARNING: f64 = 60.0; // s before that its driver is warned
+const IDLE_PROGRESS: f64 = 100.0; // m a train has to get on for its driver not to count as idle: creeping is no driving
+const IDLE_SPEED: f64 = 1.0; // m/s: at this speed the time stands still until it has got that far
+const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game has to get on, then the server takes the train back
 const LIMIT_AHEAD: f64 = 8.0; // m: a lower limit is reached this far before it starts
 
 /// Share of riders per time of day, as the game's Environment.passengerFrequency.
@@ -302,6 +305,15 @@ pub struct Report {
     pub distance: f64,
     pub speed: f64,
     pub doors: bool,
+}
+
+/// What a player does with a train that holds up others (`Traffic::offences`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offence {
+    /// stood too long: the player's game was told to let its AI drive
+    Idle,
+    /// the train still doesn't get on: the server should take it back
+    Stalled,
 }
 
 /// One thing the game would draw by chance for a train; MP_Identity.lua hands it to the
@@ -507,6 +519,11 @@ pub struct Train {
     player_still: f64,
     /// s (real time) it has been standing with a player although it may go
     idle: f64,
+    /// odo from which it has to get on (IDLE_PROGRESS), and the odo at the last look
+    idle_odo: f64,
+    idle_seen: f64,
+    /// s (real time) since its driver's game was told to let the AI drive
+    relieved: Option<f64>,
     player_doors: bool,
     /// the signal at the end of its authority, once a player has passed it (odo)
     passed_end: Option<f64>,
@@ -685,6 +702,14 @@ impl Train {
 
     /// Background traffic: the game keeps the trip out of its menus, but the train runs and
     /// is seen as any other. Players can't take it over.
+    /// Its driver has as long as at first to get on.
+    fn start_idle(&mut self) {
+        self.idle = 0.0;
+        self.idle_odo = self.odo;
+        self.idle_seen = self.odo;
+        self.relieved = None;
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.trip().is_none_or(|t| t.hidden)
     }
@@ -875,6 +900,8 @@ pub struct Traffic {
     /// messages for one player: (player, type, data), all reliable
     pub notices: Vec<(u16, u8, Data)>,
     pub log: Vec<String>,
+    /// players who hold up others: (player, train, what)
+    pub offences: Vec<(u16, u16, Offence)>,
     /// s (real time) until the AI drives for a player who could go on but stands, 0: never
     pub idle_takeover: f64,
     block_signals: HashMap<SegId, Vec<f64>>,
@@ -1049,6 +1076,7 @@ impl Traffic {
             problems: Vec::new(),
             events: Vec::new(),
             notices: Vec::new(),
+            offences: Vec::new(),
             idle_takeover: IDLE_TAKEOVER,
             log,
             block_signals,
@@ -1376,6 +1404,9 @@ impl Traffic {
             report_new: false,
             player_still: 0.0,
             idle: 0.0,
+            idle_odo: 0.0,
+            idle_seen: 0.0,
+            relieved: None,
             passed_end: None,
             player_doors: false,
             parked: false,
@@ -4672,7 +4703,7 @@ impl Traffic {
             train.report = None;
             train.report_new = false;
             train.player_still = 0.0;
-            train.idle = 0.0;
+            train.start_idle();
             train.passed_end = None;
             train.player_doors = train.doors == Doors::Open;
             self.stats.taken_over += 1;
@@ -4950,20 +4981,43 @@ impl Traffic {
         room > DEPARTURE_SIGNAL_RANGE || train.target.is_some_and(|t| t > PLAYER_STOP_TOLERANCE && room >= t - 0.5)
     }
 
-    /// A player who stands although the train may go: first a warning, then the player's
-    /// game lets its AI drive. As long as nothing changes, again after the same time.
+    /// A player whose train doesn't get on although it may go: first a warning, then the
+    /// player's game lets its AI drive. If that doesn't help either, the server should take the
+    /// train back. Creeping is no way out: the time starts anew only IDLE_PROGRESS further on.
     fn watch_idle(&mut self, train: &mut Train, dt: f64, now: f64) {
         let (limit, timescale) = (self.idle_takeover, self.clock.timescale);
-        if limit <= 0.0 || timescale <= 0.0 || train.player_still <= 0.0 || !self.may_go(train, now) {
-            train.idle = 0.0;
+        if limit <= 0.0 || timescale <= 0.0 {
+            train.start_idle();
+            return;
+        }
+        let real = dt / timescale;
+        let walk = train.length / WALK_SPEED;
+        if !self.may_go(train, now) || train.odo >= train.idle_odo + IDLE_PROGRESS {
+            train.start_idle();
+            return;
+        }
+        train.idle_odo = train.idle_odo.min(train.odo); // put back
+        let moved = train.odo - std::mem::replace(&mut train.idle_seen, train.odo);
+        if moved >= IDLE_SPEED * real {
+            return; // on its way: neither longer nor from the start again
+        }
+        let driver = train.driver.unwrap_or(0);
+        if let Some(s) = train.relieved {
+            // the AI changes ends too, if it has to
+            let grace = IDLE_GRACE + if train.cab_rear_leads != train.rear_leads { walk + TURN_DEACTIVATE + TURN_ACTIVATE } else { 0.0 };
+            train.relieved = Some(s + real);
+            if s < grace && s + real >= grace {
+                self.offences.push((driver, train.id, Offence::Stalled));
+            }
             return;
         }
         let before = train.idle;
-        train.idle += dt / timescale;
+        train.idle += real;
         let warn_at = limit - IDLE_WARNING.min(limit / 2.0);
         let left = if train.idle >= limit {
-            train.idle = 0.0;
+            train.relieved = Some(0.0);
             self.stats.player_idle += 1;
+            self.offences.push((driver, train.id, Offence::Idle));
             0.0
         } else if before < warn_at && train.idle >= warn_at {
             limit - warn_at
@@ -4971,7 +5025,7 @@ impl Traffic {
             return;
         };
         let message = Data::new().with("trainId", train.id).with("seconds", left.round() as i64);
-        self.notices.push((train.driver.unwrap_or(0), msg::PLAYER_IDLE, message));
+        self.notices.push((driver, msg::PLAYER_IDLE, message));
     }
 
     /// A player's train leaves its stop: towards the next one, or for its next trip from here.
@@ -6688,6 +6742,53 @@ mod tests {
             step(&mut tr);
         }
         assert!(tr.notices.is_empty(), "switched off");
+    }
+
+    /// Creeping doesn't count as driving on, and a train that doesn't get on with the AI either
+    /// is to be taken back.
+    #[test]
+    fn creeping_players_lose_their_train() {
+        let Some(mut tr) = berlin(7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        };
+        for _ in 0..240 {
+            step(&mut tr);
+        }
+        tr.idle_takeover = 100.0;
+        let ids: Vec<u16> = tr.trains.values().filter(|t| t.state == State::Dwell && t.doors == Doors::Open && !t.is_hidden()).map(|t| t.id).collect();
+        let drivers: Vec<(u16, u16)> = ids.into_iter().zip(1..).filter(|&(id, player)| tr.take_over(id, player).0).collect();
+        let mut seen: HashMap<u16, Vec<(Offence, f64)>> = HashMap::new();
+        for round in 0..1200 {
+            for &(id, player) in &drivers {
+                let Some(t) = tr.trains.get(&id).filter(|t| t.driver.is_some()) else { continue };
+                // 0.2 m/s where it may go
+                let creep = if tr.may_go(t, tr.clock.minutes) { 0.1 } else { 0.0 };
+                let (at, open) = ((t.front.0, t.front.1 + creep), t.doors == Doors::Open);
+                if at.1 < tr.router.length(at.0) {
+                    tr.player_report(id, player, at.0, at.1, creep * 2.0, open);
+                }
+            }
+            step(&mut tr);
+            for (player, id, what) in std::mem::take(&mut tr.offences) {
+                assert!(drivers.contains(&(id, player)));
+                seen.entry(id).or_default().push((what, f64::from(round) * 0.5));
+                if what == Offence::Stalled {
+                    assert!(tr.hand_back(id, Some(player)));
+                }
+            }
+        }
+        let taken: Vec<_> = seen.values().filter(|v| v.len() == 2).collect();
+        assert!(taken.len() > 3, "{} of {} trains taken back", taken.len(), drivers.len());
+        for v in taken {
+            assert!(v[0].0 == Offence::Idle && v[1].0 == Offence::Stalled, "{v:?}");
+            let grace = v[1].1 - v[0].1;
+            assert!((IDLE_GRACE - 1.0..IDLE_GRACE + 1.0).contains(&grace), "taken back {grace} s after the AI was to drive");
+        }
     }
 
     /// A player who passed a red signal is put back before it by the client: the server's

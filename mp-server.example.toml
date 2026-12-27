@@ -39,7 +39,9 @@ web_map = false
 # A player who stands although the departure time is past and the signal is clear holds up
 # the trains behind. After this many seconds the AI drives the train in the player's game;
 # a minute before, the player is warned. The player can take control again whenever the
-# train stands. 0 switches this off.
+# train stands. If the train still doesn't get on, the server takes it back. Three times
+# within half an hour, and the player has to wait 10 minutes for the next train. 0 switches
+# this off.
 # idle_takeover = 180
 
 # Repaints: for a train composition the timetables ask for, the compositions the server

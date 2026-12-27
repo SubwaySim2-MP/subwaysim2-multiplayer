@@ -26,6 +26,8 @@
 -- A player who passes a red signal gets their train put back before it while the screen is
 -- dark (onPassedRed). The game calls it passed only without a substitute signal, an order
 -- to drive on sight or the like.
+-- The server may take a train back from a player, as one that still doesn't get on
+-- (TRAIN_CONTROL, takenBack); its chat message says why.
 -- "Release Train" (menu), the end of the last service, leaving the session or the train
 -- going away give it back to the server; the puppet follows the server again where the
 -- train is.
@@ -749,15 +751,25 @@ function MP_Takeover:promptRelease(freePlay)
 	end, nil);
 end;
 
+--- Has the server taken our train back? It names us as the driver soon after it granted the
+--- take-over, so only afterwards nobody or someone else means that.
+function MP_Takeover:takenBack()
+	local driving, train = self.driving, MP_World.trains[self.driving.trainId];
+	local isOurs = train.driverId ~= nil and train.driverId == MP_Session.server.playerId;
+	driving.confirmed = driving.confirmed or isOurs;
+	return driving.confirmed and not isOurs;
+end;
+
 --- Gives the train back to the server's AI; the puppet follows the server again.
 ---@param reason string for the log
-function MP_Takeover:handBack(reason)
+---@param isTaken boolean|nil the server has it back already
+function MP_Takeover:handBack(reason, isTaken)
 	local driving = self.driving;
 	self.driving = nil;
 	if driving == nil then
 		return false;
 	end;
-	if connection() ~= nil then
+	if connection() ~= nil and not isTaken then
 		MP_Net:sendReliable(connection(), MP_Msg.HANDBACK, { trainId = driving.trainId });
 	end;
 	self.stats.handedBack = self.stats.handedBack + 1;
@@ -929,6 +941,10 @@ function MP_Takeover:updateNoPause(dt)
 		log("Train %d is gone", driving.trainId);
 		MP_Takeover.unguard(driving.composition);
 		self.driving = nil;
+		return;
+	end;
+	if self:takenBack() then
+		self:handBack("taken back by the server", true);
 		return;
 	end;
 	if driving.serviceEnded then

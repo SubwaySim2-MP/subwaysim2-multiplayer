@@ -24,7 +24,7 @@ use crate::gamedata::GameData;
 use crate::mapdata::MapData;
 use clock::WorldClock;
 use relay::Relay;
-use traffic::{Doors, State, Traffic};
+use traffic::{Doors, Offence, State, Traffic};
 
 pub const TICK: f64 = 0.2; // s real time between simulation updates and state messages
 pub const MAX_SUBSTEP: f64 = 0.5; // s simulated per traffic step
@@ -197,6 +197,12 @@ impl World {
             out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train_id).with("playerId", 0)));
         }
         (ok, out)
+    }
+
+    /// Players who held up others since the last call: (player, train, what). Trains to take
+    /// back (Stalled) are still theirs: `hand_back`.
+    pub fn take_offences(&mut self) -> Vec<(u16, u16, Offence)> {
+        std::mem::take(&mut self.traffic.offences)
     }
 
     pub fn player_left(&mut self, player_id: u16) -> Vec<Out> {
