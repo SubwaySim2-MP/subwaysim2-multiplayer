@@ -8,8 +8,10 @@
 --
 -- Vehicles announce in three ways, each is caught where it starts to sound:
 --   AnnouncementSpeakers.playOnTrain		A3L92, A3E, G1E, HK, DT4, DT5
---   PIS.enqueueAnnouncement				AL1, and where a train has no such speakers
---   PCM8000, MMS (UBahnSimBerlin_Gesamt)	F74E, F76E, H97_01: they play on their own components
+--   PIS.enqueueAnnouncement				trains without such speakers (vehicles of mods)
+--   AudioComponent							vehicles of mods with devices of their own (such as the PCM8000):
+--											whatever plays an "AnnouncementArray" on a component of the train.
+--											No mod is named here; its devices need no change.
 --
 -- Sent is what is announced, not which files are played: players can have different
 -- announcement mods, sets (the voice chosen in the cab) and versions of them. Each game looks
@@ -18,8 +20,9 @@
 -- A set's number alone doesn't say which mod it is from, so the mod is sent as well.
 --
 -- No path from another player is ever played unchecked. Paths are sent only for what has no
--- place in the data (the PIS' own lists, stops with an announcement of their own), and are
--- played only if this game's own data has every one of them.
+-- place in the data (the PIS' own lists, stops with an announcement of their own, devices of
+-- mods), and are played only if every one of them is in this game's own data or from the folder
+-- of a mod that is installed here.
 --
 -- Events (level 3 of MP_Vehicle, { car, key, num, text }); car: where the driver's cab is, 0 none
 --   say	text = speaker|content type|set|mod of the set|exit side (L, R or "")|place...[\n clips]
@@ -32,8 +35,11 @@
 --				m|<id>									Hamburg's extra announcements
 --			clips: paths joined by |, if the stop changed the list
 --   ann	text = paths joined by |, num as above: a list of the PIS without a place in the data
---   pcm	text = <clip>|<pitch>, num = 1 outside + 2 inside + 4 cab loudspeaker
---   mms	text = <clip>, num = delay
+--   snd	a device of a mod plays: text = component\npaths joined by |\nsettings joined by |
+--			num = the cars whose component of that name plays it, 1 + 2 + 4 + ... (car: the first)
+--			setting = f (float), i (integer) or b (true/false), its name, "=", its value
+--   snp	its settings change while it plays (volume, ...): text = component\nsettings, num as snd
+--   snx	it is stopped before its end: text = component, num as snd
 --
 -- Not sent: microphone recordings (a sound only the driver's game has), messages of the
 -- scenario to the own player on the train's speakers, the cab loudspeaker repeating what the
@@ -49,17 +55,18 @@
 
 MP_Announcements = MP_Announcements or {};
 
-MP_Announcements.GESAMT			= "UBahnSimBerlin_Gesamt";	-- the mod with the PCM8000 and the MMS
 MP_Announcements.LOG_MAX		= 20;		-- announcements this game lacks: logged at most
-MP_Announcements.MAX_PITCH		= 24;		-- of the PCM8000's cab loudspeaker (12.5 when spooling)
-MP_Announcements.MAX_DELAY		= 10;		-- s
+MP_Announcements.MAX_CARS		= 21;		-- that fit into num (fix: i32 in 1/1000)
+MP_Announcements.MAX_CLIPS		= 30;		-- of one announcement of a device
+MP_Announcements.MAX_SETTINGS	= 16;
+MP_Announcements.MAX_SETTING	= 24;		-- limit of a value another player sends: volume, pitch in semitones, s
+MP_Announcements.SETTINGS_INTERVAL	= 0.2;	-- s between looks at what changed while it plays
+MP_Announcements.STOP_EARLY		= 0.5;		-- s before its end: stopping it later isn't sent
 
+-- the content types the game has (mods can't add any)
 local CONTENT_TYPES	= { "fb7Routes", "ibisRoutes", "hhaIbisRoutes" };
 local PIS_LISTS		= { "announcementBell", "announcementTerminusBell", "announcementNextStop", "announcementTerminus",
 						"announcementExitLeft", "announcementExitRight" };
--- the MMS names this one in its code, not in its data (MMS_Announcements.lua)
-local MMS_EXTRA_CLIPS = { "Ausstieg_rechts.Ausstieg_rechts" };
-
 local function log(text, ...)
 	MP_Net.log("[Announcements] " .. text, ...);
 end;
@@ -71,9 +78,11 @@ local function gameGlobals()
 	return mt ~= nil and type(mt.__index) == "table" and mt.__index or _G;
 end;
 
-local function gesamt(name)
-	local mod = gameGlobals()[MP_Announcements.GESAMT];
-	return type(mod) == "table" and mod[name] or nil;
+--- Is this the name of a mod that is loaded here (and so of the folder of its files)?
+local function isMod(name)
+	local globals = gameGlobals();
+	local mod = globals[name];
+	return type(mod) == "table" and mod ~= globals and rawget(mod, "_G") == mod and rawget(mod, "g_contentManager") ~= nil;
 end;
 
 --- What this game lacks: one line per announcement, and not endlessly many.
@@ -361,25 +370,24 @@ local function hasClips(paths, vehicle)
 	return #paths > 0;
 end;
 
---- Adds every "<name>.<name>" in a table of the Gesamt mod to `known`, without the folder.
-local function gesamtClips(known, value, base, seen)
-	if type(value) == "string" then
-		if base ~= nil and string.sub(value, 1, #base) == base then
-			value = string.sub(value, #base + 1);
-		elseif base == nil then
-			value = string.match(value, "([^/]+)$") or "";
-		end;
-		local name, object = string.match(value, "^([^/]+)%.([^/]+)$");
-		if name ~= nil and name == object then
-			known[value] = true;
-		end;
-	elseif type(value) == "table" and not seen[value] then
-		seen[value] = true;
-		for _, v in pairs(value) do
-			gesamtClips(known, v, base, seen);
+--- May another player's train play this here? A clip of a mod that is installed, or one this
+--- game's own data has.
+local function mayPlay(path, vehicle)
+	local mod, file = string.match(path, "^/([%w_]+)/[^%c|]*[^%c|/]$"), string.match(path, "([^/]+)$");
+	if mod == nil or string.find(path, "..", 1, true) or string.find(path, "//", 1, true) then
+		return false;
+	end;
+	local name, object = string.match(file, "^([^.]+)%.(.+)$");
+	return isMod(mod) and (name == object) or hasClips({ path }, vehicle);
+end;
+
+local function mayPlayAll(paths, vehicle)
+	for _, path in ipairs(paths) do
+		if not mayPlay(path, vehicle) then
+			return false;
 		end;
 	end;
-	return known;
+	return #paths > 0;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -490,36 +498,181 @@ local function enqueued(driving, composition, pis, announcement, skipQueue)
 	end;
 end;
 
---- Called for every component the PCM8000 plays a clip on: one event per announcement.
-local function pcmPlays(driving, pcm, componentName, path)
-	local routes, audio = gesamt("PCM8000_Routes"), gesamt("PCM8000_Audio");
-	local bits = { [audio.COMPONENT_PIS] = 1, [audio.COMPONENT_INT] = 2, [audio.COMPONENT_FS] = 4 };
-	local bit = bits[componentName];
-	local clip = nil;
-	for _, base in ipairs({ routes.BASE_PATH, routes.BASE_PATH_INT, routes.BASE_PATH_FS }) do
-		if string.sub(path, 1, #base) == base then
-			clip = string.sub(path, #base + 1);
+---------------------------------------------------------------------------------------
+-- devices of mods: they play on the train's components themselves
+
+-- the engine's functions, without what patchEngine does
+local ENGINE = {};
+
+--- Components that announce, of the player's train and of puppets other players drive:
+--- id -> { vehicle, body, name, settings, paths, sounding, till, ... }
+local known = {};
+--- Components another player's announcement plays on: id -> { till }
+local playing = {};
+
+--- The car of the trains that matter here which this component belongs to, or nil.
+local function carOf(id)
+	local actor = SceneComponent.getActor(id);
+	if actor == nil then
+		return nil;
+	end;
+	local function search(composition)
+		for _, vehicle in ipairs(composition:getVehicles()) do
+			if vehicle.vehicleBody == actor then
+				return vehicle;
+			end;
+		end;
+		return nil;
+	end;
+	local driving = MP_Takeover ~= nil and MP_Takeover.driving or nil;
+	local vehicle = driving ~= nil and driving.composition ~= nil and search(driving.composition) or nil;
+	if vehicle == nil then
+		for _, puppet in pairs(MP_Puppets ~= nil and MP_Puppets.puppets or {}) do
+			if vehicle == nil and silent(puppet.composition) then
+				vehicle = search(puppet.composition);
+			end;
 		end;
 	end;
-	if bit == nil or clip == nil then
+	return vehicle;
+end;
+
+--- Can this name of a component or setting be sent?
+local function isName(name)
+	return type(name) == "string" and #name <= 100 and string.find(name, "^[^%c|=]+$") ~= nil;
+end;
+
+--- What is known of a component that announces; nil: not on a train that matters here.
+local function learn(id)
+	local entry = known[id];
+	if entry ~= nil and entry.vehicle.vehicleBody == entry.body then
+		return entry;
+	end;
+	known[id] = nil;
+	local vehicle = carOf(id);
+	if vehicle == nil then
+		return nil;
+	end;
+	local name = Object.getName(id);
+	if not isName(name) or Actor.getSceneComponent(vehicle.vehicleBody, name) ~= id then
+		if not MP_Announcements.nameWarned then
+			MP_Announcements.nameWarned = true;
+			log("A device of %s announces on a component that can't be found by its name (%s)", tostring(vehicle.contentName), tostring(name));
+		end;
+		return nil;
+	end;
+	entry = { vehicle = vehicle, body = vehicle.vehicleBody, name = name, settings = {} };
+	known[id] = entry;
+	return entry;
+end;
+
+--- "f<name>=<value>" for each setting, in the same order for the same settings.
+local function settingsText(settings)
+	local list = {};
+	for name, value in pairs(settings) do
+		table.insert(list, string.sub(value, 1, 1) .. name .. "=" .. string.sub(value, 2));
+	end;
+	table.sort(list);
+	return table.concat(list, "|");
+end;
+
+--- An event for a component; the same on several cars is one event.
+local function addSound(entry, key, text)
+	local composition = entry.vehicle:getTrainComposition();
+	local driving = drivingOf(composition);
+	local car = driving ~= nil and carNumber(composition, entry.vehicle) or 0;
+	if car < 1 or car > MP_Announcements.MAX_CARS then
 		return;
 	end;
-	local text = clip .. "|" .. tostring(pcm._kontrPitch or 0);
-	local events = driving.vehicleEvents or {};
-	local last = events[#events];
-	if last == nil or last.key ~= "pcm" or last.text ~= text then
-		last = addEvent(driving, carNumber(driving.composition, pcm.vehicle), "pcm", 0, text);
+	local bit = 2 ^ (car - 1);
+	for _, event in ipairs(driving.vehicleEvents or {}) do
+		if event.key == key and event.text == text and math.floor(event.num / bit) % 2 == 0 then
+			event.num = event.num + bit;
+			return;
+		end;
 	end;
-	if last ~= nil and math.floor(last.num / bit) % 2 == 0 then
-		last.num = last.num + bit;
+	addEvent(driving, car, key, bit, text);
+end;
+
+--- The player's train: a device starts what it has set on the component.
+local function deviceStarts(entry)
+	for _, path in ipairs(entry.paths) do
+		if type(path) ~= "string" or string.find(path, "[%c|]") or string.find(path, "MicRecording", 1, true) then
+			return;
+		end;
+	end;
+	local delay = tonumber(string.sub(entry.settings.Delay or "f0", 2)) or 0;
+	entry.till = MP_Net.now() + entry.length + #entry.paths * delay;
+	entry.sounding, entry.stopped, entry.changed = true, false, false;
+	addSound(entry, "snd", entry.name .. "\n" .. table.concat(entry.paths, "|") .. "\n" .. settingsText(entry.settings));
+end;
+
+--- What to do with a call for a component: "pass" (not ours to care), "block" (a puppet's own
+--- device), or "note" and what is known of it (the player's train).
+local function judge(id)
+	if MP_Announcements.applying or (MP_Announcements.byGame or 0) > 0 then
+		return "pass";
+	end;
+	local entry = learn(id);
+	if entry == nil then
+		return "pass";
+	end;
+	local composition = entry.vehicle:getTrainComposition();
+	if silent(composition) then
+		return "block", entry;
+	end;
+	playing[id] = nil;		-- the train announces by itself again
+	return drivingOf(composition) ~= nil and "note" or "pass", entry;
+end;
+
+--- judge, and "pass" when that fails: an error here must not keep a train from announcing.
+local function judged(id)
+	local ok, what, entry = pcall(judge, id);
+	if not ok then
+		if not MP_Announcements.deviceWarned then
+			MP_Announcements.deviceWarned = true;
+			log("Cannot tell whose announcement this is: %s", tostring(what));
+		end;
+		return "pass";
+	end;
+	return what, entry;
+end;
+
+--- A puppet's own device must leave the component alone while the driver's announcement plays.
+local function isTaken(id)
+	return playing[id] ~= nil and not MP_Announcements.applying and judged(id) == "block";
+end;
+
+local function stopSound(id)
+	playing[id] = nil;
+	if Object.isValid(id) then
+		ENGINE.setTriggerParameter(id, "StopAnnouncement");
+		ENGINE.clearObjectArrayParameter(id, "AnnouncementArray");
+		ENGINE.setActive(id, false);
 	end;
 end;
 
-local function mmsPlays(driving, mms, ann, delay)
-	local path = mms:_resolveAnnRaw(ann);
-	local clip = path ~= nil and string.match(path, "([^/]+)$") or nil;
-	if clip ~= nil then
-		addEvent(driving, carNumber(driving.composition, mms.vehicle), "mms", tonumber(delay) or 0, clip);
+--- Every frame: ends what is over, and sends what the devices of the player's train changed.
+function MP_Announcements.update()
+	local time = MP_Net.now();
+	for id, sound in pairs(playing) do
+		if time >= sound.till then
+			stopSound(id);
+		end;
+	end;
+	if time < (MP_Announcements.nextLook or 0) then
+		return;
+	end;
+	MP_Announcements.nextLook = time + MP_Announcements.SETTINGS_INTERVAL;
+	for id, entry in pairs(known) do
+		if entry.vehicle.vehicleBody ~= entry.body or not Object.isValid(id) then
+			known[id] = nil;
+		elseif entry.stopped then
+			entry.stopped = false;
+			addSound(entry, "snx", entry.name);
+		elseif entry.changed and entry.sounding then
+			entry.changed = false;
+			addSound(entry, "snp", entry.name .. "\n" .. settingsText(entry.settings));
+		end;
 	end;
 end;
 
@@ -598,7 +751,7 @@ function PLAY.say(e, composition, vehicle)
 	local paths, delay, output = lookUp(speaker, fields);
 	if clips ~= "" then
 		local own = split(clips);
-		if hasClips(own, vehicle) then
+		if mayPlayAll(own, vehicle) then
 			paths = own;
 		end;
 	end;
@@ -613,77 +766,108 @@ end;
 
 function PLAY.ann(e, composition, vehicle)
 	local paths = split(e.text);
-	return hasClips(paths, vehicle) and playOnPIS(vehicle, paths, nil, e.num);
+	return mayPlayAll(paths, vehicle) and playOnPIS(vehicle, paths, nil, e.num);
 end;
 
 local function hasBody(vehicle)
 	return vehicle ~= nil and not vehicle.isVirtual and vehicle.vehicleBody ~= nil;
 end;
 
---- The module that plays for the train: `lead` as the mod chooses it, or one that is updated
---- (it also ends the sound).
-local function moduleOf(composition, class, lead)
-	if lead ~= nil and hasBody(lead.vehicle) then
-		return lead;
+--- Calls fn(id, vehicle) for the component of this name on every car the event is for.
+--- Returns whether there was one, or no car here that is more than a dot on the map.
+local function eachComponent(e, cars, name, fn)
+	if not isName(name) then
+		return false;
 	end;
-	for _, vehicle in ipairs(composition:getVehicles()) do
-		for _, cab in ipairs(hasBody(vehicle) and vehicle.cabs or {}) do
-			local module = cab:getModule(class);
-			if module ~= nil then
-				return module;
+	local bodies, found = 0, 0;
+	for i = 1, MP_Announcements.MAX_CARS do
+		local vehicle = flag(e.num, 2 ^ (i - 1)) and cars[i] ~= nil and cars[i].vehicle or nil;
+		if hasBody(vehicle) then
+			bodies = bodies + 1;
+			local id = Actor.getSceneComponent(vehicle.vehicleBody, name);
+			if id ~= nil and id ~= 0 and Object.isValid(id) and fn(id, vehicle) ~= false then
+				found = found + 1;
 			end;
 		end;
 	end;
-	return nil;
+	return found > 0 or bodies == 0;
 end;
 
-function PLAY.pcm(e, composition, vehicle)
-	local PCM, routes, audio = gesamt("PCM8000"), gesamt("PCM8000_Routes"), gesamt("PCM8000_Audio");
-	if PCM == nil or PCM.mpOriginalPlay == nil or routes == nil or audio == nil then
-		return false;
-	end;
-	MP_Announcements.pcmClips = MP_Announcements.pcmClips or gesamtClips({}, routes, routes.BASE_PATH, {});
-	local fields = split(e.text);
-	local clip, pitch = fields[1], tonumber(fields[2]) or 0;
-	local pcm = moduleOf(composition, PCM, PCM.getTrainLeader(composition, PCM.getTrainState(composition)));
-	if pcm == nil or not MP_Announcements.pcmClips[clip] then
-		return false;
-	end;
-	-- the lever of the cab the driver is in sets the volume of the cab loudspeakers
-	local driversPcm = pcm;
-	for _, cab in ipairs(vehicle ~= nil and vehicle.cabs or {}) do
-		driversPcm = cab:getModule(PCM) or driversPcm;
-	end;
-	local volume = driversPcm:_getFSVolume();
-	pcm._kontrPitch = math.max(0, math.min(MP_Announcements.MAX_PITCH, pitch));
-	for _, car in ipairs(composition:getVehicles()) do
-		if flag(e.num, 1) then
-			PCM.mpOriginalPlay(pcm, car, audio.COMPONENT_PIS, routes.BASE_PATH .. clip, nil);
+--- "f<name>=<value>|..." of another player: name -> { function, value }
+local function readSettings(text)
+	local out, count = {}, 0;
+	for _, setting in ipairs(split(text)) do
+		local kind, name, value = string.match(setting, "^([fib])([^%c|=]+)=([%w%.%+%-]+)$");
+		local number = tonumber(value);
+		if kind == "b" then
+			value = value == "true";
+		elseif number ~= nil and number == number then
+			local max = MP_Announcements.MAX_SETTING;
+			value = math.max(-max, math.min(max, number));
+			value = kind == "i" and math.floor(value) or value;
+		else
+			kind = nil;
 		end;
-		if flag(e.num, 2) then
-			PCM.mpOriginalPlay(pcm, car, audio.COMPONENT_INT, routes.BASE_PATH_INT .. clip, nil);
-		end;
-		if flag(e.num, 4) then
-			PCM.mpOriginalPlay(pcm, car, audio.COMPONENT_FS, routes.BASE_PATH_FS .. clip, volume);
+		if kind ~= nil and count < MP_Announcements.MAX_SETTINGS then
+			count = count + 1;
+			out[name] = { kind == "f" and "setFloatParameter" or kind == "i" and "setIntParameter" or "setBoolParameter", value };
 		end;
 	end;
-	return true;
+	return out;
 end;
 
-function PLAY.mms(e, composition)
-	local MMS = gesamt("MMS");
-	if MMS == nil or MMS.mpOriginalPlay == nil then
+local function set(id, settings)
+	for name, setting in pairs(settings) do
+		ENGINE[setting[1]](id, name, setting[2]);
+	end;
+end;
+
+local function startSound(id, paths, settings)
+	-- first of all: fails if it isn't a component that plays sounds
+	ENGINE.setTriggerParameter(id, "StopAnnouncement");
+	ENGINE.clearObjectArrayParameter(id, "AnnouncementArray");
+	ENGINE.setActive(id, false);
+	ENGINE.setActive(id, true);
+	local length, lengths = ENGINE.setObjectArrayParameter(id, "AnnouncementArray", paths);
+	set(id, settings);
+	local delay = settings.Delay ~= nil and tonumber(settings.Delay[2]) or 0;
+	length = (tonumber(length) or 0) + (type(lengths) == "table" and #lengths or 0) * math.max(delay, 0);
+	playing[id] = { till = MP_Net.now() + math.max(length, 0) + 0.1 };
+	ENGINE.setTriggerParameter(id, "PlayAnnouncement");
+end;
+
+function PLAY.snd(e, composition, vehicle, cars)
+	local name, clips, settings = string.match(e.text, "^([^\n]*)\n([^\n]*)\n([^\n]*)$");
+	if name == nil or ENGINE.setTriggerParameter == nil then
 		return false;
 	end;
-	if MP_Announcements.mmsClips == nil then
-		MP_Announcements.mmsClips = gesamtClips({}, { MMS.ROUTES, MMS.AI_OUT_ANN_MAP, MMS.AI_END_ANN, MMS.AI_ZP_ANN, MMS_EXTRA_CLIPS }, nil, {});
-	end;
-	local any = moduleOf(composition, MMS, nil);
-	local mms = any ~= nil and moduleOf(composition, MMS, any:_getLeadMMS()) or nil;
-	if mms == nil or not MP_Announcements.mmsClips[e.text] then
+	local paths = split(clips);
+	if #paths > MP_Announcements.MAX_CLIPS or not mayPlayAll(paths, vehicle) then
 		return false;
 	end;
-	MMS.mpOriginalPlay(mms, e.text, math.max(0, math.min(MP_Announcements.MAX_DELAY, e.num)));
+	settings = readSettings(settings);
+	return eachComponent(e, cars, name, function(id) return (pcall(startSound, id, paths, settings)); end);
+end;
+
+function PLAY.snp(e, composition, vehicle, cars)
+	local name, text = string.match(e.text, "^([^\n]*)\n([^\n]*)$");
+	if name ~= nil then
+		local settings = readSettings(text);
+		eachComponent(e, cars, name, function(id)
+			if playing[id] ~= nil then
+				set(id, settings);
+			end;
+		end);
+	end;
+	return name ~= nil;
+end;
+
+function PLAY.snx(e, composition, vehicle, cars)
+	eachComponent(e, cars, e.text, function(id)
+		if playing[id] ~= nil then
+			stopSound(id);
+		end;
+	end);
 	return true;
 end;
 
@@ -696,7 +880,7 @@ function MP_Announcements.play(e, composition, cars)
 	if play == nil or car == nil and e.car ~= 0 then
 		return false;
 	end;
-	if play(e, composition, car ~= nil and car.vehicle or nil) then
+	if play(e, composition, car ~= nil and car.vehicle or nil, cars) then
 		return true;
 	end;
 	lacks(e.key .. " " .. e.text);
@@ -775,42 +959,135 @@ local function patchSpeakers()
 	end;
 end;
 
---- The Gesamt mod may be loaded after this one: tried again until it is there.
-function MP_Announcements.patchGesamt()
-	local PCM = gesamt("PCM8000");
-	if PCM ~= nil and PCM.mpOriginalPlay == nil and PCM._playAnnouncementComponentOnVehicle ~= nil then
-		local original = PCM._playAnnouncementComponentOnVehicle;
-		PCM.mpOriginalPlay = original;
-		PCM._playAnnouncementComponentOnVehicle = function(self, vehicle, componentName, path, ...)
-			local composition = vehicle:getTrainComposition();
-			if silent(composition) then
-				return true;		-- "played": else it is sounded in 2D
+--- The game's own players of announcements use the engine as devices of mods do. Theirs are
+--- dealt with above.
+local function patchGamesPlayers()
+	local all = true;
+	for _, method in ipairs({ { PIS, "_playNextAudio" }, { PIS, "stopAnnouncementAudio" },
+			{ AnnouncementSpeakers, "_playNext" }, { AnnouncementSpeakers, "_stopChannel" } }) do
+		local class, name = method[1], method[2];
+		local original = class ~= nil and class[name] or nil;
+		if class ~= nil and original == nil then
+			all = false;
+		elseif original ~= nil then
+			class[name] = function(...)
+				MP_Announcements.byGame = (MP_Announcements.byGame or 0) + 1;
+				local results = { pcall(original, ...) };
+				MP_Announcements.byGame = MP_Announcements.byGame - 1;
+				if not results[1] then
+					error(results[2], 0);
+				end;
+				return unpack(results, 2);
 			end;
-			local driving = drivingOf(composition);
-			if driving ~= nil and path ~= nil and path ~= "" then
-				noting(pcmPlays, driving, self, componentName, path);
-			end;
-			return original(self, vehicle, componentName, path, ...);
 		end;
 	end;
-	local MMS = gesamt("MMS");
-	if MMS ~= nil and MMS.mpOriginalPlay == nil and MMS._playAnnouncementAllChannels ~= nil then
-		local original = MMS._playAnnouncementAllChannels;
-		MMS.mpOriginalPlay = original;
-		MMS._playAnnouncementAllChannels = function(self, ann, delay)
-			local composition = self.vehicle:getTrainComposition();
-			if silent(composition) then
-				return true, nil;
-			end;
-			local driving = drivingOf(composition);
-			if driving ~= nil and ann ~= nil and ann ~= "" then
-				noting(mmsPlays, driving, self, ann, delay);
-			end;
-			return original(self, ann, delay);
+	return all;
+end;
+
+local function patchEngine()
+	if AudioComponent == nil or SceneComponent == nil or AudioComponent.mpOriginals ~= nil then
+		ENGINE = AudioComponent ~= nil and AudioComponent.mpOriginals or ENGINE;
+		return;
+	end;
+	if not patchGamesPlayers() then
+		-- their announcements would be sent twice
+		log("The game plays its announcements in another way than known: those of mods' own devices are not shared");
+		return;
+	end;
+	for _, name in ipairs({ "setObjectArrayParameter", "clearObjectArrayParameter", "setTriggerParameter",
+			"setFloatParameter", "setIntParameter", "setBoolParameter" }) do
+		ENGINE[name] = AudioComponent[name];
+	end;
+	ENGINE.setActive = SceneComponent.setActive;
+	AudioComponent.mpOriginals = ENGINE;
+
+	AudioComponent.setObjectArrayParameter = function(id, name, paths, ...)
+		if name ~= "AnnouncementArray" then
+			return ENGINE.setObjectArrayParameter(id, name, paths, ...);
 		end;
+		local what, entry = judged(id);
+		if what == "block" then
+			return 0, {};		-- "played, nothing long"
+		end;
+		local length, lengths = ENGINE.setObjectArrayParameter(id, name, paths, ...);
+		if what == "note" then
+			entry.length = tonumber(length) or 0;
+			entry.paths = {};
+			for i, path in ipairs(paths) do
+				entry.paths[i] = path;
+			end;
+		end;
+		return length, lengths;
+	end;
+
+	AudioComponent.clearObjectArrayParameter = function(id, name, ...)
+		if name == "AnnouncementArray" then
+			judged(id);			-- from here on its settings are noted
+			if isTaken(id) then
+				return;
+			end;
+		end;
+		return ENGINE.clearObjectArrayParameter(id, name, ...);
+	end;
+
+	AudioComponent.setTriggerParameter = function(id, name, ...)
+		if name == "PlayAnnouncement" then
+			local what, entry = judged(id);
+			if what == "block" then
+				return;
+			end;
+			if what == "note" and entry.paths ~= nil and #entry.paths > 0 then
+				noting(deviceStarts, entry);
+			end;
+		elseif name == "StopAnnouncement" then
+			local what, entry = judged(id);
+			if what == "block" and playing[id] ~= nil then
+				return;
+			end;
+			if what == "note" and entry.sounding then
+				entry.sounding = false;
+				entry.stopped = MP_Net.now() < entry.till - MP_Announcements.STOP_EARLY;
+			end;
+		end;
+		return ENGINE.setTriggerParameter(id, name, ...);
+	end;
+
+	-- called very often, for every sound of every train: components that announce are few
+	local function patchSetting(name, format)
+		local original = ENGINE[name];
+		if original == nil then
+			return;
+		end;
+		AudioComponent[name] = function(id, setting, value, ...)
+			if isTaken(id) then		-- also by a device that began before the player took the train over
+				return;
+			end;
+			local entry = known[id];
+			if entry ~= nil then
+				local text = format(value);
+				if text ~= nil and isName(setting) and entry.settings[setting] ~= text then
+					entry.settings[setting] = text;
+					entry.changed = true;
+				end;
+			end;
+			return original(id, setting, value, ...);
+		end;
+	end;
+	local function number(kind)
+		return function(value) return type(value) == "number" and kind .. string.format("%.3g", value) or nil; end;
+	end;
+	patchSetting("setFloatParameter", number("f"));
+	patchSetting("setIntParameter", number("i"));
+	patchSetting("setBoolParameter", function(value) return "b" .. tostring(value == true); end);
+
+	SceneComponent.setActive = function(id, ...)
+		if playing[id] ~= nil and isTaken(id) then
+			return;
+		end;
+		return ENGINE.setActive(id, ...);
 	end;
 end;
 
 pcall(patchPIS);
 pcall(patchSpeakers);
-pcall(MP_Announcements.patchGesamt);
+pcall(patchEngine);

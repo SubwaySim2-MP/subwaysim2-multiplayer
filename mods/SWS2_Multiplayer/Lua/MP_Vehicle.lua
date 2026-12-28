@@ -46,7 +46,7 @@
 --   k<end><n>:i:<name>		cab interactable: switch position, button down (1/0), lever value
 --   k<end><n>:e:<name>		cab button lamp (emissive value)
 --   k<end><n>:g:<path>		cab gauge, 0..1 (AnalogGauge._valueLast)
---   say, ann, pcm, mms (level 3)	announcements: see MP_Announcements
+--   say, ann, snd, snp, snx (level 3)	announcements: see MP_Announcements
 --
 -- On the puppets (AI-controlled, follow the server) the values are set as they are
 -- missing: changes on the next frame, and everything every APPLY_INTERVAL, so the game's own
@@ -953,7 +953,11 @@ function MP_Vehicle:updateNoPause(dt)
 			log("Error checking what can be seen: %s", tostring(err));
 		end;
 	end;
-	pcall(MP_Announcements.patchGesamt);
+	local ok, err = pcall(MP_Announcements.update);
+	if not ok and not self.announcementsWarned then
+		self.announcementsWarned = true;
+		log("Error in the announcements: %s", tostring(err));
+	end;
 	self:applyAllHorns();
 	self.applyTimer = (self.applyTimer or 0) - dt;
 	if self.applyTimer <= 0 then

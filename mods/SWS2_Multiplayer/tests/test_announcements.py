@@ -5,8 +5,9 @@ a listener's (player 9), whose puppet was spawned from the other end. What the d
 announces goes through the driver's MP_Vehicle.report, the wire and the listener's
 MP_Vehicle.receive; checked is what the listener's audio components are told to play.
 
-  - each way vehicles announce: AnnouncementSpeakers, the PIS, the PCM8000 and the MMS of the
-    Gesamt mod: sent, played, and the puppet's own silent
+  - each way vehicles announce: AnnouncementSpeakers, the PIS, and devices of mods that play on
+    the train's components themselves (a made-up one, the PCM8000 and the MMS of the Gesamt mod):
+    sent, played, and the puppet's own silent
   - different announcement mods, sets and versions on both sides
   - anything another player could send: no error, no path played that isn't this game's own
   - AI trains and trains handed back announce by themselves
@@ -77,20 +78,33 @@ function runDelayed() local d = delayed delayed = {} for _, f in ipairs(d) do f(
 
 -- the native side: what is played where. missing: paths this game's files don't have
 heard, params, missing, sounds2D = {}, {}, {}, 0
-Object = { isValid = function(id) return id ~= nil end }
-Actor = { getSceneComponent = function(body, name) return body[name] and body.car .. ":" .. name or nil end }
-SceneComponent = { setActive = function() end }
+bodies, active, stops = {}, {}, {}		-- by component; stops: how often each was stopped
+Object = { isValid = function(id) return id ~= nil end, getName = function(id) return id:match(":(.*)$") end }
+Actor = { getSceneComponent = function(body, name)
+  if not body[name] then return nil end
+  bodies[body.car .. ":" .. name] = body
+  return body.car .. ":" .. name
+end }
+SceneComponent = { setActive = function(id, on) active[id] = on end, getActor = function(id) return bodies[id] end }
 GameplayStatics = { playSound2D = function() sounds2D = sounds2D + 1 end }
+-- as the engine: "Object with id %d does not have the expected type"
+local function isAudio(id) if id:find("Mesh") then error("not an AudioComponent: " .. id) end end
+local function setting(id, name, v) isAudio(id); params[id .. "." .. name] = v end
 AudioComponent = {
-  setFloatParameter = function(id, name, v) params[id .. "." .. name] = v end,
-  clearObjectArrayParameter = function(id) params[id] = nil end,
+  setFloatParameter = setting, setIntParameter = setting, setBoolParameter = setting,
+  clearObjectArrayParameter = function(id) isAudio(id); params[id] = nil end,
   setObjectArrayParameter = function(id, name, paths)
+    isAudio(id)
     params[id] = table.concat(paths, " ")
     local lengths = {}
     for _, p in ipairs(paths) do assert(type(p) == "string"); if not missing[p] then table.insert(lengths, 1) end end
     return #lengths, lengths
   end,
-  setTriggerParameter = function(id, name) if name == "PlayAnnouncement" then table.insert(heard, id .. " " .. params[id]) end end,
+  setTriggerParameter = function(id, name)
+    isAudio(id)
+    if name == "PlayAnnouncement" then table.insert(heard, id .. " " .. params[id])
+    elseif name == "StopAnnouncement" then stops[id] = (stops[id] or 0) + 1 end
+  end,
 }
 
 contents = { fb7Routes = {}, ibisRoutes = {}, hhaIbisRoutes = {} }
@@ -100,6 +114,12 @@ g_contentManager = { registerContentType = function() end,
 function addMod(name, t)
   t.contentName = "mods." .. name .. "." .. t.contentName; t.modName = "mods." .. name
   contents[t.contentType][t.contentName] = t
+end
+-- as main.lua: a sandbox per mod, kept under its name
+function newMod(name)
+  local mod = setmetatable({ g_contentManager = {} }, { __index = _G })
+  mod._G, _G[name] = mod, mod
+  return mod
 end
 g_controlCenter = { isFastForwarding = false, getTime = function() return clock end }
 '''
@@ -181,7 +201,7 @@ function AnnouncementSpeakers:new(vehicle)
   return s
 end
 function AnnouncementSpeakers:hasSpeaker(speaker) return self.names[speaker] ~= nil end
-function AnnouncementSpeakers:_next()
+function AnnouncementSpeakers:_playNext()
   local item = table.remove(self.queue, 1)
   self.playing = item
   if item == nil then return end
@@ -191,9 +211,10 @@ function AnnouncementSpeakers:_next()
   item.till = clock + length
   if item.onStarted then item.onStarted() end
 end
+function AnnouncementSpeakers:_stopChannel() end
 function AnnouncementSpeakers:update()
   if self.playing ~= nil and self.playing.till <= clock then self.playing = nil end
-  if self.playing == nil then self:_next() end
+  if self.playing == nil then self:_playNext() end
 end
 function AnnouncementSpeakers.playOnTrain(composition, speaker, paths, delay, onCompleted, cabVehicle, priority, output, onStarted)
   if #paths == 0 then return false end
@@ -203,7 +224,7 @@ function AnnouncementSpeakers.playOnTrain(composition, speaker, paths, delay, on
     local s = v:getComponent(AnnouncementSpeakers)
     if s ~= nil and s:hasSpeaker(speaker) then
       table.insert(s.queue, { speaker = speaker, paths = TableUtil.shallowCopy(paths), onStarted = not played and onStarted or nil })
-      if s.playing == nil then s:_next() end
+      if s.playing == nil then s:_playNext() end
       played = true
     end
   end
@@ -215,9 +236,14 @@ function PIS:enqueueAnnouncement(a, skipQueue)
   if TableUtil.containsValue(self._enqueuedAnnouncements, a) then return end
   if self.playing ~= nil then table.insert(self._enqueuedAnnouncements, a) return end
   self.playing = a
-  AudioComponent.setObjectArrayParameter(self.vehicle.vehicleBody.car .. ":PIS_Audio", "", a.audioPaths)
-  AudioComponent.setTriggerParameter(self.vehicle.vehicleBody.car .. ":PIS_Audio", "PlayAnnouncement")
+  self:_playNextAudio()
 end
+function PIS:_playNextAudio()
+  local id = Actor.getSceneComponent(self.vehicle.vehicleBody, "PIS_Audio")
+  AudioComponent.setObjectArrayParameter(id, "AnnouncementArray", self.playing.audioPaths)
+  AudioComponent.setTriggerParameter(id, "PlayAnnouncement")
+end
+function PIS:stopAnnouncementAudio() end
 function PIS:finish() self.playing = nil end
 '''
 
@@ -233,18 +259,24 @@ function PIS:finish() self.audioPlayingUntil = -1; self.playingAnnouncement = ni
 
 GESAMT = r'''
 -- the two devices of the Gesamt mod, in its sandbox: the parts that play
-local mod = setmetatable({}, { __index = _G })
-_G.UBahnSimBerlin_Gesamt = mod
+local mod = newMod("UBahnSimBerlin_Gesamt")
 local OUT = "/UBahnSimBerlin_Gesamt/Audio/Ansagen/F/Außen/"
 mod.PCM8000_Routes = { BASE_PATH = OUT, BASE_PATH_FS = "/UBahnSimBerlin_Gesamt/Audio/Ansagen/F/Führerstand/",
   BASE_PATH_INT = "/UBahnSimBerlin_Gesamt/Audio/Ansagen/F/Innen/", ANN_ZP = OUT .. "Zurückbleiben_bitte.Zurückbleiben_bitte",
   ROUTES = { [899] = { startAnns = { A = OUT .. "U8_PB.U8_PB" }, stations = { { key = "Bo", ann = OUT .. "Bo.Bo" } } } } }
 mod.PCM8000_Audio = { COMPONENT_PIS = "PIS_Audio", COMPONENT_FS = "PIS_AudioFS", COMPONENT_INT = "PIS_AudioInt" }
 mod.PCM8000 = Class("PCM8000")
+local function stop(id)
+  AudioComponent.setTriggerParameter(id, "StopAnnouncement")
+  AudioComponent.clearObjectArrayParameter(id, "AnnouncementArray")
+  SceneComponent.setActive(id, false)
+end
 function mod.PCM8000:_playAnnouncementComponentOnVehicle(vehicle, name, path, volume)
   local id = Actor.getSceneComponent(vehicle.vehicleBody, name)
   if id == nil then return false end
-  AudioComponent.setObjectArrayParameter(id, "", { path })
+  stop(id)
+  SceneComponent.setActive(id, true)
+  AudioComponent.setObjectArrayParameter(id, "AnnouncementArray", { path })
   if volume ~= nil then AudioComponent.setFloatParameter(id, "KontrLsp", volume); AudioComponent.setFloatParameter(id, "KontrPitch", self._kontrPitch) end
   AudioComponent.setTriggerParameter(id, "PlayAnnouncement")
   return true
@@ -256,8 +288,12 @@ function mod.MMS:_playAnnouncementAllChannels(ann, delay)
   local file = self:_resolveAnnRaw(ann):match("([^/]+)$")
   for _, v in ipairs(self.vehicle:getTrainComposition():getVehicles()) do
     for name, base in pairs({ PIS_Audio_In = "Innen/", PIS_Audio_Out = "Außen/H01/" }) do
-      AudioComponent.setObjectArrayParameter(v.vehicleBody.car .. ":" .. name, "", { "/UBahnSimBerlin_Gesamt/Audio/Ansagen/H/" .. base .. file })
-      AudioComponent.setTriggerParameter(v.vehicleBody.car .. ":" .. name, "PlayAnnouncement")
+      local id = Actor.getSceneComponent(v.vehicleBody, name)
+      stop(id)
+      SceneComponent.setActive(id, true)
+      AudioComponent.setFloatParameter(id, "PlayGain", 0.8)		-- before the clips
+      AudioComponent.setObjectArrayParameter(id, "AnnouncementArray", { "/UBahnSimBerlin_Gesamt/Audio/Ansagen/H/" .. base .. file })
+      AudioComponent.setTriggerParameter(id, "PlayAnnouncement")
     end
   end
   return true, clock + 1
@@ -269,7 +305,6 @@ GESAMT_REST = r'''
 local mod = UBahnSimBerlin_Gesamt
 mod.PCM8000.ANN_AUDIO_TAIL = 0.1
 function mod.PCM8000.getTrainState(c) c.pcmState = c.pcmState or {}; return c.pcmState end
-function mod.PCM8000.getTrainLeader(c) return c.vehicles[1].cabs[1]:getModule(mod.PCM8000) end
 function mod.PCM8000:_getFSVolume() return self.volume or 0.5 end
 function mod.PCM8000:_pcmOnAnnouncement() end
 -- as PCM8000_Audio.lua
@@ -288,7 +323,34 @@ function pcmPlayFS(pcm, clip)
     pcm:_playAnnouncementComponentOnVehicle(v, "PIS_AudioFS", mod.PCM8000_Routes.BASE_PATH_FS .. clip, pcm:_getFSVolume())
   end
 end
-function mod.MMS:_getLeadMMS() return self.vehicle:getTrainComposition().vehicles[1].cabs[1]:getModule(mod.MMS) end
+'''
+
+# a mod nobody has heard of: a device that plays on components with names of its own
+UNKNOWN = r'''
+local mod = newMod("SomeVehicleMod")
+mod.Player = Class("Player")
+function mod.Player:play(clips, settings, only)
+  for _, v in ipairs(train.vehicles) do
+    if only == nil or only == v.number then
+      local id = Actor.getSceneComponent(v.vehicleBody, "Dach-Lautsprecher_Süd")
+      self:stop(v)
+      SceneComponent.setActive(id, true)
+      AudioComponent.setBoolParameter(id, "Echo", settings.Echo == true)
+      AudioComponent.setObjectArrayParameter(id, "AnnouncementArray", clips)
+      AudioComponent.setFloatParameter(id, "Loudness", settings.Loudness or 1)
+      AudioComponent.setIntParameter(id, "Voice", settings.Voice or 0)
+      AudioComponent.setTriggerParameter(id, "PlayAnnouncement")
+    end
+  end
+end
+function mod.Player:stop(v)
+  local id = Actor.getSceneComponent(v.vehicleBody, "Dach-Lautsprecher_Süd")
+  AudioComponent.setTriggerParameter(id, "StopAnnouncement")
+  AudioComponent.clearObjectArrayParameter(id, "AnnouncementArray")
+  SceneComponent.setActive(id, false)
+end
+function mod.Player:loudness(v, value) AudioComponent.setFloatParameter(Actor.getSceneComponent(v.vehicleBody, "Dach-Lautsprecher_Süd"), "Loudness", value) end
+player = mod.Player:emptyNew()
 '''
 
 DATA = r'''
@@ -326,7 +388,8 @@ addMod("Another", { contentType = "fb7Routes", contentName = "FB7", map = "Berli
 '''
 
 TRAIN = r'''
-local NAMES = { "PIS_Audio", "PIS_Audio_Ext", "PIS_Audio_Int", "PIS_Audio_Cab", "PIS_AudioInt", "PIS_AudioFS", "PIS_Audio_In", "PIS_Audio_Out" }
+local NAMES = { "PIS_Audio", "PIS_Audio_Ext", "PIS_Audio_Int", "PIS_Audio_Cab", "PIS_AudioInt", "PIS_AudioFS", "PIS_Audio_In", "PIS_Audio_Out",
+  "PIS_Audio_FS", "Dach-Lautsprecher_Süd", "Cab_Mesh" }
 local gesamt = UBahnSimBerlin_Gesamt
 -- cars by their physical number; order: how this game counts them; kind: how it announces
 function makeTrain(order, kind, isAI)
@@ -391,6 +454,7 @@ function advance(dt)
     local s = v.components[AnnouncementSpeakers]
     if s ~= nil then s:update(dt) end
   end
+  MP_Announcements.update()
 end
 function finishAll()
   for i = 1, 20 do advance(30) end
@@ -522,7 +586,7 @@ def game_source(path):
 
 
 class Game:
-    def __init__(self, real, *mods, data=DATA, gesamt=True, kind="speakers", driver=False):
+    def __init__(self, real, *mods, data=DATA, gesamt=True, unknown=False, kind="speakers", driver=False, before=""):
         self.lua = lj.LuaRuntime(unpack_returned_tuples=True)
         self.g = self.lua.globals()
         self.lua.execute(BASE)
@@ -537,6 +601,7 @@ class Game:
         self.lua.execute(data)
         for mod in mods:
             self.lua.execute(mod)
+        self.lua.execute(before)
         for name in ("MP_Vehicle.lua", "MP_Announcements.lua"):
             with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
                 self.lua.execute(f.read())
@@ -545,7 +610,8 @@ class Game:
             if real and os.path.isdir(os.path.join(EXTERN, "UBahnSimBerlin_Gesamt")):
                 self.real_gesamt()
             self.lua.execute(GESAMT_REST)
-            self.g.MP_Announcements.patchGesamt()
+        if unknown:
+            self.lua.execute(UNKNOWN)
         self.lua.execute(TRAIN)
         self.lua.execute(f"{'driver' if driver else 'listener'}Game('{kind}')")
 
@@ -553,7 +619,7 @@ class Game:
         """The Gesamt mod's own playing and route data instead of the model's."""
         root = os.path.join(EXTERN, "UBahnSimBerlin_Gesamt/Lua/DataTables/Vehicles")
         self.lua.execute('''local m = UBahnSimBerlin_Gesamt
-          m._G, m.PCM8000_Routes, m.PCM8000_Audio, m.PCM8000, m.MMS = m, nil, nil, Class("PCM8000"), Class("MMS")
+          m.PCM8000_Routes, m.PCM8000_Audio, m.PCM8000, m.MMS = nil, nil, Class("PCM8000"), Class("MMS")
           m.AnalogInputDevice = {}
           m.MMS.ANN_BASE_97 = "/UBahnSimBerlin_Gesamt/Audio/Ansagen/H/Außen/H97/"
           m.MMS.ANN_BASE_01 = "/UBahnSimBerlin_Gesamt/Audio/Ansagen/H/Außen/H01/"
@@ -766,7 +832,7 @@ def pis(real):
     a, b, sent = across(d, l, '''local data = AnnouncementData.get("hhaIbisRoutes")
       local paths = AnnouncementData.resolve(data, data.lines.U3.branches[1][2].A, "inside", -1)
       if not AnnouncementSpeakers.playOnTrain(train, "inside", paths, 0.1) then byNumber(train, 1).components[PIS]:enqueueAnnouncement({ audioPaths = paths, skipBell = true }) end''')
-    check(a == b == [("car1", "PIS_Audio", "/HH/BA.BA /HH/L.L")] and [e["key"] for e in sent] == ["say"], f"a train without the speakers (AL1): once, on the PIS ({b}, {sent})")
+    check(a == b == [("car1", "PIS_Audio", "/HH/BA.BA /HH/L.L")] and [e["key"] for e in sent] == ["say"], f"a train without the speakers: once, on the PIS ({b}, {sent})")
 
     l.ex("finishAll()")
     l.ex(say % (paths, ""))
@@ -790,53 +856,149 @@ def pis(real):
     check(len(sent) == 2, f"one that already waits is not sent twice ({len(sent)})")
 
 
+def snd(*events):
+    return [(e["key"], e["num"], e["text"].split("\n")[0], e["text"].split("\n")[1].split("/")[-1]) for e in events]
+
+
+def devices(real):
+    print("== a device of a mod nobody has heard of")
+    clip = "/SomeVehicleMod/Sounds/Hallo.Hallo"
+    both = lambda **kw: (Game(real, unknown=True, gesamt=False, driver=True, **kw), Game(real, unknown=True, gesamt=False, **kw))
+    d, l = both()
+    value = lambda game, car, name: game.ev(f"params['car{car}:Dach-Lautsprecher_Süd.{name}']")
+    a, b, sent = across(d, l, f"player:play({{ '{clip}', '/SomeVehicleMod/Sounds/Du.Du' }}, {{ Loudness = 0.7, Voice = 3, Echo = true }})")
+    check(a == b == on_all("Dach-Lautsprecher_Süd", clip, "/SomeVehicleMod/Sounds/Du.Du"), f"heard on the same component of every car ({b})")
+    check(len(sent) == 1 and (sent[0]["key"], sent[0]["num"]) == ("snd", 7), f"one event for all cars ({sent})")
+    check([(value(l, n, "Loudness"), value(l, n, "Voice"), value(l, n, "Echo")) for n in (1, 2, 3)] == [(0.7, 3, True)] * 3, "with its settings")
+    a, b, sent = across(d, l, f"player:play({{ '{clip}' }}, {{}}, 3)")
+    check(a == b == [("car3", "Dach-Lautsprecher_Süd", clip)] and sent[0]["car"] == 3 and sent[0]["num"] == 4, f"on one car: the same physical one ({b})")
+
+    print("== while it plays, and its end")
+    across(d, l, f"player:play({{ '{clip}', '{clip}', '{clip}' }}, {{ Loudness = 0.5 }})")
+    d.ex("for _, v in ipairs(train.vehicles) do player:loudness(v, 0.2) end; advance(0.3)")
+    change = events(d)
+    deliver(l, change)
+    check([(e["key"], e["num"]) for e in change] == [("snp", 7)] and value(l, 2, "Loudness") == 0.2, f"louder or quieter: one event ({change})")
+    d.ex("for i = 1, 5 do advance(0.3) end")
+    check(events(d) == [], "nothing changes: nothing is sent")
+    l.ex("heard, stops = {}, {}; player:play({ '/SomeVehicleMod/Sounds/Own.Own' }, { Loudness = 9 }); for _, v in ipairs(train.vehicles) do player:stop(v) end")
+    check(l.heard() == [] and l.ev("next(stops)") is None and l.ev("active['car1:Dach-Lautsprecher_Süd']") is True and value(l, 1, "Loudness") == 0.2,
+          "the puppet's own device meanwhile: silent, and it can't stop the driver's or change it")
+    d.ex("for _, v in ipairs(train.vehicles) do player:stop(v) end; advance(0.3)")
+    stop = events(d)
+    check([(e["key"], e["num"]) for e in stop] == [("snx", 7)] and l.ev("active['car1:Dach-Lautsprecher_Süd']") is True, f"stopped by the driver ({stop})")
+    deliver(l, stop)
+    check(l.ev("active['car1:Dach-Lautsprecher_Süd']") is False, "  stops here too")
+    _, _, sent = across(d, l, f"player:play({{ '{clip}' }}, {{}})")
+    d.ex("advance(0.8); for _, v in ipairs(train.vehicles) do player:stop(v) end; advance(0.3)")
+    check(events(d) == [], "its usual end isn't sent")
+    l.ex("advance(5)")
+    check(l.ev("active['car1:Dach-Lautsprecher_Süd']") is False, "  it ends here by itself")
+    across(d, l, f"player:play({{ '{clip}' }}, {{}})")
+    l.ex("world.driverId = nil; heard = {}; player:play({ '/SomeVehicleMod/Sounds/Own.Own' }, {}); for i = 1, 3 do clock = clock + 5; MP_Announcements.update() end")
+    check(len(l.heard()) == 3 and l.ev("active['car1:Dach-Lautsprecher_Süd']") is True, "handed back: the train's own is heard, and nobody stops it")
+    l.ex("world.driverId = 5")
+
+    print("== what a listener doesn't play")
+    a, b, sent = across(d, l, "player:play({ '/Shared/Sounds/MicRecording' }, {})")
+    check(len(a) == 3 and sent == [], "microphone recordings are not sent")
+    fits = {"car": 1, "key": "snd", "num": 7}
+    for text, name, path in (("a mod that isn't installed", "Dach-Lautsprecher_Süd", "/OtherMod/A.A"), ("the engine's or the game's other files", "Dach-Lautsprecher_Süd", "/Game/Maps/Berlin.Berlin"),
+                             ("no mod, but a table of Lua", "Dach-Lautsprecher_Süd", "/string/A.A"), ("the globals", "Dach-Lautsprecher_Süd", "/_G/A.A"),
+                             ("out of the mod's folder", "Dach-Lautsprecher_Süd", "/SomeVehicleMod/../Game/A.A"), ("no clip", "Dach-Lautsprecher_Süd", ""),
+                             ("one of two clips", "Dach-Lautsprecher_Süd", clip + "|/Game/X.X"), ("a component the car lacks", "Nothing", clip), ("a component that isn't a sound", "Cab_Mesh", clip)):
+        l.ex("finishAll()")
+        deliver(l, [dict(fits, text=f"{name}\n{path}\nfLoudness=1")])
+        check(l.heard() == [] and len(l.logs()) == 1 and l.ev("world.announcementWarned") is None, f"{text}: silent, one line")
+    l.ex("finishAll()")
+    deliver(l, [dict(fits, text="Dach-Lautsprecher_Süd\n/Base/Ann/DoNotEnter.DoNotEnter\n")])
+    check(len(l.heard()) == 3, "a clip of the game's own announcements: played")
+    deliver(l, [dict(fits, text=f"Dach-Lautsprecher_Süd\n{clip}\nfLoudness=1e30|fnan=nan|fBad\"=1|xLoudness=1|iVoice=-900|fX=")])
+    check(value(l, 1, "Loudness") == 24 and value(l, 1, "Voice") == -24 and value(l, 1, "nan") is None, "settings are limited")
+    l.ex("finishAll(); stops = {}")
+    deliver(l, [dict(fits, key="snx", text="PIS_Audio_Int"), dict(fits, key="snp", text="PIS_Audio_Int\nfSpeakerVolume=0")])
+    check(l.ev("stops['car1:PIS_Audio_Int']") is None and l.ev("params['car1:PIS_Audio_Int.SpeakerVolume']") != 0, "only what the driver's device plays is stopped or changed")
+
+    print("== mods that use the game's PIS with files of their own")
+    d, l = both(kind="pis")
+    own = f"byNumber(train, 2).components[PIS]:enqueueAnnouncement({{ audioPaths = {{ '{clip}' }}, skipBell = true }})"
+    a, b, _ = across(d, l, own)
+    check(a == b == [("car2", "PIS_Audio", clip)], f"a vehicle's or a map's own announcement ({b})")
+    l = Game(real, kind="pis")
+    check(across(d, l, own)[1] == [] and len(l.logs()) == 1, "  without the mod: silent, one line")
+
+    d, l = Game(real, unknown=True, driver=True), Game(real)
+    a, b, _ = across(d, l, f"player:play({{ '{clip}' }}, {{}})")
+    check(a != [] and b == [] and len(l.logs()) == 1, "a listener without the mod: silent, one line")
+    d, l = both()
+    l.ex("world.driverId = nil")
+    check(across(d, l, "")[1] == [] and l.ev("(function() player:play({ '/SomeVehicleMod/A.A' }, {}) return #heard end)()") == 3, "an AI train: its device plays")
+    game = Game(real, unknown=True, driver=True)
+    game.ex("MP_Takeover.driving = nil; player:play({ '/SomeVehicleMod/A.A' }, {}); advance(1)")
+    check(len(game.heard()) == 3 and game.ev("MP_Takeover.driving") is None, "a train nobody drives here: nothing is noted")
+
+
 def gesamt_devices(real):
     out, inside, cab = (f"/UBahnSimBerlin_Gesamt/Audio/Ansagen/F/{x}/" for x in ("Außen", "Innen", "Führerstand"))
     print("== PCM8000 (F74E, F76E)")
     d, l = pair(real, kind="pcm")
     d.ex("byNumber(train, 1).cabs[1].modules[1].volume = 0.9")
-    l.ex("byNumber(train, 1).cabs[1].modules[1].volume = 0.8")
+    l.ex("byNumber(train, 1).cabs[1].modules[1].volume = 0.3")
     a, b, sent = across(d, l, "pcmPlay3D(moduleOf(train, 1), 'Zurückbleiben_bitte.Zurückbleiben_bitte')")
     zp = "Zurückbleiben_bitte.Zurückbleiben_bitte"
     check(a == b == sorted((f"car{n}", c, p + zp) for n in (1, 2, 3) for c, p in (("PIS_Audio", out), ("PIS_AudioInt", inside), ("PIS_AudioFS", cab))), f"outside, inside, cab loudspeaker ({len(a)}, {len(b)})")
-    check([(e["key"], e["car"], e["num"], e["text"]) for e in sent] == [("pcm", 1, 7, zp + "|0")], f"one event ({sent})")
-    check(l.ev("params['car2:PIS_AudioFS.KontrLsp']") == 0.8, "the cab loudspeaker as loud as the lever in the driver's cab says")
+    check(snd(*sent) == [("snd", 7, c, zp) for c in ("PIS_Audio", "PIS_AudioInt", "PIS_AudioFS")], f"one event for each kind of loudspeaker ({snd(*sent)})")
+    check(l.ev("params['car2:PIS_AudioFS.KontrLsp']") == 0.9, "the cab loudspeaker as loud as the driver has it")
     a, b, sent = across(d, l, "moduleOf(train, 1)._kontrPitch = 12.5; pcmPlayFS(moduleOf(train, 1), 'Bo.Bo')")
     check(a == b == [(f"car{n}", "PIS_AudioFS", cab + "Bo.Bo") for n in (1, 2, 3)] and l.ev("params['car1:PIS_AudioFS.KontrPitch']") == 12.5, "spooling: cab loudspeaker only, its pitch")
     d.ex("moduleOf(train, 1)._kontrPitch = 0")
-    a, b, sent = across(d, l, "local m = moduleOf(train, 1); for _, v in ipairs(train.vehicles) do m:_playAnnouncementComponentOnVehicle(v, 'PIS_AudioInt', UBahnSimBerlin_Gesamt.PCM8000_Routes.BASE_PATH_INT .. 'Bo.Bo', nil) end")
-    check(a == b == [(f"car{n}", "PIS_AudioInt", inside + "Bo.Bo") for n in (1, 2, 3)], "a station inside (local AI)")
     l.ex("finishAll(); sounds2D = 0; pcmPlay3D(moduleOf(train, 1), 'Bo.Bo')")
     check(l.heard() == [] and l.g.sounds2D == 0, "the puppet's own: silent, also not in 2D")
     l.ex("world.driverId = nil; pcmPlay3D(moduleOf(train, 1), 'Bo.Bo')")
     check(len(l.heard()) == 9, "handed back: heard")
-    l.ex("world.driverId = 5; finishAll()")
-    deliver(l, [{"car": 1, "key": "pcm", "num": 7, "text": "Evil.Evil|0"}, {"car": 1, "key": "pcm", "num": 7, "text": "../X.X"}])
-    check(l.heard() == [] and len(l.logs()) == 2, "clips this mod's data doesn't have: silent, a line each")
 
     print("== MMS (H97, H01)")
     d, l = pair(real, kind="mms")
     a, b, sent = across(d, l, "moduleOf(train, 1):_playAnnouncementAllChannels({ A = '/UBahnSimBerlin_Gesamt/Audio/Ansagen/H/Außen/H97/Bo.Bo' })")
-    check(a == b and len(a) >= 6 and [(e["key"], e["num"], e["text"]) for e in sent] == [("mms", 0, "Bo.Bo")], f"every track of every car ({len(a)}, {len(b)}, {sent})")
+    check(a == b and len(a) >= 6 and len(sent) == len(a) / 3 and {e["num"] for e in sent} == {7}, f"every track of every car ({len(a)}, {len(b)}, {snd(*sent)})")
+    check(l.ev("params['car2:PIS_Audio_In.PlayGain']") == d.ev("params['car2:PIS_Audio_In.PlayGain']") == 0.8, "how loud a track is, set before its clip")
     l.ex("finishAll()")
     check(l.ev("moduleOf(train, 1):_playAnnouncementAllChannels('Bo.Bo')")[0] is True and l.heard() == [], "the puppet's own: silent")
     l.ex("world.driverId = nil; moduleOf(train, 1):_playAnnouncementAllChannels('Bo.Bo')")
     check(len(l.heard()) == len(a), "handed back: heard")
-    l.ex("world.driverId = 5; finishAll()")
-    deliver(l, [{"car": 1, "key": "mms", "num": 0, "text": t} for t in ("Evil.Evil", "/Game/X.X", "")])
-    check(l.heard() == [], "clips this mod's data doesn't have: silent")
     if real:
-        a, b, sent = across(d, l, "moduleOf(train, 1):_playAnnouncementAllChannels('Ausstieg_rechts.Ausstieg_rechts')")
-        check(a == b != [], "the exit side, which the mod names in its code")
+        across(d, Game(real, kind="mms"), "moduleOf(train, 1):_playAnnouncementAllChannels('Bo.Bo')")
+        l = Game(real, kind="mms")
+        across(d, l, "moduleOf(train, 1):_playAnnouncementAllChannels('Bo.Bo')")
+        d.ex("moduleOf(train, 1)._areAnyPassengerDoorsUnlocked = function() return true end; moduleOf(train, 1):_updateAnnouncementPlayGains(0.2); advance(0.3)")
+        deliver(l, events(d))
+        check([l.ev(f"params['car3:{c}.PlayGain']") for c in ("PIS_Audio_In", "PIS_Audio_Out")] == [0, 0.475], "the doors are released meanwhile: it goes on outside, as at the driver's")
+        # an AI train announces when a player takes it over: its device goes on for a while
+        d, l = pair(real, kind="mms")
+        l.ex("""released = true; device = moduleOf(train, 1); device._areAnyPassengerDoorsUnlocked = function() return released end
+          world.driverId = nil; device:_playAnnouncementAllChannels('Bo.Bo'); world.driverId = 5""")
+        d.ex("moduleOf(train, 1)._areAnyPassengerDoorsUnlocked = function() return true end; moduleOf(train, 1):_playAnnouncementAllChannels('L.L')")
+        deliver(l, events(d))
+        running = l.ev("next(device._announcementAudioPlaying) ~= nil")
+        l.ex("released = false; device:_updateAnnouncementPlayGains(0.2)")
+        check(running and [l.ev(f"params['car1:{c}.PlayGain']") for c in ("PIS_Audio_In", "PIS_Audio_Out")] == [0, 0.475],
+              "taken over while the train announced by itself: that device leaves the volume of the driver's alone")
 
     d, l = Game(real, kind="mms", driver=True), Game(real, kind="speakers", gesamt=False)
-    a, b, _ = across(d, l, "moduleOf(train, 1):_playAnnouncementAllChannels('Bo.Bo')")
-    check(a != [] and b == [] and len(l.logs()) == 1, "a listener without the Gesamt mod: silent, one line")
+    a, b, sent = across(d, l, "moduleOf(train, 1):_playAnnouncementAllChannels('Bo.Bo')")
+    check(a != [] and b == [] and len(l.logs()) == len(sent), "a listener without the Gesamt mod: silent, one line for each")
+
+    print("== another version of the game, whose own players work in another way")
+    game = Game(real, unknown=True, driver=True, before="AnnouncementSpeakers._playNext = nil")
+    game.ex("player:play({ '/SomeVehicleMod/A.A' }, {})")
+    check(len(game.heard()) == 3 and events(game) == [] and len(game.logs()) == 1, "devices play, but aren't shared; one line")
 
 
 REAL_ONES = [("say", "outside|fb7Routes|0|||g|zpAnn"), ("say", "inside|fb7Routes|1|mods.Voices|R|s|1710|Kbo|1|A"), ("say", "outside|fb7Routes|2|mods.Voices||r|1710|etAnn|B"),
              ("say", "inside|hhaIbisRoutes|0||L|b|U3|1|BA|1|A"), ("say", "inside|hhaIbisRoutes|0|||m|Terminus"), ("say", "inside|hhaIbisRoutes|0|||m|Terminus\n/HH/BA.BA|/HH/L.L"),
-             ("ann", "/Car/Bell.Bell|/HH/AL/FA.FA"), ("pcm", "Bo.Bo|0"), ("pcm", "Bo.Bo|12.5"), ("mms", "Bo.Bo")]
+             ("ann", "/Car/Bell.Bell|/HH/AL/FA.FA"),
+             ("snd", "PIS_Audio\n/UBahnSimBerlin_Gesamt/A/Bo.Bo\nfKontrLsp=0.5"), ("snd", "Dach-Lautsprecher_Süd\n/UBahnSimBerlin_Gesamt/A/Bo.Bo|/Base/Ann/DoNotEnter.DoNotEnter\niVoice=1"),
+             ("snp", "PIS_Audio\nfKontrLsp=0.5"), ("snx", "PIS_Audio")]
 
 
 def hostile(real):
@@ -847,7 +1009,7 @@ def hostile(real):
         l.ex(f"listenerGame('{kind}'); finishAll(); MP_Announcements.logged = nil")
         words = ["outside", "inside", "cab", "fb7Routes", "ibisRoutes", "hhaIbisRoutes", "routes", "0", "1", "2", "-1", "1e400", "nan", "mods.Voices", "", "L", "R", "g", "r", "s", "b",
                  "m", "zpAnn", "etAnn", "exitRight", "routes", "announcementSets", "variantOf", "__index", "1710", "Kbo", "A", "B", "key", "line", "stations", "U3", "SL", "%s%d", "\n", "\t",
-                 "/Evil/X.X", "/Base/Ann/DoNotEnter.DoNotEnter", "Bo.Bo", "Terminus", "x" * 300]
+                 "/Evil/X.X", "/Base/Ann/DoNotEnter.DoNotEnter", "Bo.Bo", "Terminus", "x" * 300, "Cab_Mesh", "PIS_Audio_Int", "/UBahnSimBerlin_Gesamt/../X.X", "/string/X.X", "fDelay=1e9", "fDelay=-1e9"]
         rnd = random.Random(kind)
         for i in range(4000):
             n = rnd.randint(0, 11)
@@ -857,11 +1019,11 @@ def hostile(real):
             key = None
             if rnd.random() < 0.4:      # nearly right: one field of a real one replaced
                 key, text = rnd.choice(REAL_ONES)
-                fields = text.split("|")
+                fields = re.split(r"([|\n])", text)
                 if rnd.random() < 0.7:
-                    fields[rnd.randrange(len(fields))] = rnd.choice(words)
-                text = "|".join(fields)
-            e = {"car": rnd.choice([0, 1, 2, 3, 4, 255]), "key": key or rnd.choice(["say", "ann", "pcm", "mms", "play", "", "__index"]),
+                    fields[rnd.randrange(0, len(fields), 2)] = rnd.choice(words)
+                text = "".join(fields)
+            e = {"car": rnd.choice([0, 1, 2, 3, 4, 255]), "key": key or rnd.choice(["say", "ann", "snd", "snp", "snx", "play", "", "__index"]),
                  "num": rnd.choice([0, 1, 3, 7, -5, 2000000, 0.5]), "text": text[:1000]}
             deliver(l, [e])
             if i % 5 == 0:
@@ -869,7 +1031,7 @@ def hostile(real):
         played |= {p for _, _, ps in l.heard() for p in ps.split(" ")}
         check(l.ev("world.announcementWarned") is None, f"{kind}: no error ({[x for x in l.logs() if 'cannot' in x]})")
         check(len(l.logs()) <= l.ev("MP_Announcements.LOG_MAX"), f"{kind}: at most {l.ev('MP_Announcements.LOG_MAX')} lines in the log ({len(l.logs())})")
-    own = r"/Base/(Gong|Ann/(DoNotEnter|Termination|Dest_\w+|St_\w+|ExitRight))\.|/Voices/[PH]/(In|Out)/(Zurück|StayIn|U1_\w+|WA|WA_End|Kbo|ExitRight|Termination|Gong|Dest_\w+|St_\w+)\.|/HH/|/Car/(Bell|Next)\.|/UBahnSimBerlin_Gesamt/.*/Bo\.Bo$"
+    own = r"/Base/(Gong|Ann/(DoNotEnter|Termination|Dest_\w+|St_\w+|ExitRight))\.|/Voices/[PH]/(In|Out)/(Zurück|StayIn|U1_\w+|WA|WA_End|Kbo|ExitRight|Termination|Gong|Dest_\w+|St_\w+)\.|/HH/|/Car/(Bell|Next)\.|/UBahnSimBerlin_Gesamt/A/Bo\.Bo$"
     foreign = sorted(p for p in played if not re.match(own, p) or "Evil" in p)
     check(len(played) > 15 and not foreign, f"only this game's own clips were played ({len(played)} different, foreign: {foreign[:5]})")
     l.ex("finishAll(); listenerGame('speakers')")
@@ -949,13 +1111,13 @@ def trains():
     step(d, l, "departure: the next station, by itself", "doorsReleased = false; speed = 30", 40, rf"^inside\|.*\|s\|{code}\|[^|]+\|1\|A$")
     step(d, l, "\"Aussteigen\" at the terminus, by itself", "speed = 0; mms.routeIndex = #mms:getStations(); doorsReleased = true", 20, r"^outside\|.*\|g\|endAnn$")
 
-    print("-- Hamburg: next stop (DT5 and AL1 by themselves, DT4 by its button), dispatch button")
+    print("-- Hamburg: next stop (DT5 by itself, DT4 by its button), also without the speakers, dispatch button")
     functions = [f"MapHamburg.{n}" for n in ("getAnnouncementData", "getAnnouncementStation", "announceStop", "getManualAnnouncements", "playDispatchAnnouncement")]
     files = [os.path.join(hamburg, "Announcements/Hamburg_IBIS.lua"), (os.path.join(hamburg, "Hamburg.lua"), *functions)]
     stop = """local v = byNumber(train, 1)
       timetable = makeTimetable("U3", "BA", "SA", "KE")
       MapHamburg:announceStop(v.components[PIS], timetable, %d, %s)"""
-    for kind, vehicle in (("speakers", "DT4, DT5"), ("pis", "AL1")):
+    for kind, vehicle in (("speakers", "DT4, DT5"), ("pis", "a train without the speakers")):
         d, l = two("Hamburg", kind, [], "")
         for game in (d, l):
             game.ex("MapHamburg = {}")
@@ -991,25 +1153,25 @@ def trains():
                "PCM8000:_nextStation", "PCM8000:_playEnd", "PCM8000:_currentStations", "PCM8000.getRouteStations", "PCM8000.resolveAnnouncement",
                "PCM8000:_doorsUnlockedOrGrace", "PCM8000:_updateDoorCycle", module=locals_ + constants + "\n")
     d.ex(PCM_CAB)
-    step(d, l, "ET: the direction, first in the cab only", "doorsReleased = true; pcm:onButtonAnnouncementToBoard()", 10, r"^U8_PB")
-    step(d, l, "ET again: outside", "pcm:onButtonAnnouncementToBoard()", 10, r"^U8_PB")
-    step(d, l, "ZP, \"Zurückbleiben\"", "pcm:onButtonStandBack()", 10, r"^Zurückbleiben")
-    step(d, l, "departure: the next station, by itself", "doorsReleased = false; speed = 30; lever = 1", 40, r"^L\.L")
+    step(d, l, "ET: the direction, first in the cab only", "doorsReleased = true; pcm:onButtonAnnouncementToBoard()", 10, r"/U8_PB\.U8_PB\n")
+    step(d, l, "ET again: outside", "pcm:onButtonAnnouncementToBoard()", 10, *[r"/U8_PB\.U8_PB\n"] * 3)
+    step(d, l, "ZP, \"Zurückbleiben\"", "pcm:onButtonStandBack()", 10, *[r"/Zurückbleiben"] * 3)
+    step(d, l, "departure: the next station, by itself", "doorsReleased = false; speed = 30; lever = 1", 40, *[r"/L\.L\n"] * 2)
     d.ex("pcm.index = #pcm:_currentStations() - 1; pcm.departureArmed = true")
     last = d.ev("pcm:_currentStations()[#pcm:_currentStations()].ann:match('[^/]+$')")
-    step(d, l, "the last station, by itself", "", 40, "^" + re.escape(last))
-    step(d, l, "\"Aussteigen\" when the doors are released there, by itself", "speed, lever = 0, 0; doorsReleased = true", 10, r"^Aussteigen")
+    step(d, l, "the last station, by itself", "", 40, *["/" + re.escape(last)] * 2)
+    step(d, l, "\"Aussteigen\" when the doors are released there, by itself", "speed, lever = 0, 0; doorsReleased = true", 10, *[r"/Aussteigen"] * 3)
 
     print("-- H97, H01: the MMS of the Gesamt mod")
     d, l = two("Berlin", "mms", [], "", gesamt=True)
     for game in (d, l):
         script(game, os.path.join(root, "H97_01/MMS_Route.lua"), "MMS:_getRoute", "MMS:_getCurrentStations", "MMS:_isAtEndStation", "MMS:_getCurrentStation", module="")
     d.ex(MMS_CAB)
-    step(d, l, "doors released: the direction, by itself", "mms:_playDirectionOrEndAnnouncement()", 5, r"\w")
-    step(d, l, "ET, \"Einsteigen bitte\"", "mms:onETPressed(true)", 5, r"^Einsteigen")
-    step(d, l, "ZP, \"Zurückbleiben\"", "mms:onZPPressed(true)", 5, r"^Zurückbleiben")
-    step(d, l, "the next station, by itself", "mms.stationIndex = 2; mms:_playCurrentAnnouncement(false)", 5, r"\w")
-    step(d, l, "\"Aussteigen\" at the terminus, by itself", "mms.stationIndex = #mms:_getCurrentStations(); mms:_playDirectionOrEndAnnouncement()", 5, r"Aussteigen")
+    step(d, l, "doors released: the direction, by itself", "mms:_playDirectionOrEndAnnouncement()", 5, *[r"^PIS_Audio_"] * 3)
+    step(d, l, "ET, \"Einsteigen bitte\"", "mms:onETPressed(true)", 5, *[r"/Einsteigen"] * 3)
+    step(d, l, "ZP, \"Zurückbleiben\"", "mms:onZPPressed(true)", 5, *[r"/Zurückbleiben"] * 3)
+    step(d, l, "the next station, by itself", "mms.stationIndex = 2; mms:_playCurrentAnnouncement(false)", 5, *[r"^PIS_Audio_"] * 3)
+    step(d, l, "\"Aussteigen\" at the terminus, by itself", "mms.stationIndex = #mms:_getCurrentStations(); mms:_playDirectionOrEndAnnouncement()", 5, *[r"/Aussteigen"] * 3)
 
 
 def real_data():
@@ -1107,6 +1269,7 @@ def main():
             speakers(real)
             mods(real)
             pis(real)
+            devices(real)
             gesamt_devices(real)
             hostile(real)
         if real and "trains" in parts:
