@@ -2,11 +2,13 @@
 //! signs do to a train's limits (temporary ones, raising at the first bogie, ending every other
 //! limit), waiting time and approval before the route out of a stop, routes into a track with a
 //! train on it, and destinations an interlocking route is not for. Also how trains brake, two
-//! signs at one place, and switches on track without routes.
+//! signs at one place, switches on track without routes, and a player who drives a train.
 //!
 //!   A (aim at 300, signal A1 at 310)   segments 1 (400 m), 2 (1000 m)
 //!   B (aim at 500, signal B1 at 510)   segment 3 (1000 m)
 //!   C (aim at 500, signal C1 at 510)   segment 4 (1000 m), the end
+
+mod common;
 
 use std::sync::Arc;
 
@@ -14,8 +16,10 @@ use mp_proto::{msg, Data};
 use mp_server::gamedata::GameData;
 use mp_server::mapdata::MapData;
 use mp_server::world::clock::WorldClock;
-use mp_server::world::traffic::{State, Traffic, Train};
+use mp_server::world::traffic::{Doors, State, Traffic, Train};
 use serde_json::{json, Value};
+
+use common::Driver;
 
 const TRAIN: f64 = 100.0;
 /// minutes: departure of the first trip
@@ -388,6 +392,60 @@ fn a_route_into_an_occupied_track_on_sight() {
         assert_eq!(on_sight, Some(if allowed { 3 } else { 0 }));
         assert_eq!((9.0..12.0).contains(&closest), allowed, "{closest:.1} m between them");
         assert!(closest > 5.0, "{closest:.1} m between them");
+    }
+}
+
+/// A player takes a train over at A and drives it to B, where the AI takes it again, or the player
+/// leaves the server on the way.
+#[test]
+fn a_player_drives_from_stop_to_stop() {
+    for leaves in [false, true] {
+        let line = Line::new(vec![trip(0.0, vec![stop("A", 0.0, json!({})), stop("B", 5.0, json!({})), stop("C", 9.0, json!({}))])]);
+        let mut tr = line.traffic();
+        let id = start(&mut tr, 1);
+        while tr.trains[&id].state != State::Dwell {
+            step(&mut tr);
+        }
+        assert_eq!(tr.take_over(id, 7), (true, String::new()));
+        assert!(!tr.take_over(id, 8).0, "not twice");
+        assert!(!tr.hand_back(id, Some(8)), "only the driver");
+
+        // nobody else moves it
+        let odo = tr.trains[&id].odo;
+        for _ in 0..(5.0 * 60.0 / DT) as usize {
+            step(&mut tr);
+        }
+        let t = &tr.trains[&id];
+        assert!(t.odo == odo && t.driver == Some(7), "{:.1} m, was at {odo:.1}, driver {:?}", t.odo, t.driver);
+
+        let mut driver = Driver { id, v: 0.0, doors: t.doors == Doors::Open, door_timer: 0.0 };
+        let mut steps = 0;
+        while tr.trains[&id].stop_index == 0 || tr.trains[&id].state != State::Dwell {
+            driver.step(&mut tr, DT);
+            step(&mut tr);
+            steps += 1;
+            assert!(steps < (10.0 * 60.0 / DT) as usize, "never at B: {:.0} m, {:?}", tr.trains[&id].odo, tr.problems);
+            if leaves && tr.trains[&id].odo > odo + 500.0 {
+                break;
+            }
+        }
+        let s = &tr.stats;
+        assert!(s.player_spads == 0 && s.player_off_route == 0 && s.player_jumps == 0 && s.passed_without_route == 0, "{s}");
+        let before = tr.trains[&id].odo;
+        if leaves {
+            assert!(tr.trains[&id].speed > 5.0, "on the way");
+            tr.player_left(7);
+        } else {
+            assert!((before - odo - 1600.0).abs() < 5.0, "at B after {:.1} m", before - odo);
+            assert!(tr.hand_back(id, Some(7)));
+        }
+        assert_eq!(tr.trains[&id].driver, None);
+        let next = if leaves { 1 } else { 2 };
+        let arrived = (0..(15.0 * 60.0 / DT) as usize).any(|_| {
+            step(&mut tr);
+            tr.trains.get(&id).is_some_and(|t| t.stop_index == next && t.state == State::Dwell)
+        });
+        assert!(arrived, "leaves {leaves}: the AI does not drive on, {:?}", tr.problems);
     }
 }
 

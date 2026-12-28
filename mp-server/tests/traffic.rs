@@ -13,6 +13,8 @@
 //!
 //!   cargo test -p mp-server --test traffic -- --nocapture       (--release: much faster)
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,8 +23,10 @@ use mp_server::gamedata::GameData;
 use mp_server::mapdata::MapData;
 use mp_server::world::clock::WorldClock;
 use mp_server::world::signalcheck::{check_map, Kind, Report};
-use mp_server::world::traffic::{Doors, State, Traffic, SIGNAL_MARGIN};
+use mp_server::world::traffic::{Doors, State, Traffic};
 use mp_server::{dates, maps};
+
+use common::Driver;
 
 fn data_dir() -> PathBuf {
     assert!(!cfg!(no_map_data), "needs map data: mark the test with cfg_attr(no_map_data, ignore)");
@@ -47,62 +51,6 @@ fn traffic(name: &str, date: &str, minute: f64) -> Option<Traffic> {
 fn step(tr: &mut Traffic, dt: f64) {
     tr.clock.advance(dt);
     tr.update(dt);
-}
-
-/// Drives a train along the server's route by signals and stop points only, reporting it
-/// as the game client does (PLAYER_TRAIN).
-struct Driver {
-    id: u16,
-    v: f64,
-    doors: bool,
-    door_timer: f64,
-}
-
-impl Driver {
-    fn step(&mut self, t: &mut Traffic, dt: f64) {
-        let tr = &t.trains[&self.id];
-        // where the server lets us go: end of authority (signals) and the stop point
-        let mut limit = tr.eoa - tr.odo - if tr.eoa_is_signal { SIGNAL_MARGIN } else { 0.0 };
-        if tr.state == State::Running {
-            if let Some(target) = tr.target {
-                limit = limit.min(target);
-            }
-        } else {
-            limit = 0.0;
-        }
-        // doors at a stop: open on arrival, close at departure (when the route is there)
-        if tr.state == State::Dwell && self.v == 0.0 && !self.doors && self.door_timer == 0.0 {
-            self.doors = true;
-            self.door_timer = 1.0;
-        }
-        if tr.state == State::Running && self.doors {
-            self.doors = false;
-            self.door_timer = 0.0;
-            limit = 0.0; // doors closing: wait one step
-        }
-        let v_max = 16.0f64.min((2.0 * 0.7 * (limit - 1.0).max(0.0)).sqrt());
-        self.v = if v_max > self.v { (self.v + 0.8 * dt).min(v_max) } else { v_max.max(self.v - 1.2 * dt) };
-        let ds = (self.v * dt).min(limit.max(0.0));
-        if ds <= 0.0 {
-            self.v = 0.0;
-        }
-        // report the front: ds ahead of the server's front along its route
-        let (mut seg, mut dist) = tr.front;
-        let mut remaining = ds;
-        let last = *tr.route.last().unwrap_or(&seg);
-        for &s in &tr.route {
-            let length = t.router.length(s);
-            let start = if s == tr.front.0 { dist } else { 0.0 };
-            if start + remaining <= length || s == last {
-                seg = s;
-                dist = length.min(start + remaining);
-                break;
-            }
-            remaining -= length - start;
-        }
-        let (id, v, doors) = (self.id, self.v, self.doors);
-        t.player_report(id, 7, seg, dist, v, doors);
-    }
 }
 
 #[test]
