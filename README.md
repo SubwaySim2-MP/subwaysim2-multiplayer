@@ -130,8 +130,8 @@ server then refuses to ban a player, `kick` still works.
   `afk_kick = 20` sets the minutes, 0 switches it off. Riding along or watching the AI drive
   is fine as long as you look around now and then.
 - **Limits:** `max_players_per_address = 4` players from one address on the internet (0: any
-  number). Joining and take-overs are limited per player, and a connection that floods the
-  server is closed; those protect the server and are fixed.
+  number). Joining and take-overs are limited per player (joining over UDP for all together), and a
+  connection that floods the server is closed; those protect the server and are fixed.
 - **Repaints:** in SubwaySim 2 a repaint is a train composition of its own (a repaint
   mod's `trainComposition`). For a composition the timetables ask for, the config lists
   the compositions the server spawns instead, with weights:
@@ -212,9 +212,11 @@ With Docker (build in the repository root):
 
 ```
 docker build -t mp-server .
-docker run -d --name mp-server -p 47820:47820/tcp -p 47820:47820/udp \
+docker run -d --name mp-server -p 47820:47820/tcp \
   -v /opt/mp-server/data:/data mp-server --map Berlin --name "My server"
 ```
+
+Players need only the TCP port. UDP is for games on the server's own LAN: don't open it to the internet.
 
 ## Checks
 

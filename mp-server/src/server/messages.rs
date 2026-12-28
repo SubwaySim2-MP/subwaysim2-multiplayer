@@ -83,10 +83,12 @@ impl Server {
             self.send_accept(addr); // repeated request: the accept got lost
             return;
         }
-        if let PeerAddr::Ws(id) = addr {
-            if self.ws.get_mut(&id).is_some_and(|p| !p.joins.take()) {
-                return;
-            }
+        let allowed = match addr {
+            PeerAddr::Ws(id) => self.ws.get_mut(&id).is_none_or(|p| p.joins.take()),
+            PeerAddr::Udp(_) => self.udp_joins.take(),
+        };
+        if !allowed {
+            return; // the game asks again
         }
         let reject = |s: &mut Self, reason: String| {
             s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));

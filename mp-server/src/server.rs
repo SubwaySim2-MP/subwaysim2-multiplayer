@@ -83,6 +83,9 @@ const LIMIT_DATAGRAMS: (f64, f64) = (500.0, 5000.0);
 const LIMIT_QUERIES: (f64, f64) = (10.0, 30.0);
 /// The rest is only ignored where it is too much.
 const LIMIT_JOINS: (f64, f64) = (0.2, 10.0);
+/// All UDP senders together: their addresses can be faked, and everyone who joins is sent the
+/// world until they time out.
+const LIMIT_UDP_JOINS: (f64, f64) = (0.5, 10.0);
 const LIMIT_CHAT: (f64, f64) = (0.5, 12.0);
 const LIMIT_TAKEOVERS: (f64, f64) = (0.5, 6.0);
 /// changes of the character, and of loading or playing: everybody else or the log gets them
@@ -221,6 +224,7 @@ pub struct Server {
     strikes: Strikes,
     /// UDP senders turned away (password; logged once each)
     udp_refused: HashSet<SocketAddr>,
+    udp_joins: Bucket,
     /// this PC's addresses (password: the only UDP senders let in), and when last read
     own_addresses: (HashSet<IpAddr>, Option<Instant>),
     peers: HashMap<PeerAddr, Peer>,
@@ -377,6 +381,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         bans: Bans::default(),
         strikes,
         udp_refused: HashSet::new(),
+        udp_joins: bucket(LIMIT_UDP_JOINS),
         own_addresses: (HashSet::new(), None),
         peers: HashMap::new(),
         channels: HashMap::new(),

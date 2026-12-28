@@ -1,5 +1,5 @@
-//! What one connection may send: a server without a world on a port of its own, and a
-//! WebSocket client that sends too much.
+//! What one connection may send: a server without a world on ports of its own, and clients
+//! (WebSocket, UDP) that send too much.
 
 use std::time::Duration;
 
@@ -12,14 +12,19 @@ use tokio_tungstenite::tungstenite::Message;
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn start(afk_kick: f64) -> String {
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let ws_port = free();
+    start_with(afk_kick, 4).await.0
+}
+
+/// The server's WebSocket and UDP address.
+async fn start_with(afk_kick: f64, max_players: usize) -> (String, std::net::SocketAddr) {
+    let ws_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let cfg = Config {
         name: "Limits".into(),
         bind: "127.0.0.1".into(),
-        port: 0,
+        port: udp.port(),
         ws_port,
-        max_players: 4,
+        max_players,
         rules: Rules { max_players_per_address: 1, afk_kick, ..Rules::default() },
         map_name: String::new(),
         password: None,
@@ -28,7 +33,7 @@ async fn start(afk_kick: f64) -> String {
         map_check: None,
     };
     tokio::spawn(async move { serve(cfg, None).await.unwrap() });
-    format!("ws://127.0.0.1:{ws_port}")
+    (format!("ws://127.0.0.1:{ws_port}"), udp)
 }
 
 async fn connect(url: &str) -> Ws {
@@ -62,6 +67,10 @@ fn info() -> Message {
 }
 
 fn join(nonce: i64) -> Message {
+    Message::Binary(join_datagram(nonce).into())
+}
+
+fn join_datagram(nonce: i64) -> Vec<u8> {
     let d = Data::new()
         .with("nonce", nonce)
         .with("version", PROTOCOL_VERSION)
@@ -69,7 +78,7 @@ fn join(nonce: i64) -> Message {
         .with("mapName", "")
         .with("modVersion", "1.0")
         .with("mapCheck", "");
-    Message::Binary(encode(msg::JOIN_REQUEST, &d, None).unwrap().into())
+    encode(msg::JOIN_REQUEST, &d, None).unwrap()
 }
 
 #[tokio::test]
@@ -92,6 +101,48 @@ async fn floods_are_cut_off() {
         }
     };
     assert!(answer.contains("\"players\":2"), "{answer}");
+}
+
+/// Senders with faked addresses can't fill the server over UDP, and nobody else has to wait for it.
+#[tokio::test]
+async fn udp_joins_are_limited() {
+    let (url, udp) = start_with(0.0, 100).await;
+    let mut ws = connect(&url).await;
+    let sockets: Vec<_> = (0..60).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    for (i, s) in sockets.iter().enumerate() {
+        s.send_to(&join_datagram(i as i64), udp).unwrap();
+    }
+    let players = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap()["players"].as_i64().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ws.send(info()).await.unwrap();
+    let Message::Text(t) = ws.next().await.unwrap().unwrap() else { panic!("no answer") };
+    let joined = players(t.to_string());
+    assert!((10..=11).contains(&joined), "{joined} of 60 joined");
+    // the launcher's players are not held up
+    ws.send(join(99)).await.unwrap();
+    ws.send(info()).await.unwrap();
+    let now = loop {
+        if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+            break players(t.to_string());
+        }
+    };
+    assert!(now > joined, "{now}");
+    // and one that was turned away gets in a little later
+    let last = sockets.last().unwrap();
+    last.set_nonblocking(true).unwrap();
+    let mut buf = [0; 2048];
+    let accepted = async {
+        loop {
+            last.send_to(&join_datagram(59), udp).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            while let Ok(n) = last.recv(&mut buf) {
+                if decode(unframe(&buf[..n]).unwrap()).unwrap().0 == msg::JOIN_ACCEPT {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(6), accepted).await.expect("joined later");
 }
 
 /// The next message for this player that isn't about the heartbeat, within `seconds`.
