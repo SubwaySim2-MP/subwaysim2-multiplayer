@@ -56,7 +56,7 @@ impl Traffic {
             let Some(rev) = self.router.reverse(seg) else { break };
             let end = hi.min(lo + left);
             let length = self.router.length(seg);
-            let signals = self.route_signals.get(&rev).map_or(&[][..], |v| v.as_slice());
+            let signals = self.layout.route_signals.get(&rev).map_or(&[][..], |v| v.as_slice());
             for at in signals.iter().map(|x| length - x.0).filter(|&at| lo < at && at < end) {
                 found = Some((d - left + at - lo).max(found.unwrap_or(0.0)));
             }

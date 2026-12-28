@@ -105,7 +105,7 @@ impl Traffic {
     /// for its way back (route distance), and the track on both sides of it
     /// (TrainAIController._driveToLocation).
     fn wrong_switch(&self, train: &Train, horizon: f64) -> Option<(f64, [SegId; 2])> {
-        if self.independent.is_empty() || self.map.segments.get(&train.front.0)?.operation_mode(train.front.1).is_none_or(|m| m == 0.0 || m == 1.0) {
+        if self.layout.independent.is_empty() || self.map.segments.get(&train.front.0)?.operation_mode(train.front.1).is_none_or(|m| m == 0.0 || m == 1.0) {
             return None;
         }
         let target = train.target.unwrap_or(0.0);
@@ -115,7 +115,7 @@ impl Traffic {
             if s > horizon || s + length > target {
                 return None;
             }
-            if self.independent.contains(&w[0]) {
+            if self.layout.independent.contains(&w[0]) {
                 let before = if self.switches.next(w[0]) != Some(w[1]) {
                     Some(SWITCH_BEFORE)
                 } else {
@@ -195,7 +195,7 @@ impl Traffic {
                     }
                 }
             }
-            for sign in self.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for sign in self.layout.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if sign.limit < 999.0 && s + sign.distance > 0.0 {
                     constraints.push((s + sign.distance - LIMIT_AHEAD, sign.limit * KMH));
                 }
@@ -248,7 +248,7 @@ impl Traffic {
         }
         let mut s = -train.front.1;
         for &seg in &train.route {
-            for sign in self.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for sign in self.layout.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 let at = s + sign.distance;
                 if s_before < at && at <= s_after {
                     let limit = (sign.limit < 999.0).then_some(sign.limit * KMH);
@@ -285,7 +285,7 @@ impl Traffic {
             if s > ds {
                 break;
             }
-            for &(d, sig) in self.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &(d, sig) in self.layout.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if 0.0 < s + d && s + d <= ds {
                     if train.target.is_some_and(|t| t - (s + d) < 1.0) {
                         continue; // stops at the signal (the game's aim point is just past it)
@@ -319,7 +319,7 @@ impl Traffic {
         dist += ds;
         while dist > self.router.length(seg) + 1e-9 && train.route.len() > 1 {
             dist -= self.router.length(seg);
-            if self.independent.contains(&seg) {
+            if self.layout.independent.contains(&seg) {
                 self.switches.set_path(&train.route[..2]); // a player's train: its driver set it
             }
             train.route.remove(0);

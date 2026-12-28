@@ -42,6 +42,7 @@ mod authority;
 mod cars;
 mod conduct;
 mod detours;
+mod layout;
 mod messages;
 mod motion;
 mod move_up;
@@ -57,29 +58,24 @@ mod testing;
 mod train;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use mp_proto::Data;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use serde_json::Value;
 
-use super::clearance::Clearance;
 use super::clock::WorldClock;
-use super::crossings::Crossings;
 use super::routing::{Pos, Router, Switches};
-use super::selfblock::{Occupancy, SelfBlock};
-use super::signalspeed::SignalSpeeds;
+use super::selfblock::Occupancy;
 use crate::gamedata::GameData;
-use crate::json::{as_f64, as_str, obj_get};
-use crate::mapdata::{MapData, SegId, Signal};
+use crate::mapdata::{MapData, SegId};
 
-use motion::{LimitKind, SignLimit};
 use train::Held;
 
 pub use cars::CarDraw;
 pub use conduct::Offence;
+pub use layout::Layout;
 pub use planning::NO_WAY;
 pub use stats::Stats;
 pub use stops::passenger_coeff;
@@ -92,7 +88,6 @@ const DEPARTURE_SIGNAL_RANGE: f64 = 250.0; // m ahead of the stop a signal must 
 pub const SIGNAL_MARGIN: f64 = 8.5; // stop this far before the end of authority at a signal (TrainAIController._driveRaw)
 pub const PLAYER_STOP_TOLERANCE: f64 = 30.0; // m short of the stop point a player's train still belongs to the stop
 const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed (see waits_for_timetable)
-const AUTO_BLOCK_RELEASE: f64 = 1.0; // s: InterlockingManager.AUTO_BLOCK_RELEASE_TIME
 const REPLAN_ETA: f64 = 0.1; // min: only this close to the end of the routes set (updateAlternativePlatform)
 const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
 const WAIT_SPEED: f64 = 3.333333333333333; // m/s: and this slow
@@ -134,14 +129,15 @@ pub struct Traffic {
     /// set before the first day loads (World::set_repaints)
     pub repaints: Repaints,
     pub data: Arc<GameData>,
+    pub layout: Layout,
     pub clock: WorldClock,
     pub density: i64,
     pub router: Router,
     rng: StdRng,
     next_id: u16,
-    /// trains on the track, by id
     /// for car types and numbers only: they must not change the traffic
     car_rng: StdRng,
+    /// trains on the track, by id
     pub trains: BTreeMap<u16, Train>,
     /// trains waiting to spawn, by spawn time
     pub pending: Vec<Train>,
@@ -168,128 +164,26 @@ pub struct Traffic {
     pub wrong_way_take_back: f64,
     /// players' trains can't be driven into others, or back without end
     pub keep_apart: bool,
-    block_signals: HashMap<SegId, Vec<f64>>,
-    /// main signals with routes, by directed segment: (distance, signal index)
-    route_signals: HashMap<SegId, Vec<(f64, usize)>>,
-    /// places of the login triggers, by segment (LoginTrigger)
-    logins: HashMap<SegId, Vec<f64>>,
-    /// places of the signals where a route can end (canTerminateRoute), by segment
-    end_signals: HashMap<SegId, Vec<f64>>,
     /// `stop_directions` of the trips, by id
     directions: RefCell<HashMap<i64, Option<Arc<Vec<usize>>>>>,
-    pub signal_speeds: SignalSpeeds,
-    clearance: Clearance,
-    crossings: Crossings,
     /// what removed trains still lock: the game frees a destroyed route only after its
     /// release time (RouteSection.destroy -> releaseLockedRoute)
     gone: Vec<Held>,
     /// all locks of the trains' routes: (from, to, train, protection), by segment
     locks: HashMap<SegId, Vec<(f64, f64, u16, bool)>>,
-    /// signals and markers by name
-    signal_names: HashMap<String, usize>,
     switches: Switches,
-    /// track that ends without routes: trains set the switch behind it themselves
-    independent: HashSet<SegId>,
-    self_block: SelfBlock,
-    pub route_set_time: f64,
-    /// minutes the game keeps a route locked behind a train, per signal
-    release_times: Vec<f64>,
     physical: Option<Occupancy>,
     /// the trains under way when the world started have appeared
     started: bool,
-    sign_limits: HashMap<SegId, Vec<SignLimit>>,
     pub off_map_stations: Vec<String>,
-    /// (station, platform) where some timetable lets passengers on
-    pub passenger_platforms: HashSet<(String, String)>,
 }
 
 impl Traffic {
     /// `data` must have had mark_off_map called with this map.
     pub fn new(map: Arc<MapData>, data: Arc<GameData>, clock: WorldClock, density: i64, seed: u64, off_map: Vec<String>) -> Self {
-        let mut block_signals: HashMap<SegId, Vec<f64>> = HashMap::new();
-        let mut route_signals: HashMap<SegId, Vec<(f64, usize)>> = HashMap::new();
-        let mut end_signals: HashMap<SegId, Vec<f64>> = HashMap::new();
-        let mut sign_limits: HashMap<SegId, Vec<SignLimit>> = HashMap::new();
-        for (seg, sigs) in &map.signals_by_segment {
-            let mut mains: Vec<f64> = sigs.iter().map(|&i| &map.signals[i]).filter(|s| !s.routes.is_empty()).map(|s| s.distance).collect();
-            mains.sort_by(f64::total_cmp);
-            if !mains.is_empty() {
-                block_signals.insert(*seg, mains);
-            }
-            let mut withroutes: Vec<(f64, usize)> =
-                sigs.iter().filter(|&&i| !map.signals[i].routes.is_empty()).map(|&i| (map.signals[i].distance, i)).collect();
-            withroutes.sort_by(|a, b| a.0.total_cmp(&b.0));
-            if !withroutes.is_empty() {
-                route_signals.insert(*seg, withroutes);
-            }
-            let mut ends: Vec<f64> = sigs.iter().map(|&i| &map.signals[i]).filter(|s| s.terminates_route || !s.routes.is_empty()).map(|s| s.distance).collect();
-            ends.sort_by(f64::total_cmp);
-            if !ends.is_empty() {
-                end_signals.insert(*seg, ends);
-            }
-            let mut signs: Vec<SignLimit> = sigs
-                .iter()
-                .map(|&i| &map.signals[i])
-                .filter(|s| s.is_speed_sign() || s.is_signal_board())
-                .map(|s| SignLimit {
-                    distance: s.distance,
-                    limit: s.speed_limit.unwrap_or(0.0),
-                    kind: match s.limit_type {
-                        _ if s.is_signal_board() => LimitKind::Signal,
-                        Some(3) => LimitKind::TempSign,
-                        _ => LimitKind::Sign,
-                    },
-                    immediate: s.immediate_limit,
-                    supersedes: s.supersedes_limits,
-                })
-                .collect();
-            // at one place the end of a limit (999, at once) comes before the new one, which so
-            // stays. The game sorts by distance only; it does so in the one place there is (after
-            // Berlin's Schlesisches Tor)
-            signs.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(b.limit.total_cmp(&a.limit)));
-            if !signs.is_empty() {
-                sign_limits.insert(*seg, signs);
-            }
-        }
-        let mut logins: HashMap<SegId, Vec<f64>> = HashMap::new();
-        for s in map.signals.iter().filter(|s| s.is_login()) {
-            if let Some(seg) = s.segment {
-                logins.entry(seg).or_default().push(s.distance);
-            }
-        }
-        let system = &data.interlocking_system;
-        // ControlCenter.getRoutingTime: the interlocking profile's routeSettingTime, else 5 s;
-        // the slowest profile, as the server does not know each signal's interlocking type
-        let profiles: Vec<&Value> = match obj_get(system, "profiles") {
-            Some(Value::Array(a)) => a.iter().collect(),
-            Some(Value::Object(o)) => o.values().collect(),
-            _ => vec![],
-        };
-        let times: Vec<f64> = profiles.iter().filter_map(|p| as_f64(obj_get(p, "routeSettingTime"))).collect();
-        let route_set_time = times.iter().cloned().fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t)))).unwrap_or(5.0)
-            + ROUTE_SET_MARGIN;
-        // ControlCenter.getReleaseTime: of the interlocking the signal belongs to, else 5 s
-        let mut release_by_name: HashMap<&str, f64> = HashMap::new();
-        for (interlocking, route) in &data.interlocking_routes {
-            let profile = data.interlocking_types.get(interlocking).and_then(|k| profiles.get(k.wrapping_sub(1)));
-            if let (Some(signal), Some(time)) = (as_str(obj_get(route, "signal")), profile.and_then(|p| as_f64(obj_get(p, "releaseTime")))) {
-                release_by_name.insert(signal, time);
-            }
-        }
-        let release = |s: &Signal| match s.name.as_deref().and_then(|n| release_by_name.get(n)) {
-            _ if s.auto_block => AUTO_BLOCK_RELEASE,
-            Some(&time) => time,
-            None => 5.0,
-        };
-        let release_times = map.signals.iter().map(|s| release(s) / 60.0).collect();
-        let switches = Switches::new(map.clone());
-        let independent = map.segments.values().filter(|s| s.operation_mode(s.length - 0.01) == Some(INDEPENDENT)).map(|s| s.id).collect();
-        let signal_speeds = SignalSpeeds::new(map.clone(), Some(&data));
-        let clearance = Clearance::new(&map, &data);
-        let crossings = Crossings::new(map.clone());
-        let signal_names = map.signals.iter().enumerate().filter_map(|(i, s)| Some((s.name.clone()?, i))).collect();
-        let self_block = SelfBlock::new(map.clone(), system);
+        let layout = Layout::new(&map, &data);
         let mut log = Vec::new();
+        let signal_speeds = &layout.signal_speeds;
         if signal_speeds.unprobed > 0 {
             log.push(format!(
                 "Note: {} of {} route signals have no route speeds in the map export (exported before they existed): they get \
@@ -297,20 +191,11 @@ impl Traffic {
                 signal_speeds.unprobed, signal_speeds.route_signals
             ));
         }
-        let (crossing_count, switch_tracks) = crossings.counts();
+        let (crossing_count, switch_tracks) = layout.crossings.counts();
         log.push(format!("Route locks: {crossing_count} track crossings, {switch_tracks} tracks of crossing switches"));
-        let mut passenger_platforms = HashSet::new();
-        // empty runs to and from sidings do not say that their doors stay shut
-        for t in data.timetables.values().filter(|t| !t.is_service_run) {
-            for s in t.stops.iter().filter(|s| s.open_doors && !s.is_virtual()) {
-                for p in s.platform.iter().chain(&s.alt_platforms) {
-                    passenger_platforms.insert((s.station.clone(), p.clone()));
-                }
-            }
-        }
         Self {
             router: Router::new(map.clone()),
-            map,
+            layout,
             data,
             clock,
             density,
@@ -333,27 +218,14 @@ impl Traffic {
             wrong_way_take_back: STRAY_TIME,
             keep_apart: true,
             log,
-            block_signals,
-            route_signals,
-            end_signals,
             directions: RefCell::default(),
-            logins,
-            signal_speeds,
-            clearance,
-            crossings,
             gone: Vec::new(),
             locks: HashMap::new(),
-            signal_names,
-            switches,
-            independent,
-            self_block,
-            route_set_time,
-            release_times,
+            switches: Switches::new(map.clone()),
             physical: None,
             started: false,
-            sign_limits,
             off_map_stations: off_map,
-            passenger_platforms,
+            map,
         }
     }
 

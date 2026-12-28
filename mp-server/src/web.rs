@@ -144,7 +144,7 @@ pub fn map_json(world: &World, server_name: &str) -> Value {
         .collect();
 
     // platforms where passengers get on: the station's name goes there, not between its sidings
-    let public = &world.traffic.passenger_platforms;
+    let public = &world.traffic.layout.passenger_platforms;
     let mut names: Vec<&String> = map.stations.keys().collect();
     names.sort();
     let mut stations = Vec::new();

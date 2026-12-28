@@ -200,7 +200,7 @@ fn departures_routes_speed_limits() {
     for name in names {
         println!("== {name}, 40 minutes");
         let mut tr = traffic(&name, "2026-12-18", 7.0 * 60.0).unwrap();
-        println!("routing time {:.0} s", tr.route_set_time);
+        println!("routing time {:.0} s", tr.layout.route_set_time);
         // (train, signal) -> (minutes when set, odo of the signal)
         let mut pending: Vec<(u16, String, f64, f64)> = Vec::new();
         let (mut leads, mut early_exit) = (Vec::new(), Vec::new());
@@ -282,7 +282,7 @@ fn departures_routes_speed_limits() {
             leads.len(),
             early_exit.len()
         );
-        println!("route speeds set: {route_speeds:?}; signal speeds: {:?}, one-block aspects {}", tr.signal_speeds.stats, tr.stats.one_block_aspects);
+        println!("route speeds set: {route_speeds:?}; signal speeds: {:?}, one-block aspects {}", tr.layout.signal_speeds.stats, tr.stats.one_block_aspects);
         assert!(!early_exit.is_empty() && well_before as f64 >= 0.8 * early_exit.len() as f64, "routes out of a station are set well before departure");
         // a train close behind another gets its route only when the game has released the
         // track behind the other (release time): then it may come less than 10 s ahead
@@ -290,7 +290,7 @@ fn departures_routes_speed_limits() {
         assert_eq!(too_early, 0, "no train passes a signal before the routing time has gone by");
         assert!(chained > 0 && unchained == 0, "a train's routes clear one after the other ({chained} chained, {unchained} not)");
         assert_eq!(moved_in_dwell, 0, "trains stay at the stop until their departure");
-        if tr.signal_speeds.unprobed < tr.signal_speeds.route_signals {
+        if tr.layout.signal_speeds.unprobed < tr.layout.signal_speeds.route_signals {
             assert!(route_speeds.keys().any(|v| *v > 0 && *v <= 40), "routes at 40 km/h or less set");
             assert!(at_signal_limit > 0, "trains drive under a signal's limit of 40 km/h or less");
         } else {

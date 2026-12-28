@@ -188,7 +188,7 @@ impl Traffic {
             if s > d {
                 break;
             }
-            let signals = self.route_signals.get(&seg).map_or(&[][..], |v| v.as_slice());
+            let signals = self.layout.route_signals.get(&seg).map_or(&[][..], |v| v.as_slice());
             if let Some(sd) = signals.iter().map(|x| s + x.0).filter(|&sd| sd > 0.0 && sd <= d).reduce(f64::min) {
                 return Some(sd);
             }
@@ -210,7 +210,7 @@ impl Traffic {
             at -= 1;
             let seg = train.trail[at];
             let lo = (hi - left).max(0.0);
-            if self.route_signals.get(&seg).is_some_and(|v| v.iter().any(|&(x, _)| lo < x && x <= hi)) {
+            if self.layout.route_signals.get(&seg).is_some_and(|v| v.iter().any(|&(x, _)| lo < x && x <= hi)) {
                 return true;
             }
             left -= hi - lo;

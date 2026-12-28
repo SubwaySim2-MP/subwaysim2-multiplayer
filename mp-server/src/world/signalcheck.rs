@@ -159,11 +159,11 @@ impl Watcher {
         let sig = &traffic.map.signals[signal];
         let index = d.int("route") as usize;
         let target = traffic.map.signal_index.get(d.str("target")).copied();
-        let section = traffic.signal_speeds.signals_on_route(signal, index);
+        let section = traffic.layout.signal_speeds.signals_on_route(signal, index);
         // the interlocking's aspect for it: the message names the interlocking route
         let entry = train.signal_routes.iter().rev().find(|e| e.signal == sig.id);
         let aspect = entry.and_then(|e| e.aspect.as_ref()).and_then(|c| c.aspect.as_deref());
-        let shown = traffic.signal_speeds.shown_aspect(sig, index, &section, aspect, d.int("onSight") & 1 == 1);
+        let shown = traffic.layout.signal_speeds.shown_aspect(sig, index, &section, aspect, d.int("onSight") & 1 == 1);
         let stop = shown.is_some_and(|a| sig.is_stop_aspect(a));
         let along = section.into_iter().filter(|&s| traffic.map.signals[s].main).collect();
 

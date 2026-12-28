@@ -448,7 +448,7 @@ impl Traffic {
         let mut left = range + from.1 - lo;
         let mut pieces = Vec::new();
         for _ in 0..SPAWN_SEGMENTS {
-            let ends = self.end_signals.get(&seg).map_or(&[][..], |v| v.as_slice());
+            let ends = self.layout.end_signals.get(&seg).map_or(&[][..], |v| v.as_slice());
             if let Some(&d) = ends.iter().find(|&&d| d >= lo) {
                 pieces.push(self.router.canonical_piece(seg, lo, d));
                 return (d - lo <= left).then_some(pieces);

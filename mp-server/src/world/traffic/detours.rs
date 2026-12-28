@@ -160,7 +160,7 @@ impl Traffic {
             .collect();
         let names: Vec<&str> = along.iter().map(|&i| self.map.signals[i].name.as_deref().unwrap_or("")).collect();
         let last = along.len().saturating_sub(1);
-        (0..last).all(|k| !(k + 1..last).any(|j| self.ends_section(along[j])) || self.clearance.allows(names[k], &names[k + 1..]))
+        (0..last).all(|k| !(k + 1..last).any(|j| self.ends_section(along[j])) || self.layout.clearance.allows(names[k], &names[k + 1..]))
     }
 
     /// How far a new way runs as the train's own one, m ahead.

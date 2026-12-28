@@ -83,7 +83,7 @@ impl Traffic {
         let end = train.stop_points().last().map_or_else(|| self.route_length(train), |p| p.s);
         let limit = train.stop_after(s_from + 0.5).unwrap_or(end);
         for &seg in &train.route {
-            for &d in self.block_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &(d, _) in self.layout.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 let sd = s + d;
                 if sd > s_from + SIGNAL_MARGIN + 1.0 && sd <= limit - SIGNAL_AT_STOP {
                     return (sd, true);
@@ -284,7 +284,7 @@ impl Traffic {
     /// The extra locks of a route over these segments (crossings.rs), with the index of the
     /// segment the train has to leave to release each.
     pub(super) fn path_locks(&self, path: &[SegId]) -> Vec<(Lock, usize)> {
-        self.crossings.locks(path, &|s| self.router.length(s), &|s, lo, hi| self.router.canonical_piece(s, lo, hi))
+        self.layout.crossings.locks(path, &|s| self.router.length(s), &|s, lo, hi| self.router.canonical_piece(s, lo, hi))
     }
 
     /// The extra locks of the block from s_a to s_b of the train's route, each with the
@@ -430,7 +430,7 @@ impl Traffic {
                 v
             };
             let locks = self.path_locks(&path).into_iter().map(|l| l.0).collect();
-            train.held.push(Held { pieces, locks, signal_odo: odo, end_odo: odo + to, release: self.release_times[sig], left_at: None, turned: false });
+            train.held.push(Held { pieces, locks, signal_odo: odo, end_odo: odo + to, release: self.layout.release_times[sig], left_at: None, turned: false });
             from = to;
         }
     }
@@ -478,7 +478,7 @@ impl Traffic {
             if s > s_to {
                 break;
             }
-            for &(d, sig) in self.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &(d, sig) in self.layout.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 let sd = s + d;
                 let id = &self.map.signals[sig].id;
                 let set = train.signal_routes.iter().any(|e| &e.signal == id && (e.odo - train.odo - sd).abs() < 1.0);
@@ -647,7 +647,7 @@ impl Traffic {
 
     /// The positions of a signal or marker; a marker both ways.
     pub(super) fn positions_of(&self, name: &str) -> Vec<Pos> {
-        let Some(&i) = self.signal_names.get(name) else { return vec![] };
+        let Some(&i) = self.layout.signal_names.get(name) else { return vec![] };
         let s = &self.map.signals[i];
         let Some(seg) = s.segment else { return vec![] };
         let mut out = vec![(seg, s.distance)];
@@ -844,7 +844,7 @@ mod tests {
         };
         let release = |name: &str| {
             let i = tr.map.signals.iter().position(|s| s.name.as_deref() == Some(name)).unwrap();
-            (tr.release_times[i] * 60.0).round()
+            (tr.layout.release_times[i] * 60.0).round()
         };
         assert_eq!((release("Go#D2"), release("U#K5")), (4.0, 2.0), "SpDrS, ESTW");
 
@@ -919,7 +919,7 @@ mod tests {
             println!("SKIP: no Berlin data");
             return;
         };
-        assert!(tr.crossings.counts().0 > 0 && tr.crossings.counts().1 > 0, "{:?}", tr.crossings.counts());
+        assert!(tr.layout.crossings.counts().0 > 0 && tr.layout.crossings.counts().1 > 0, "{:?}", tr.layout.crossings.counts());
         let (mut checked, mut extra) = (0, 0);
         for _ in 0..(10 * 60 * 2) {
             tr.clock.advance(0.5);

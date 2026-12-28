@@ -143,7 +143,7 @@ impl Traffic {
             train.preclear_at = Some(f64::NEG_INFINITY); // it doesn't wait for its time
             return;
         }
-        let delay = self.clearance.max_departure_delay();
+        let delay = self.layout.clearance.max_departure_delay();
         train.preclear_at = Some(if delay > 0.0 { train.depart_at - delay / 60.0 } else { f64::NEG_INFINITY });
     }
 
@@ -239,7 +239,7 @@ impl Traffic {
         };
         let (mut seg, mut s) = (train.front.0, -train.front.1);
         while s < range {
-            for &(d, sig) in self.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &(d, sig) in self.layout.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if s + d > -0.5 && s + d < range {
                     let id = &self.map.signals[sig].id;
                     return train.signal_routes.iter().any(|e| &e.signal == id && e.odo > train.odo - 1.0 && now >= e.clear_at);

@@ -87,7 +87,7 @@ impl Traffic {
     /// there (one for on sight, where the map wants that); one without an aspect for it would
     /// hold the train for good.
     pub(super) fn on_sight(&self, train: &Train, s: f64, sig: usize) -> bool {
-        if self.signal_speeds.in_interlocking(&self.map.signals[sig]) || SignalSpeeds::on_sight_limit(&self.map.signals[sig]).is_none() {
+        if self.layout.signal_speeds.in_interlocking(&self.map.signals[sig]) || SignalSpeeds::on_sight_limit(&self.map.signals[sig]).is_none() {
             return false;
         }
         let points = train.stop_points();
@@ -112,19 +112,19 @@ impl Traffic {
     pub(super) fn chained_clear_at(&self, train: &Train) -> f64 {
         let now = self.clock.minutes;
         let previous = train.signal_routes.iter().map(|e| e.clear_at).fold(now, f64::max);
-        previous + self.route_set_time / 60.0
+        previous + self.layout.route_set_time / 60.0
     }
 
     /// When the clients show a route set now: where routes are set one after the other, after
     /// the route setting delay (0-1.5 s) and the signal's routing time; else as before.
     fn shown_at(&mut self, train: &mut Train, sig: usize) -> f64 {
-        if !self.clearance.sequential {
+        if !self.layout.clearance.sequential {
             return self.chained_clear_at(train);
         }
         let now = self.clock.minutes;
         let previous = train.signal_routes.iter().map(|e| e.clear_at).fold(now, f64::max);
         let delay = train.rng.gen_range(0.0..clearance::ROUTE_SETTING_DELAY_MAX);
-        now.max(previous - ROUTE_SET_MARGIN / 60.0) + (delay + self.clearance.routing_time[sig] + ROUTE_SET_MARGIN) / 60.0
+        now.max(previous - ROUTE_SET_MARGIN / 60.0) + (delay + self.layout.clearance.routing_time[sig] + ROUTE_SET_MARGIN) / 60.0
     }
 
     /// Routes for the main signals the train may now pass: from the old end of authority
@@ -137,7 +137,7 @@ impl Traffic {
             if s > s_to {
                 break;
             }
-            let sigs = self.route_signals.get(&seg).cloned().unwrap_or_default();
+            let sigs = self.layout.route_signals.get(&seg).cloned().unwrap_or_default();
             for (d, sig) in sigs {
                 let sd = s + d;
                 if !((s_from - 1.0).max(-0.5) <= sd && sd < s_to - 0.5) {
@@ -203,7 +203,7 @@ impl Traffic {
         let authority = train.odo + s_end - odo;
         let own = self.route_pieces(sig, index);
         let destination = self.destination(train, odo - train.odo, sig);
-        self.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], came_from, destination.as_deref(), authority, &|pieces| {
+        self.layout.signal_speeds.choose(&self.router, &self.switches, &self.map.signals[sig], came_from, destination.as_deref(), authority, &|pieces| {
             !taken(pieces, physical, train.id) && !self.held_by_others(pieces, train.id, &own)
         })
     }
@@ -213,8 +213,8 @@ impl Traffic {
     /// the train ahead then may be free by now. The clients show it the routing time after the
     /// route's message. None: chosen for good at once (no routing time).
     pub(super) fn choose_at(&self, sig: usize) -> Option<f64> {
-        let wait = self.clearance.routing_time[sig] - CHOOSE_BEFORE;
-        (self.clearance.sequential && wait > 0.0).then(|| self.clock.minutes + wait / 60.0)
+        let wait = self.layout.clearance.routing_time[sig] - CHOOSE_BEFORE;
+        (self.layout.clearance.sequential && wait > 0.0).then(|| self.clock.minutes + wait / 60.0)
     }
 
     /// Signals about to show choose their aspect for good.
@@ -276,7 +276,7 @@ impl Traffic {
     pub(super) fn route_speed(&mut self, entry: &mut RouteEntry, sig: usize, path: &[usize]) {
         let map = self.map.clone();
         let aspect = entry.aspect.as_ref().and_then(|c| c.aspect.as_deref());
-        let (mut speed, mut one) = self.signal_speeds.speeds(&map.signals[sig], entry.route, path, aspect, entry.on_sight);
+        let (mut speed, mut one) = self.layout.signal_speeds.speeds(&map.signals[sig], entry.route, path, aspect, entry.on_sight);
         if let Some(tt) = entry.tt {
             // the stop's timetable speed limit (RouteSection.getTimetableSpeedLimit): the
             // signal shows at most that much (MainSignal.getSpeedLimit)
@@ -291,8 +291,8 @@ impl Traffic {
         entry.shown = if signal.auto_block && !from_interlocking {
             None
         } else {
-            let section = self.signal_speeds.signals_on_route(sig, entry.route);
-            let shown = self.signal_speeds.shown_aspect(signal, entry.route, &section, aspect, entry.on_sight);
+            let section = self.layout.signal_speeds.signals_on_route(sig, entry.route);
+            let shown = self.layout.signal_speeds.shown_aspect(signal, entry.route, &section, aspect, entry.on_sight);
             shown.filter(|a| !signal.is_stop_aspect(a)).map(str::to_string)
         };
         let aspect = entry.shown.as_deref().or(aspect);
@@ -330,7 +330,7 @@ impl Traffic {
                 continue;
             }
             let Some(sig) = map.signal(&e.signal) else { continue };
-            let blocks = self.self_block.free_blocks(&self.router, sig, train.id, occupancy, &physical);
+            let blocks = self.layout.self_block.free_blocks(&self.router, sig, train.id, occupancy, &physical);
             let speed = if blocks == 1 { one } else { free };
             if blocks == 1 && e.speed != speed {
                 self.stats.one_block_aspects += 1;
@@ -465,7 +465,7 @@ mod tests {
             let path = path.min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
             tr.switches.set_path(&path.1);
             for free in [true, false] {
-                let choice = tr.signal_speeds.choose(&tr.router, &tr.switches, sig, &[], None, 0.0, &|_| free).unwrap();
+                let choice = tr.layout.signal_speeds.choose(&tr.router, &tr.switches, sig, &[], None, 0.0, &|_| free).unwrap();
                 assert_eq!((choice.route.as_str(), choice.aspect.as_deref()), (route, Some("Hp4")), "{signal} to {track}, free: {free}");
             }
         }

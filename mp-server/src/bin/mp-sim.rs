@@ -178,7 +178,7 @@ fn run(args: Args) -> Result<bool, String> {
         max_trains
     );
     println!("stats: {}", traffic.stats);
-    println!("signal speeds: {:?}", traffic.signal_speeds.stats);
+    println!("signal speeds: {:?}", traffic.layout.signal_speeds.stats);
     println!("overspeed (> 1 km/h): {over_steps} train-steps, max {over_max:.1} km/h {over_where}");
     let mut pairs: Vec<_> = overlaps.iter().collect();
     pairs.sort_by(|a, b| b.1.cmp(a.1));
