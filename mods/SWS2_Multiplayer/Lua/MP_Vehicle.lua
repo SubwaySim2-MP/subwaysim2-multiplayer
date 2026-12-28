@@ -46,14 +46,14 @@
 --   k<end><n>:i:<name>		cab interactable: switch position, button down (1/0), lever value
 --   k<end><n>:e:<name>		cab button lamp (emissive value)
 --   k<end><n>:g:<path>		cab gauge, 0..1 (AnalogGauge._valueLast)
---   ann (level 3)			announcement: text = audio paths joined by |, num = 1 skip bell + 2 first in queue
+--   say, ann, pcm, mms (level 3)	announcements: see MP_Announcements
 --
 -- On the puppets (AI-controlled, follow the server) the values are set as they are
 -- missing: changes on the next frame, and everything every APPLY_INTERVAL, so the game's own
 -- AI light handling cannot undo them.
 -- Which cab is in use and which timetable the train has is not set here: MP_Puppets asks for
 -- it (MP_Vehicle.told), so that a puppet changes ends and service when its driver does.
--- Its own announcements stay silent while another player drives. When the AI drives
+-- Its own announcements stay silent while another player drives (MP_Announcements). When the AI drives
 -- again the lights are the AI's again.
 --
 -- Not sent: screens drawn by widgets (vehicle specific), sounds of control callbacks,
@@ -79,6 +79,7 @@ MP_Vehicle.HORN_LATE			= 2.0;		-- s after which a press that is over is not soun
 MP_Vehicle.HORN_QUEUE			= 8;		-- presses waiting at most
 MP_Vehicle.CHUNK_BYTES			= 900;		-- entries per message at most this big
 MP_Vehicle.EVENT_TIMEOUT		= 5.0;		-- s an event waits for the puppet
+MP_Vehicle.EVENT_QUEUE			= 30;		-- events waiting at most
 MP_Vehicle.MAX_TEXT				= 1000;
 
 MP_Vehicle.LEVEL_EXTERIOR	= 1;
@@ -138,6 +139,7 @@ local function component(vehicle, class)
 	end;
 	return ok and c or nil;
 end;
+MP_Vehicle.component = component;
 
 --- A car's horn and the component that sounds it.
 local function hornOf(vehicle)
@@ -632,76 +634,6 @@ function MP_Vehicle.report(driving, send)
 end;
 
 ---------------------------------------------------------------------------------------
--- announcements: the driver's are sent, the puppets' own stay silent
-
-local function splitPaths(text)
-	local paths = {};
-	for path in string.gmatch(text or "", "[^|]+") do
-		table.insert(paths, path);
-	end;
-	return paths;
-end;
-
---- Called for every PIS:enqueueAnnouncement. Returns true to keep it silent.
-function MP_Vehicle.onAnnouncement(pis, announcement, skipQueue)
-	if MP_Vehicle.applying or type(announcement) ~= "table" then
-		return false;
-	end;
-	local vehicle = pis.vehicle;
-	local composition = vehicle ~= nil and vehicle.getTrainComposition ~= nil and vehicle:getTrainComposition() or nil;
-	if composition == nil then
-		return false;
-	end;
-
-	local driving = MP_Takeover ~= nil and MP_Takeover.driving or nil;
-	if driving ~= nil and driving.composition == composition then
-		local paths = {};
-		for _, path in ipairs(announcement.audioPaths or {}) do
-			if type(path) == "string" and not string.find(path, "MicRecording", 1, true) then
-				table.insert(paths, path);
-			end;
-		end;
-		if #paths > 0 then
-			for i, v in ipairs(composition:getVehicles()) do
-				if v == vehicle then
-					driving.vehicleEvents = driving.vehicleEvents or {};
-					table.insert(driving.vehicleEvents, {
-						car = i, key = "ann",
-						num = (announcement.skipBell and 1 or 0) + (skipQueue and 2 or 0),
-						text = string.sub(table.concat(paths, "|"), 1, MP_Vehicle.MAX_TEXT),
-					});
-					MP_Vehicle.stats.events = MP_Vehicle.stats.events + 1;
-					break;
-				end;
-			end;
-		end;
-		return false;
-	end;
-
-	-- a puppet another player drives: only what that player's train announces
-	local trainId = composition.mpTrainId;
-	local train = trainId ~= nil and MP_World.trains[trainId] or nil;
-	local puppet = trainId ~= nil and MP_Puppets.puppets[trainId] or nil;
-	return train ~= nil and train.driverId ~= nil and train.driverId ~= myPlayerId()
-		and puppet ~= nil and not puppet.driven and puppet.composition == composition;
-end;
-
-local function patchAnnouncements()
-	if PIS == nil or PIS.mpOriginalEnqueue ~= nil then
-		return;
-	end;
-	local original = PIS.enqueueAnnouncement;
-	PIS.mpOriginalEnqueue = original;
-	PIS.enqueueAnnouncement = function(self, announcement, skipQueue)
-		local ok, silent = pcall(MP_Vehicle.onAnnouncement, self, announcement, skipQueue);
-		if ok and silent then
-			return;
-		end;
-		return original(self, announcement, skipQueue);
-	end;
-end;
-
----------------------------------------------------------------------------------------
 -- everybody else
 
 --- The driver pressed or released the horn of a car: another press to play, or the end of
@@ -740,7 +672,9 @@ function MP_Vehicle.receive(train, data, myId)
 	if level == MP_Vehicle.LEVEL_EVENT then
 		train.vehicleEvents = train.vehicleEvents or {};
 		for _, e in ipairs(data.entries or {}) do
-			table.insert(train.vehicleEvents, { car = e.car, key = e.key, num = e.num, text = e.text, receivedAt = now() });
+			if #train.vehicleEvents < MP_Vehicle.EVENT_QUEUE then
+				table.insert(train.vehicleEvents, { car = e.car, key = e.key, num = e.num, text = e.text or "", receivedAt = now() });
+			end;
 		end;
 		return;
 	end;
@@ -810,21 +744,13 @@ local function playEvents(composition, cars, train)
 	local events = train.vehicleEvents;
 	train.vehicleEvents = nil;
 	for _, e in ipairs(events or {}) do
-		local car = cars[e.car];
-		if e.key == "ann" and car ~= nil and now() - e.receivedAt < MP_Vehicle.EVENT_TIMEOUT then
-			local pis = component(car.vehicle, PIS);
-			local flags = math.floor(e.num + 0.5);
-			if pis ~= nil then
-				MP_Vehicle.applying = true;
-				local ok, err = pcall(pis.enqueueAnnouncement, pis,
-					{ audioPaths = splitPaths(e.text), skipBell = flags % 2 == 1 }, math.floor(flags / 2) % 2 == 1);
-				MP_Vehicle.applying = false;
-				if ok then
-					MP_Vehicle.stats.played = MP_Vehicle.stats.played + 1;
-				elseif not train.vehicleWarned then
-					train.vehicleWarned = true;
-					log("Train %d: cannot play an announcement: %s", train.id, tostring(err));
-				end;
+		if now() - e.receivedAt < MP_Vehicle.EVENT_TIMEOUT then
+			local ok, played = pcall(MP_Announcements.play, e, composition, cars);
+			if ok and played then
+				MP_Vehicle.stats.played = MP_Vehicle.stats.played + 1;
+			elseif not ok and not train.announcementWarned then
+				train.announcementWarned = true;
+				log("Train %d: cannot play an announcement: %s", train.id, tostring(played));
 			end;
 		end;
 	end;
@@ -1027,6 +953,7 @@ function MP_Vehicle:updateNoPause(dt)
 			log("Error checking what can be seen: %s", tostring(err));
 		end;
 	end;
+	pcall(MP_Announcements.patchGesamt);
 	self:applyAllHorns();
 	self.applyTimer = (self.applyTimer or 0) - dt;
 	if self.applyTimer <= 0 then
@@ -1039,11 +966,10 @@ end;
 
 function MP_Vehicle.getStatusText()
 	local s = MP_Vehicle.stats;
-	return string.format("vehicle: sent %d (%d entries, %d events), received %d, applied %d, played %d, interest %d, restored %d",
-		s.sent, s.entriesSent, s.events, s.received, s.applied, s.played, s.interest, s.restored);
+	return string.format("vehicle: sent %d (%d entries, %d events), received %d, applied %d, played %d, interest %d, restored %d, lacking %d",
+		s.sent, s.entriesSent, s.events, s.received, s.applied, s.played, s.interest, s.restored, s.lacking or 0);
 end;
 
 pcall(patchGauges);
-pcall(patchAnnouncements);
 
 MP_Gate.addListener(MP_Vehicle);

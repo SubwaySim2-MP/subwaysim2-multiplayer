@@ -41,6 +41,7 @@ function Vector3.new(x, y, z) return setmetatable({ x = x, y = y, z = z }, Vecto
 function Vector3.dotProduct(a, b) return a.x * b.x + a.y * b.y + a.z * b.z end
 function Vector3.distanceTo(a, b) local d = a - b return math.sqrt(Vector3.dotProduct(d, d)) end
 TRACK = 2000
+g_scenario = {}
 RailwaySystem = {
   getLocation = function(s, d)
     if s == 1 then return Vector3.new(d, 0, 0) elseif s == 2 then return Vector3.new(TRACK - d, 0, 0) end
@@ -149,7 +150,8 @@ function makeComposition(dir, shift, mirrored)
   for _, p in ipairs(order) do
     local facing = PHYSICAL[p].facing * ((mirrored or {})[p] and -1 or 1)
     local v = setmetatable({ composition = c, physical = p, center = PHYSICAL[p].center + shift, facing = facing,
-                             orientation = facing * dir, vehicleBody = {}, components = {} }, Vehicle)
+                             orientation = facing * dir, vehicleBody = {}, components = {},
+                             dataTable = { PIS = { announcementBell = { "/Game/A/Bell" }, announcementNextStop = { "/Game/A/Next" } } } }, Vehicle)
     local lm = new(LightManager, { interiorLightState = 3,
       headLights = { { direction = 1, state = 1, dimValue = 1 }, { direction = -1, state = 1, dimValue = 1 } },
       tailLights = { { direction = 1, isOn = false, dimValue = 0 }, { direction = -1, isOn = false, dimValue = 0 } },
@@ -255,7 +257,7 @@ def check(cond, text):
 def main():
     lua = lj.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
-    for name in ("MP_Doors.lua", "MP_Vehicle.lua"):
+    for name in ("MP_Doors.lua", "MP_Vehicle.lua", "MP_Announcements.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             lua.execute(f.read())
     g = lua.globals()
@@ -580,7 +582,7 @@ def main():
     check(g.MP_Vehicle.stats.applied == applied + 1 and g.train.vehicleChanged is None, "only the change is applied")
     same("as the driver's", True)
 
-    print("== announcements")
+    print("== announcements (the PIS; all ways and mods: test_announcements.py)")
     lua.execute('car(A, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Bell", "/Game/A/Next" }, skipBell = true })')
     check(len(g.car(g.A, 1).components[g.Berlin_PIS].played) == 1, "the driver hears it")
     lua.execute('car(B, 1).components[Berlin_PIS]:enqueueAnnouncement({ audioPaths = { "/Game/A/Own" } })')

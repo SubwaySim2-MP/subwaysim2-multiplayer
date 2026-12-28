@@ -24,6 +24,7 @@ return {
 		"MP_Takeover.lua",
 		"MP_Debriefing.lua",
 		"MP_Vehicle.lua",
+		"MP_Announcements.lua",
 		"MP_Avatars.lua",
 		"MP_Seats.lua",
 		"MP_Activity.lua",

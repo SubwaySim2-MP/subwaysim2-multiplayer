@@ -477,10 +477,12 @@ def main():
                   "  closer: the cabs too")
             b.ex(veh_msg % (1, "hF1", 2, ""))
             check(H.run(clients, 3, lambda: a.ev(f"{vm}[1][1].hF1.num") == 2), "  changes follow")
-            b.ex(veh_msg % (3, "ann", 1, "/Game/A|/Game/B"))
+            # what is announced, and the clips of a stop with its own (MP_Announcements)
+            b.ex(veh_msg % (3, "say", 5, "inside|hhaIbisRoutes|10|mods.Hochbahn_U3Ansagen|R|b|U3|1|BA|1|A\\n/A/B.B"))
             ev = f"MP_World.trains[{granted}].vehicleEvents"
-            check(H.run(clients, 3, lambda: a.ev(f"{ev} ~= nil and {ev}[1].text == '/Game/A|/Game/B'")),
-                  "  an announcement reaches Anna")
+            check(H.run(clients, 3, lambda: a.ev(f"{ev} ~= nil and {ev}[1].key == 'say' and {ev}[1].num == 5 and "
+                                                 f"{ev}[1].text == 'inside|hhaIbisRoutes|10|mods.Hochbahn_U3Ansagen|R|b|U3|1|BA|1|A\\n/A/B.B'")),
+                  "  an announcement reaches Anna as it was sent")
             a.ex(veh_msg % (1, "hF1", 9, ""))
             H.run(clients, 0.5)
             check(a.ev(f"{vm}[1][1].hF1.num") == 2, "  Anna can't send for Bert's train")
