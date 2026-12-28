@@ -221,6 +221,32 @@ impl Traffic {
         }
     }
 
+    /// A train that was removed because it was stuck comes back for the first of its runs that it
+    /// can still start on time; the runs until then are left out. Without that the line would be
+    /// a train short until the next day.
+    fn bring_back(&mut self, stuck: &Train) {
+        if !self.day_plans {
+            return;
+        }
+        let now = self.clock.minutes;
+        let on_time = |i: &usize| {
+            let trip = &stuck.chain[*i];
+            !trip.real.is_empty() && stuck.stop_departure(StopKey { trip: *i, real: 0 }) >= now + SPAWN_FROM
+        };
+        let mut left = (stuck.trip_index + 1..stuck.chain.len()).filter(on_time);
+        // where passengers get on: a run between two of them starts at a platform others need
+        let Some(next) = left.clone().find(|&i| !stuck.chain[i].is_service_run && !stuck.chain[i].is_parking).or_else(|| left.next()) else { return };
+        let mut train = self.new_train(stuck.chain[next..].to_vec(), stuck.day_of(next), stuck.course);
+        train.days = (next..stuck.chain.len()).map(|i| stuck.day_of(i)).collect();
+        train.places = stuck.places.get(next..).map_or(vec![], <[i64]>::to_vec);
+        train.composition.clone_from(&stuck.composition);
+        train.base_composition.clone_from(&stuck.base_composition);
+        (train.length, train.vmax, train.door_time) = (stuck.length, stuck.vmax, stuck.door_time);
+        self.log.push(format!("{}: train {} comes back as train {} for {}, in {:.0} min", self.clock, stuck.id, train.id, train.describe(), Self::spawn_minute(&train) - now));
+        self.pending.push(train);
+        self.sort_pending();
+    }
+
     fn spawn_minute(train: &Train) -> f64 {
         train.stop_departure(train.stop_key()) - SPAWN_FROM
     }
@@ -629,6 +655,9 @@ impl Traffic {
             }
         }
         self.emit(msg::TRAIN_REMOVE, Data::new().with("trainId", train.id).with("reason", reason as i64));
+        if reason == RemoveReason::Stuck {
+            self.bring_back(train);
+        }
     }
 }
 
@@ -687,6 +716,56 @@ mod tests {
         println!("appeared: {count:?}, {turned} turned");
         assert!(turned > 10, "{turned}");
         assert!(count[0] > 20 && count[1] > 20, "{count:?}");
+    }
+
+    /// A train stuck behind another one is removed, and comes back for its next run that it can start
+    /// on time: the line has as many trains as before.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn stuck_trains_come_back() {
+        let Some(mut tr) = city("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 15.5 * 60.0) else {
+            println!("SKIP: no Gesamt data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(1.0);
+            tr.update(1.0);
+            assert!(tr.check_overlaps().is_empty());
+        };
+        for _ in 0..(30 * 60) {
+            step(&mut tr);
+        }
+        let trains = tr.trains.len();
+        // one stands at a stop under way until those behind it are stuck
+        while !tr.trains.values().any(|t| t.stands_open() && t.stop_index == 8) {
+            step(&mut tr);
+        }
+        let now = tr.clock.minutes;
+        let first = tr.trains.values_mut().find(|t| t.stands_open() && t.stop_index == 8).unwrap();
+        first.ready_at = now + 25.0;
+        let mut known: HashMap<u16, (Vec<i64>, u16, String)> = HashMap::new();
+        while tr.stats.removed_stuck == 0 {
+            known = tr.trains.values().map(|t| (t.id, (t.chain[t.trip_index..].iter().map(|c| c.id).collect(), t.course, t.composition.clone()))).collect();
+            step(&mut tr);
+            assert!(tr.clock.minutes < now + 30.0, "no train was stuck");
+        }
+        let removed = tr.clock.minutes;
+        let gone = known.keys().copied().find(|id| !tr.trains.contains_key(id)).unwrap();
+        let (trips, course, composition) = &known[&gone];
+        let back = tr.pending.iter().find(|t| t.course == *course && trips.contains(&t.chain[0].id)).expect("it comes back");
+        let (id, due) = (back.id, back.stop_departure(back.stop_key()));
+        assert_eq!(&back.composition, composition);
+        assert!(id != gone && back.stop_index == 0 && !back.chain[0].is_service_run && due >= removed + SPAWN_FROM);
+        assert!(trips.ends_with(&back.chain.iter().map(|c| c.id).collect::<Vec<_>>()), "its own later runs");
+        assert!(back.days.len() == back.chain.len() && back.places.len() == back.chain.len());
+        while !tr.trains.get(&id).is_some_and(|t| t.state == State::Running) {
+            step(&mut tr);
+            assert!(tr.clock.minutes < due + 5.0, "it is not there");
+        }
+        println!("removed {:.0} min, back {:.0} min after the other one stopped", removed - now, due - now);
+        assert!(tr.trains[&id].delay < 2.0, "{:.1} min late", tr.trains[&id].delay);
+        assert!(tr.trains.len() >= trains, "{} trains, {trains} before", tr.trains.len());
+        assert_eq!(tr.stats.removed_stuck, 1);
     }
 
     /// The game's trains go on with their next trip over midnight, and a server started after
