@@ -7382,7 +7382,7 @@ mod tests {
         let clock = WorldClock::new(crate::dates::parse_iso("2026-12-21").unwrap(), 12.0 * 60.0, 1.0);
         let mut tr = Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map);
         let (mut forced, mut plain, mut stop) = (0, 0, 0);
-        for _ in 0..(10 * 60 * 2) {
+        for _ in 0..(15 * 60 * 2) {
             tr.clock.advance(0.5);
             tr.update(0.5);
             for (kind, d) in std::mem::take(&mut tr.events) {
