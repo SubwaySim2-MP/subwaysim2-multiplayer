@@ -11,6 +11,9 @@ use mp_proto::{msg, Data, Val};
 use super::Out;
 
 pub const VEHICLE_CHUNK_BYTES: usize = 900; // entries per TRAIN_VEHICLE at most this big
+/// Values kept per train at most, as `VehicleState::size` counts them: about 10,000, many times
+/// what a train has.
+const VEHICLE_STATE_BYTES: usize = 1024 * 1024;
 
 /// The driver's last value of something on its train (PLAYER_VEHICLE, levels 1 and 2).
 #[derive(Clone, Debug, PartialEq)]
@@ -20,14 +23,41 @@ struct VehicleValue {
     text: String,
 }
 
+/// The driver's last values of a train by (car, key). The keys are what the client sends: only
+/// so much is kept.
+#[derive(Default)]
+struct VehicleState {
+    values: BTreeMap<(u8, String), VehicleValue>,
+    /// sum of `size`
+    bytes: usize,
+}
+
+impl VehicleState {
+    /// About what a value takes up.
+    fn size(key: &str, value: &VehicleValue) -> usize {
+        64 + key.len() + value.text.len()
+    }
+
+    /// Beyond VEHICLE_STATE_BYTES a value is not kept.
+    fn insert(&mut self, car: u8, key: &str, value: VehicleValue) {
+        let id = (car, key.to_string());
+        let old = self.values.get(&id).map_or(0, |v| Self::size(key, v));
+        let bytes = self.bytes - old + Self::size(key, &value);
+        if bytes <= VEHICLE_STATE_BYTES {
+            self.bytes = bytes;
+            self.values.insert(id, value);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Relay {
     /// The last door state each player's train reported (TRAIN_DOORS), repeated for lost
     /// packets and players who join later
     doors: HashMap<u16, Data>,
-    /// Per player train: (car, key) -> the driver's last value (levels 1 and 2), sent to
-    /// players when they come close enough to see it
-    vehicle: HashMap<u16, BTreeMap<(u8, String), VehicleValue>>,
+    /// Per player train: the driver's last values (levels 1 and 2), sent to players when they
+    /// come close enough to see them
+    vehicle: HashMap<u16, VehicleState>,
     /// Per player: train -> how much of it they see (INTEREST: 1 outside, 2 cabs)
     interest: HashMap<u16, HashMap<u16, u8>>,
 }
@@ -142,7 +172,7 @@ impl Relay {
             let state = self.vehicle.entry(train_id).or_default();
             for e in &entries {
                 let value = VehicleValue { level, num: e.num("num"), text: e.str("text").to_string() };
-                state.insert((e.int("car") as u8, e.str("key").to_string()), value);
+                state.insert(e.int("car") as u8, e.str("key"), value);
             }
         }
         let to = self.watchers(train_id, player_id, needed_level(level));
@@ -175,6 +205,7 @@ impl Relay {
             let Some(state) = self.vehicle.get(&id).filter(|_| driven_by_other) else { continue };
             for level in (from + 1)..=to {
                 let entries: Vec<Data> = state
+                    .values
                     .iter()
                     .filter(|(_, v)| v.level == level)
                     .map(|((car, key), v)| {
@@ -318,6 +349,30 @@ mod tests {
         r.player_left(9);
         let out = r.vehicle(Some(5), 5, &vehicle(1, vec![entry(1, "hF1", 1.0)]));
         assert_eq!(targets(&out), vec![Some(vec![11, 12])], "a player who left gets nothing");
+    }
+
+    #[test]
+    fn a_driver_can_not_fill_the_memory() {
+        let mut r = Relay::default();
+        let text = "x".repeat(1000);
+        let long = |i: usize| vehicle(1, vec![Data::new().with("car", 1).with("key", format!("key{i}")).with("num", 1).with("text", text.as_str())]);
+        for i in 0..5000 {
+            r.vehicle(Some(5), 5, &long(i));
+        }
+        let state = &r.vehicle[&7];
+        assert!((900..1000).contains(&state.values.len()), "{}", state.values.len());
+        assert!(state.bytes <= VEHICLE_STATE_BYTES);
+        // values that are there still change, also when it is full, and the sum stays right
+        r.vehicle(Some(5), 5, &vehicle(1, vec![entry(1, "key0", 3.0)]));
+        let state = &r.vehicle[&7];
+        assert_eq!(state.values[&(1, "key0".to_string())].num, 3.0);
+        assert_eq!(state.bytes, state.values.iter().map(|((_, key), v)| VehicleState::size(key, v)).sum::<usize>());
+        // far more than a real train has: all kept
+        let mut r = Relay::default();
+        for car in 1..=8 {
+            r.vehicle(Some(5), 5, &vehicle(2, (0..1000).map(|i| entry(car, &format!("kF1:i:interactable{i}"), 1.0)).collect()));
+        }
+        assert_eq!(r.vehicle[&7].values.len(), 8000);
     }
 
     #[test]
