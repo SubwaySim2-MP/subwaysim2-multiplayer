@@ -256,6 +256,8 @@ pub type StopRange = (f64, f64, SegId, f64);
 pub struct Platform {
     pub number: String,
     pub segments: Vec<SegId>,
+    /// where it starts on the first of its segments, and ends on the last
+    pub range: Option<(f64, f64)>,
     pub aim_segments: Vec<Option<SegId>>,
     pub aim_distances: Vec<Option<f64>>,
     /// per direction: where the game stops a train of that length, or None: the aim point
@@ -460,6 +462,7 @@ impl MapData {
                         None => String::new(),
                     },
                     segments: arr(obj_get(p, "segments")).iter().filter_map(|n| as_i64(Some(n))).collect(),
+                    range: as_f64(obj_get(p, "sourceDistance")).zip(as_f64(obj_get(p, "targetDistance"))),
                     aim_segments: arr(obj_get(p, "aimSegments")).iter().map(|n| as_i64(Some(n))).collect(),
                     aim_distances: arr(obj_get(p, "aimDistances")).iter().map(|n| as_f64(Some(n))).collect(),
                     stop_points: arr(obj_get(p, "stopPoints"))

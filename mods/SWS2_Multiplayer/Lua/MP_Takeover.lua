@@ -26,6 +26,9 @@
 -- A player who passes a red signal gets their train put back before it while the screen is
 -- dark (onPassedRed). The game calls it passed only without a substitute signal, an order
 -- to drive on sight or the like.
+-- A player who stops at a terminus or in a siding before the whole train is past the signal it
+-- leaves by gets told to move up. If they change ends there all the same, their train is put
+-- back before that signal in the same way (watchExit): from behind it no route can be set.
 -- The server may take a train back from a player, as one that still doesn't get on
 -- (TRAIN_CONTROL, takenBack); its chat message says why.
 -- "Release Train" (menu), the end of the last service, leaving the session or the train
@@ -54,6 +57,11 @@ local STILL_INTERVAL	= 0.1;		-- s: of a standing one, and between looks at its d
 local ACCEL_LIMIT		= 4.0;		-- m/s2: more is no driving (a collision, put back)
 local REQUEST_TIMEOUT	= 5.0;		-- s waiting for the server's answer
 local RED_DISTANCE		= 5.0;		-- m before the red signal a train that passed it is put back (the server allows 50; less: MP_Puppets.roomBehind)
+local EXIT_INTERVAL		= 0.5;		-- s between looks for a signal a train that stopped short stands past
+local EXIT_HINT_AFTER	= 3.0;		-- s it stands before its player is told
+local EXIT_RANGE		= 30.0;		-- m before its stop point at most (the server's PLAYER_STOP_TOLERANCE)
+local EXIT_GAP			= 0.5;		-- m it stands before that signal at least once it moved up
+local EXIT_HOPS			= 24;		-- segments to search
 local FADE_OUT			= 0.5;		-- s until the screen is dark
 local DARK				= 1.5;		-- s it stays dark
 local FADE_IN			= 1.0;		-- s until it is back
@@ -503,9 +511,9 @@ function MP_Takeover:updatePutBack()
 	if ours then
 		composition:setCurrentSpeed(0);
 		if putBack.placed == nil and time > FADE_OUT then
-			local direction = composition:getActiveDirection() == -1 and -1 or 1;
+			local direction = putBack.direction or composition:getActiveDirection() == -1 and -1 or 1;
 			local ok, placed = pcall(function()
-				return MP_Puppets.putBack(composition, direction, MP_Puppets.roomBehind(composition, direction, RED_DISTANCE));
+				return MP_Puppets.putBack(composition, direction, putBack.metres or MP_Puppets.roomBehind(composition, direction, RED_DISTANCE));
 			end);
 			putBack.placed = ok and placed;
 			if putBack.placed then
@@ -528,10 +536,151 @@ function MP_Takeover:updatePutBack()
 		self.putBack = nil;
 		fade(0, FADE_IN);
 		if ours and putBack.placed then
-			driving.freePlay:showMessage(T("$MP_Takeover_PutBack"));
+			driving.freePlay:showMessage(T(putBack.message or "$MP_Takeover_PutBack"));
 		end;
 	end;
 	return ours and putBack.placed == nil;
+end;
+
+---------------------------------------------------------------------------------------
+-- stopped before the train is past the signal it leaves by
+
+--- m/s in the direction the train's leading end looks; rolling back counts as standing.
+local function forwardSpeed(driving)
+	local direction = driving.composition:getActiveDirection();
+	if direction ~= 0 and direction ~= nil then
+		driving.direction = direction;		-- reverser at 0: the end that led last
+	end;
+	direction = (driving.direction or 1) < 0 and -1 or 1;
+	return math.max((driving.composition:getCurrentSpeed() or 0) * direction, 0), direction;
+end;
+
+local function endOf(composition, direction)
+	return MP_PuppetController.getLeadingEnd({ trainComposition = composition }, direction);
+end;
+
+--- The signal at stop under the train that counts for `direction`, near the end that leads then:
+--- a train that leaves that way would be past it from the start.
+---@param range number m from that end at most
+---@return number|nil metres from that end
+---@return table|nil signal
+local function passedExit(composition, direction, range)
+	local segment, distance = endOf(composition, direction);
+	local from, at = endOf(composition, -direction);
+	if segment == nil or from == nil then
+		return nil;
+	end;
+	from, at = RailwaySystem.flipSegment(from, at);
+	for _ = 1, 5 do
+		-- (the game's search ends at the first one at stop)
+		local _, signals = g_controlCenter:getNextSignalTriggers(SignalChannel.VisualLocation, from, at, nil, nil, composition:getLength());
+		local signal = signals ~= nil and signals[#signals] or nil;
+		if signal == nil or not signal:getShowsStopAspect() then
+			return nil;
+		end;
+		local signalSegment, signalDistance = signal:getSegmentAndDistance();
+		local connected, metres = RailwaySystem.getDistanceBetweenSegments(signalSegment, signalDistance, segment, distance, EXIT_HOPS);
+		if not connected or metres == nil or metres > composition:getLength() then
+			return nil;		-- beyond the train
+		end;
+		if metres <= range then
+			return metres, signal;
+		end;
+		from, at = signalSegment, signalDistance + 0.1;		-- one in the middle of the siding
+	end;
+	return nil;
+end;
+
+--- How far the train stands before the stop point of the player's stop, or nil.
+local function shortOfStop(composition, direction, stop)
+	local aim, aimDistance = CCUtils.getPlatformAimSegment(stop, composition:getLength());
+	local segment, distance = endOf(composition, direction);
+	if aim == nil or segment == nil then
+		return nil;
+	end;
+	local connected, metres = RailwaySystem.getDistanceBetweenSegments(segment, distance, aim, aimDistance, EXIT_HOPS);
+	return connected and metres or nil;
+end;
+
+--- Does the train change ends at this stop? The game's own rule (TaskStopAtPlatform.isAtPlatform).
+local function turnsAt(timetable, stopIndex)
+	if timetable:getStop(stopIndex).turnAround then
+		return true;
+	end;
+	local nextTimetable = timetable:getNumStops() <= stopIndex and timetable:getUniqueFollowupTimetable() or nil;
+	return nextTimetable ~= nil and nextTimetable:getStop(1).turnAround == true;
+end;
+
+--- How far the train is to be put back to stand before a signal it is `past`, or nil if there is
+--- no room for that: the track ends, or another train is on it.
+local function roomBeforeExit(composition, direction, past)
+	local metres = MP_Puppets.roomBehind(composition, direction, past + RED_DISTANCE);
+	if metres < past + EXIT_GAP then
+		return nil;
+	end;
+	local segment, distance = endOf(composition, -direction);
+	local segments, source, target, missing = RailwaySystem.getPathByLength(segment, distance, metres);
+	if segments == nil or (missing or 0) > 0.01 or g_controlCenter:isPathOccupied(segments, source, target, composition) then
+		return nil;
+	end;
+	return metres;
+end;
+
+--- The player's train stands short of its stop point, past the signal it leaves by: no route can
+--- be set from there, and the server sends none. While the player is in the cab they came in
+--- with they are told to move up; once they changed ends, the train is put back before the signal.
+function MP_Takeover:watchExit(dt)
+	local driving = self.driving;
+	driving.exitTimer = (driving.exitTimer or 0) - dt;
+	if driving.exitTimer > 0 or driving.mode ~= "player" or self.putBack ~= nil then
+		return;
+	end;
+	driving.exitTimer = EXIT_INTERVAL;
+	local composition = driving.composition;
+	if not MP_Takeover.isStanding(composition) then
+		driving.stood = nil;
+		return;
+	end;
+	local _, direction = forwardSpeed(driving);
+	local stood = driving.stood;
+	if stood == nil then
+		stood = { direction = direction, since = now() };
+		driving.stood = stood;
+	end;
+	if stood.direction == direction then
+		local timetable, stopIndex = self:updatePlayerStop();
+		if stood.short == nil and timetable ~= nil and stopIndex ~= nil then
+			stood.short = shortOfStop(composition, direction, timetable:getStop(stopIndex));
+			stood.turns = stood.short ~= nil and turnsAt(timetable, stopIndex);
+		end;
+		if stood.turns and not stood.told and now() - stood.since >= EXIT_HINT_AFTER and stood.short <= EXIT_RANGE
+				and passedExit(composition, -direction, stood.short - EXIT_GAP) ~= nil then
+			stood.told = true;
+			driving.freePlay:showMessage(T("$MP_Takeover_TooShort", math.ceil(stood.short)));
+			log("Train %d stands %.1f m before its stop point, past the signal it leaves by", driving.trainId, stood.short);
+		end;
+		return;
+	end;
+	if stood.short == nil or stood.short > EXIT_RANGE then
+		return;		-- not at a stop
+	end;
+	local past, signal = passedExit(composition, direction, stood.short - EXIT_GAP);
+	if past == nil then
+		return;
+	end;
+	local metres = roomBeforeExit(composition, direction, past);
+	if metres == nil then
+		if not stood.noRoom then
+			stood.noRoom = true;
+			log("Train %d stands %.1f m past the signal it leaves by: no room to put it back yet", driving.trainId, past);
+		end;
+		return;
+	end;
+	self.putBack = { driving = driving, since = now(), limit = driving.signalLimit, signal = signal,
+		direction = direction, metres = metres, message = "$MP_Takeover_MovedUp" };
+	composition:setCurrentSpeed(0);
+	fade(1, FADE_OUT);
+	log("Train %d changed ends %.1f m past the signal it leaves by: it is put back %.1f m", driving.trainId, past, metres);
 end;
 
 --- The speed limit from the last signal, to have it back after passing a red one.
@@ -860,16 +1009,6 @@ local function reportTime()
 	return MP_Session.serverNow ~= nil and MP_Session:serverNow() or 0;
 end;
 
---- m/s in the direction the train's leading end looks; rolling back counts as standing.
-local function forwardSpeed(driving)
-	local direction = driving.composition:getActiveDirection();
-	if direction ~= 0 and direction ~= nil then
-		driving.direction = direction;		-- reverser at 0: the end that led last
-	end;
-	direction = (driving.direction or 1) < 0 and -1 or 1;
-	return math.max((driving.composition:getCurrentSpeed() or 0) * direction, 0), direction;
-end;
-
 --- Where the train is, for everyone who shows it.
 function MP_Takeover:report()
 	local driving = self.driving;
@@ -979,6 +1118,11 @@ function MP_Takeover:updateNoPause(dt)
 		self:updatePlayerStop();
 	end;
 
+	local looked, problem = pcall(self.watchExit, self, dt);
+	if not looked and not driving.exitWarned then
+		driving.exitWarned = true;
+		log("Error looking for the signal the train leaves by: %s", tostring(problem));
+	end;
 	local passedRed = self:updatePutBack();
 	local ok, err = pcall(MP_Vehicle.watchHorn, driving, sendVehicle);
 	if not ok and not driving.vehicleWarned then

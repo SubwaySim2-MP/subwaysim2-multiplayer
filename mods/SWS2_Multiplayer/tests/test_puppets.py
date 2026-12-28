@@ -42,7 +42,7 @@ RailwaySystem = {
   getPathByLength = function(s, d, by) return { s }, d + by, d, noTrack and 5 or 0 end,
   setSwitchesForPathSegments = function(segments) return true end,
 }
-CCUtils = { flipSegments = function(t) local r = {} for i = #t, 1, -1 do r[#r + 1] = RailwaySystem.flipSegment(t[i], 0) end return r end }
+CCUtils = { getPlatformAimSegment = function() end, flipSegments = function(t) local r = {} for i = #t, 1, -1 do r[#r + 1] = RailwaySystem.flipSegment(t[i], 0) end return r end }
 
 -- composition: x = position of its true front along segment 1, o = 1 if it faces along segment 1
 Composition = {}
@@ -1123,6 +1123,78 @@ def main():
         play(3)
         check(abs(x - g.puppet().x - metres) < 0.1, f"a signal for the other way {behind} m behind it: put back {metres} m")
     L.execute("g_controlCenter.getNextSignalTriggers = nil")
+
+    print("== stopped too short, past the signal the train leaves by")
+    L.execute('''exits = {}   -- signals along segment 2 at these places (in metres of segment 1), at stop
+      local function at(x) return { getShowsStopAspect = function() return cleared ~= x end, getSegmentAndDistance = function() return 2, TRACK - x end } end
+      function g_controlCenter:getNextSignalTriggers(channel, segment, distance, class, relevance, range)
+        local found = {}
+        if segment == 2 then
+          for _, x in ipairs(exits) do
+            if TRACK - x > distance and TRACK - x - distance < range then
+              table.insert(found, at(x))
+              if cleared ~= x then break end
+            end
+          end
+        end
+        return found, found
+      end
+      function g_controlCenter:isPathOccupied(segments, source, target, ignored) checked = { source, target, ignored == puppet() }; return blocked == true end
+      CCUtils.getPlatformAimSegment = function(stop) return 1, stopPoint end
+      wasStop, wasPlayerStop = TT.getStop, MP_Takeover.updatePlayerStop
+      TT.getStop = function(tt, i) return { index = i, turnAround = turns, station = { nameShort = "S" .. i } } end
+      MP_Takeover.updatePlayerStop = function() return puppet().timetable, 3 end
+      function ends(direction) puppet().activeDirection = direction end''')
+
+    def stop_short(short, past, turns="true", others=""):
+        """the player stops `short` m before the stop point, the train `past` m past its exit signal"""
+        L.execute("ends(1); cleared = nil; blocked = false")
+        play(1, 5.0)
+        x = g.puppet().x
+        L.execute(f"stopPoint = puppet().x + {short}; exits = {{ {others}puppet().x - puppet().length + {past} }}; turns = {turns}; sent, fades, freePlay.messages = {{}}, {{}}, {{}}")
+        return x
+
+    HINT = "You stopped too early: your train isn't past the signal it leaves by. Drive 12 m further, up to the stop point."
+    messages = lambda: list(L.eval("freePlay.messages").values())
+    x = stop_short(12, 3)
+    play(2, 0.0)
+    check(messages() == [], "not at once")
+    play(6, 0.0)
+    check(messages() == [HINT] and g.puppet().x == x and L.eval("#fades") == 0, "told once to move up; the train stays")
+    L.execute("ends(-1)")
+    play(1.2, 0.0)
+    check(abs(g.puppet().x - x - 8) < 0.1, "changed ends all the same: it stands 5 m before that signal")
+    check(L.eval("math.min(checked[1], checked[2])") == x and abs(L.eval("math.max(checked[1], checked[2])") - x - 8) < 0.1 and L.eval("checked[3]") is True, "the track there was looked at")
+    play(2, 0.0)
+    last = reports()[-1]
+    check(L.eval("table.concat(fades, ',')") == "1,0" and "It was moved up" in messages()[-1] and len(messages()) == 2, "in the dark, and the player is told")
+    check(last.segment == 2 and abs(last.distance - (2000 - (x + 8 - 60))) < 0.1, "reported from the other end")
+    play(3, 0.0)
+    check(L.eval("#fades") == 2 and abs(g.puppet().x - x - 8) < 0.1, "once")
+
+    x = stop_short(12, 3, others="puppet().x - 30, ")
+    play(1, 0.0)
+    L.execute("ends(-1); blocked = true")
+    play(3, 0.0)
+    check(g.puppet().x == x and L.eval("#fades") == 0, "another train on the track there: it waits")
+    L.execute("blocked = false")
+    play(3, 0.0)
+    check(abs(g.puppet().x - x - 8) < 0.1, "and is put back once that is gone, whatever signal is further on under the train")
+
+    for name, args, clear in (("the whole train is past the signal", (12, -2), False), ("at the stop point", (0.3, 3), False),
+                              ("the signal shows its route", (12, 3), True), ("far from any stop", (200, 3), False)):
+        x = stop_short(*args)
+        L.execute("cleared = exits[1]" if clear else "")
+        play(4, 0.0)
+        L.execute("ends(-1)")
+        play(3, 0.0)
+        check(g.puppet().x == x and messages() == [], f"{name}: nothing happens")
+    x = stop_short(12, 3, turns="false")
+    play(6, 0.0)
+    check(messages() == [], "a stop the train leaves the way it came: no hint")
+    L.execute('''ends(1); TT.getStop, MP_Takeover.updatePlayerStop = wasStop, wasPlayerStop
+      CCUtils.getPlatformAimSegment = function() end; g_controlCenter.getNextSignalTriggers, g_controlCenter.isPathOccupied = nil, nil''')
+    check(not any("Error looking" in x for x in L.eval("logs").values()), "no errors")
     L.execute("fades = {}; noTrack = true; puppet():onPassedStopSignal('S2')")
     x = g.puppet().x
     play(3)
@@ -1152,6 +1224,30 @@ def main():
     check(abs(g.puppet().x - server["x"]) < 3, "and follows it again")
     run(12, accel_to=0.0)
     L.execute("MP_World.trains[5].driverId = nil")
+
+    print("== a train given back moves up to its stop point: the server shows it from the cab it came in with")
+    L.execute("MP_World.trains[5].doors = 'open'; MP_World.trains[5].atStop = 9")
+    run(3)
+    for short, turned in ((12, False), (12, True), (28, False)):
+        spawned, x = g.MP_Puppets.stats.respawned, server["x"]
+        if turned:              # its player had changed ends
+            server["o"], server["x"] = -1, x - 60
+            run(3)
+            server["o"] = 1
+        server["x"] = x + short
+        L.execute("MP_World.trains[5].doors = 'closing'")
+        run(4)
+        L.execute("MP_World.trains[5].doors = 'closed'")
+        run(short / 2 + 8 - 4)     # MOVE_UP_SPEED, MOVE_UP_EXTRA
+        check(abs(g.puppet().x - server["x"]) < 0.1 and g.MP_Puppets.stats.respawned == spawned, f"{short} m, turned before {turned}: it rolled up")
+        server["o"], server["x"] = -1, server["x"] - 60
+        L.execute("MP_World.trains[5].doors = 'open'")
+        run(3)
+        check(abs(g.puppet().x - x - short) < 0.1 and L.eval("puppet().aiController.direction") == -1, "then its driver changes ends")
+        server["o"], server["x"] = 1, x + short
+        run(3)
+    L.execute("MP_World.trains[5].doors = 'closed'; MP_World.trains[5].atStop = nil")
+    run(3)
 
     print("== the game refuses the service")
     L.execute('''startService = freePlay.startService
