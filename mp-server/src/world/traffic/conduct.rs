@@ -152,6 +152,7 @@ mod tests {
     /// before a red signal are as the game's AI has them.
     /// A player who doesn't drive on with a clear signal is warned, then the AI is to drive.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn idle_players_are_relieved() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -213,6 +214,7 @@ mod tests {
     /// Creeping doesn't count as driving on, and a train that doesn't get on with the AI either
     /// is to be taken back.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn creeping_players_lose_their_train() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -260,6 +262,7 @@ mod tests {
     /// Who changes ends isn't hurried: the walk doesn't count, and in the other cab the time
     /// starts anew. But not for good.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn changing_ends_is_not_idling() {
         for changes in [true, false] {
             let Some(mut tr) = city("Hamburg", 7.0 * 60.0) else {
@@ -317,6 +320,7 @@ mod tests {
 
     /// A player who drives where the train has no way is warned, and loses it unless they come back.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_off_their_way_are_taken_back() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");

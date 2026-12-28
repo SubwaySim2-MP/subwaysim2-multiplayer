@@ -469,6 +469,7 @@ mod tests {
     /// Routes are set as the game sets them: one after the other, each when the one before
     /// shows, and a signal with an approach distance only once the train is that close.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn routes_wait_for_the_game_rules() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -515,6 +516,7 @@ mod tests {
     /// Track without routes: the signal behind it clears once the train has reached the login
     /// trigger before it (RouteSection.canSetRoute).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn signals_wait_for_the_login() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -550,6 +552,7 @@ mod tests {
 
     /// Hamburg has no interlocking, but routes are set at most 3 blocks ahead of a train.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn hamburg_sets_routes_three_blocks_ahead() {
         let Some(mut tr) = city("Hamburg", 7.25 * 60.0) else {
             println!("SKIP: no Hamburg data");
@@ -587,6 +590,7 @@ mod tests {
     /// A direction block also holds back trains at signals without an interlocking route
     /// (InterlockingManager.allowsClearance asks it first): Kfo#R1 against a train from Wt.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn direction_blocks_hold_at_every_signal() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -626,6 +630,7 @@ mod tests {
     /// The reservation of Nm/4 (signal Nm#N4) counts arrivals, and any train still at the
     /// platform's stop point, also one that is leaving.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn platform_reservation_as_the_game_decides_it() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");

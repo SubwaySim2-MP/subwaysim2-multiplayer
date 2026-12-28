@@ -221,8 +221,10 @@ Players need only the TCP port. UDP is for games on the server's own LAN: don't 
 
 ## Checks
 
-CI runs `cargo test`, the mod's Lua tests, and the map export and recorder tests. The tests on real map data need
-files that are derived game content and stay out of git: put `MP_Map_<map>.lua` and
+CI runs `cargo test` on Windows and Linux, the mod's Lua tests, and the map check, map export and recorder tests.
+It has no map files and builds with `--cfg no_map_data`, which shows the tests that need them as ignored
+(a new one gets `#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]`, or CI fails). So run
+`cargo test` with the maps before a release. The files are derived game content and stay out of git: put `MP_Map_<map>.lua` and
 `MP_Data_<map>.lua` (or `.json`) into `data/`, or keep them in `My Games`; the newest file
 counts.
 

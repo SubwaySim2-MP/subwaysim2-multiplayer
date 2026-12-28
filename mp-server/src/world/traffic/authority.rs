@@ -706,6 +706,7 @@ mod tests {
     /// ControlCenterTrip.allowsClearanceForSection: routes are set at most 4 minutes ahead (or what
     /// the stop says), those of self-block signals however far, also behind the next stops.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn self_block_signals_do_not_wait_for_the_eta() {
         for name in ["Berlin", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
             let Some(mut tr) = city(name, 7.0 * 60.0) else {
@@ -744,6 +745,7 @@ mod tests {
     /// A train at a stop reaches the exit signal at its departure and those behind it later, by the
     /// length of the sections between (RouteSection.getETA), also with only one stop before them.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn eta_counts_the_way_behind_the_exit_signal() {
         let Some(mut tr) = city("Hamburg", 12.0 * 60.0) else {
             println!("SKIP: no Hamburg data");
@@ -773,6 +775,7 @@ mod tests {
     /// The track of a route's part is free once the train has left that part, although the
     /// tail still stands in the same segment (a train parked just clear of a switch).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn track_is_freed_in_the_parts_of_the_route() {
         let Some(mut tr) = city("Hamburg", 22.0 * 60.0) else {
             println!("SKIP: no Hamburg data");
@@ -796,6 +799,7 @@ mod tests {
 
     /// Trains behind one that waits for its departure time are not stuck.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn waiting_for_a_train_ahead_of_its_time_is_not_stuck() {
         let Some(mut tr) = city("Hamburg", 12.0 * 60.0) else {
             println!("SKIP: no Hamburg data");
@@ -832,6 +836,7 @@ mod tests {
 
     /// A route stays locked in parts, each until the whole train has left it and 1-5 s more.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn routes_stay_locked_behind_the_train() {
         let Some(mut tr) = berlin(20.0 * 60.0 + 27.0) else {
             println!("SKIP: no Berlin data");
@@ -873,6 +878,7 @@ mod tests {
 
     /// A train that changed ends keeps its way into the platform locked until it has left it.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn routes_stay_locked_under_a_turned_train() {
         let Some(mut tr) = berlin(6.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -907,6 +913,7 @@ mod tests {
     /// No two routes lock the same crossing, flank or crossing switch at once, unless both
     /// only as protection.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn routes_lock_crossings_and_flanks() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -935,6 +942,7 @@ mod tests {
     /// A removed train's routes stay locked for their release time, as the game frees a
     /// destroyed route only then.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn removed_trains_keep_their_locks_for_the_release_time() {
         let Some(mut tr) = berlin(20.0 * 60.0 + 30.0) else {
             println!("SKIP: no Berlin data");

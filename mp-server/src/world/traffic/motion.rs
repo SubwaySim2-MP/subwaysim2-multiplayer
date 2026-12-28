@@ -423,6 +423,7 @@ mod tests {
 
     /// A map can have the AI pass an aspect slower than the signal says (speedLimitAI).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn the_ai_passes_signals_at_its_own_speed() {
         const SLOW: f64 = 20.0;
         let slow = |map: &mut MapData, _: &mut GameData| {

@@ -162,6 +162,7 @@ fn reads_what_the_export_mod_writes() {
 
 /// Skipped without the map files. Over midnight, where the trips' dates change.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn the_server_s_own_traffic_is_like_itself() {
     let dir = std::env::var_os("MP_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data"));
     let (Some(map), Some(data)) = (maps::find_export("Hamburg", &dir), maps::find_data("Hamburg", &dir)) else {

@@ -141,6 +141,7 @@ mod tests {
     /// Clients are told that a train stands at its stop also when it opens no doors there: a
     /// parked train is dark and has no driver only then (MP_Puppets.updateParked).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn clients_know_which_trains_stand() {
         let Some(mut tr) = berlin(1.5 * 60.0) else {
             println!("SKIP: no Berlin data");

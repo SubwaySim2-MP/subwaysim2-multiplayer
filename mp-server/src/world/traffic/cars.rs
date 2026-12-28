@@ -221,6 +221,7 @@ mod tests {
     /// Two trains never have the same number: without free ones another composition of the trip
     /// runs, without any the train waits (ControlCenter._drawTrainCompositionWithFreeNumbers).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_need_free_numbers() {
         let unit = |max: i64| Draw::Unit { pool: "all".into(), min: 501, max, step: 1, draws: vec![] };
         let taken = |numbers: &[i64]| numbers.iter().map(|n| ("unit:all".to_string(), n.to_string())).collect::<HashSet<_>>();

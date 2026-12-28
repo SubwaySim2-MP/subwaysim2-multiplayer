@@ -8,12 +8,21 @@ jobs:
   test:
     # the whole workspace incl. the launcher (egui) builds without extra system packages here
     runs-on: windows-latest
+    env:
+      # the tests on real map data are shown as ignored (data/ is not in git)
+      RUSTFLAGS: --cfg no_map_data
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # the tests on real map data skip themselves here (data/ is not in git)
       - run: cargo test --workspace --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install lupa
+      - run: cargo build --workspace --release
+      - name: Map check, the mod's client against the server
+        run: python tests/test_mapcheck.py --release
 
   mods:
     runs-on: ubuntu-latest
@@ -37,9 +46,12 @@ jobs:
 
   linux-server:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: --cfg no_map_data
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p mp-proto -p mp-server -p mp-relay
       - run: cargo build --release -p mp-server -p mp-relay
       - run: docker build -t mp-server .

@@ -25,6 +25,7 @@ use mp_server::world::traffic::{Doors, State, Traffic, SIGNAL_MARGIN};
 use mp_server::{dates, maps};
 
 fn data_dir() -> PathBuf {
+    assert!(!cfg!(no_map_data), "needs map data: mark the test with cfg_attr(no_map_data, ignore)");
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data")
 }
 
@@ -36,8 +37,8 @@ fn maps_with_data() -> Vec<String> {
 
 fn traffic(name: &str, date: &str, minute: f64) -> Option<Traffic> {
     let dir = data_dir();
-    let map = MapData::load(&maps::find_export(name, &dir)?).ok()?;
-    let mut data = GameData::load(&maps::find_data(name, &dir)?).ok()?;
+    let map = MapData::load(&maps::find_export(name, &dir)?).unwrap();
+    let mut data = GameData::load(&maps::find_data(name, &dir)?).unwrap();
     let off_map = data.mark_off_map(&map);
     let clock = WorldClock::new(dates::parse_iso(date).unwrap(), minute, 1.0);
     Some(Traffic::new(Arc::new(map), Arc::new(data), clock, 3, 1, off_map))
@@ -105,6 +106,7 @@ impl Driver {
 }
 
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn take_over() {
     let Some(mut tr) = traffic("Berlin", "2026-12-17", 7.0 * 60.0) else {
         println!("SKIP: no Berlin data");
@@ -189,6 +191,7 @@ fn take_over() {
 /// routes over the next stops: also for a train that comes in late, and for a player's train
 /// (until 0.9.2 the server only set that route once the departure time was over).
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn signals_out_of_a_stop_are_clear_in_time() {
     // long enough on the smaller map for the player to change ends
     for (name, minutes) in [("Berlin", 25), ("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 100)] {
@@ -240,6 +243,7 @@ fn signals_out_of_a_stop_are_clear_in_time() {
 
 /// 40 minutes of traffic per map: departures, routes, speed limits.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn departures_routes_speed_limits() {
     let names = maps_with_data();
     if names.is_empty() {
@@ -357,6 +361,7 @@ fn departures_routes_speed_limits() {
 /// (15 km/h at the platform) it stays at 15 until the sign past the exit signal Ip#A2, and
 /// is faster after it.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn doors_stay_open_between_trips() {
     let Some(mut tr) = traffic("Berlin", "2026-12-21", 7.0 * 60.0) else {
         println!("SKIP: no Berlin data");
@@ -404,6 +409,7 @@ fn doors_stay_open_between_trips() {
 }
 
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn limits_survive_a_change_of_ends() {
     let Some(mut tr) = traffic("Berlin", "2026-12-21", 13.0 * 60.0) else {
         println!("SKIP: no Berlin data");
@@ -438,6 +444,7 @@ fn limits_survive_a_change_of_ends() {
 /// train has passed the end before its first one gets to the 50: that stays, as in the game
 /// (its log: "the game allows 50 km/h here, the server drives 55").
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn a_limit_right_behind_the_end_of_another_stays() {
     let Some(mut tr) = traffic("Berlin", "2026-12-22", 10.0 * 60.0) else {
         println!("SKIP: no Berlin data");
@@ -458,6 +465,7 @@ fn a_limit_right_behind_the_end_of_another_stays() {
 /// Hamburg's boards behind diverging routes end the limit of the signal before them, once the
 /// last bogie has passed: trains don't creep on to the next main signal.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn boards_end_a_signals_limit() {
     let Some(mut tr) = traffic("Hamburg", "2026-12-22", 7.0 * 60.0) else {
         println!("SKIP: no Hamburg data");
@@ -493,6 +501,7 @@ fn boards_end_a_signals_limit() {
 
 /// What goes wrong in the simulation is in the server's log, once and with the world's time.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn problems_are_logged() {
     let (dir, name) = (data_dir(), "Berlin");
     let (Some(map), Some(data)) = (maps::find_export(name, &dir), maps::find_data(name, &dir)) else {
@@ -513,6 +522,7 @@ fn problems_are_logged() {
 /// Service runs leave as the game's AI: 8 s after they stopped at the earliest, up to
 /// 1.5 min before the timetable. On all lines: how early one train is hangs on seconds.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn service_runs_leave_early() {
     let Some(mut tr) = traffic("Berlin", "2026-12-21", 20.0 * 60.0 + 27.0) else {
         println!("SKIP: no Berlin data");
@@ -542,8 +552,8 @@ fn service_runs_leave_early() {
 
 fn check_signals(name: &str, change: impl Fn(&mut MapData)) -> Option<(Arc<MapData>, Report)> {
     let dir = data_dir();
-    let mut map = MapData::load(&maps::find_export(name, &dir)?).ok()?;
-    let mut data = GameData::load(&maps::find_data(name, &dir)?).ok()?;
+    let mut map = MapData::load(&maps::find_export(name, &dir)?).unwrap();
+    let mut data = GameData::load(&maps::find_data(name, &dir)?).unwrap();
     data.mark_off_map(&map);
     change(&mut map);
     let map = Arc::new(map);
@@ -554,6 +564,7 @@ fn check_signals(name: &str, change: impl Fn(&mut MapData)) -> Option<(Arc<MapDa
 /// The games of the players give out the depot tracks themselves, and other ones: the clients are
 /// told ours when a train appears, and those that join later too.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn clients_know_the_depot_tracks() {
     for name in maps_with_data() {
         let Some(mut tr) = traffic(&name, "2026-12-21", 14.0 * 60.0) else { continue };
@@ -592,6 +603,7 @@ fn clients_know_the_depot_tracks() {
 
 /// On every map: whatever run a player drives, no signal on the way stays at stop.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn every_signal_clears_for_a_driver() {
     for name in maps_with_data() {
         let Some((map, report)) = check_signals(&name, |_| {}) else { continue };
@@ -612,6 +624,7 @@ fn every_signal_clears_for_a_driver() {
 /// Without the routes past Hamburg's signs for turning trains, the routes end at the signs, as
 /// they once did for every train: the check has to see the signs at stop.
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn the_signal_check_notices_a_signal_at_stop() {
     let changed = check_signals("Hamburg", |map| {
         for sig in &mut map.signals {

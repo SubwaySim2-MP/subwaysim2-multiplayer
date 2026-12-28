@@ -292,6 +292,7 @@ mod tests {
     /// A player's train that waits because its platform is taken runs to another one as an AI
     /// train does, and the clients are told which.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn players_get_another_platform_too() {
         let start = || city("Berlin", 7.0 * 60.0);
         let Some(mut tr) = start() else {
@@ -357,6 +358,7 @@ mod tests {
     /// A train that waits at a signal because its regular track stays blocked takes the
     /// interlocking's detour after 10 s, if that is free: into Hermannplatz over the siding.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_take_a_detour_when_their_track_is_blocked() {
         for player in [false, true] {
             let Some(mut tr) = city("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 10.0 * 60.0) else {
@@ -456,6 +458,7 @@ mod tests {
     /// The route a train waits for leads to a stop it passes: that one's other platforms count
     /// (ControlCenterTrip.updateAlternativePlatform), and the clients are told.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn passed_stops_have_other_platforms_too() {
         // no map has such stops yet: the trains pass every stop on the way, on any platform
         let pass = |map: &mut MapData, data: &mut GameData| {

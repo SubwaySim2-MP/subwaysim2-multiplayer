@@ -137,6 +137,7 @@ mod tests {
 
     /// The maps we have use nothing unknown.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn knows_the_settings_of_all_maps() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
         for name in ["Berlin", "Hamburg", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {

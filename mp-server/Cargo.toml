@@ -19,6 +19,10 @@ path = "src/bin/mp-sim.rs"
 name = "mp-compare"
 path = "src/bin/mp-compare.rs"
 
+[lints.rust]
+# set in CI, which has no map files: the tests that need them are shown as ignored
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(no_map_data)"] }
+
 [dependencies]
 mp-proto = { path = "../mp-proto" }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -349,6 +349,7 @@ mod tests {
     /// The way out can't be set from there: the switches of the clients would still lead to the
     /// track it came in on. So it moves up to its stop point first, and the next player gets out.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_left_past_their_exit_signal_move_up() {
         // handed back while the track is still set as it came in, after the server turned the
         // train, and after its player changed ends
@@ -389,6 +390,7 @@ mod tests {
 
     /// One that stopped before its exit signal, or at its stop point, stays where it is.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_left_before_their_exit_signal_stay() {
         for short in [0.0, 6.0] {
             let Some(mut s) = ShortStop::new("HMS", "2", short) else {
@@ -405,6 +407,7 @@ mod tests {
 
     /// Another train stands where it would move up to: it waits, and nobody gets it meanwhile.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_move_up_when_the_track_is_free() {
         let Some(mut s) = ShortStop::new("HMS", "2", 12.0) else {
             println!("SKIP: no Gesamt data");
@@ -434,6 +437,7 @@ mod tests {
     /// Who keeps such a train gets no way out either, before it stands before the signal: their
     /// game puts it back there when they change ends, or they move up in the cab they came in with.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn kept_trains_get_their_way_out_before_their_exit_signal() {
         for put_back in [true, false] {
             let Some(mut s) = ShortStop::new("HMS", "2", 12.0) else {
@@ -483,6 +487,7 @@ mod tests {
     /// In a long siding a train has made its stop once all of it is in there, as in the game:
     /// its player changes ends there and drives on, or the AI does.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_far_from_the_stop_point_of_a_siding_go_on() {
         for (short, kept) in [(20.0, true), (60.0, true), (110.0, true), (60.0, false), (110.0, false)] {
             let Some(mut s) = ShortStop::new("PB", "4", short) else {
@@ -532,6 +537,7 @@ mod tests {
 
     /// The platforms of the maps are where the trains stop, so the game's rule holds there.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_at_their_stop_points_are_at_the_platform() {
         for name in ["Berlin", "Hamburg", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
             let Some(mut tr) = city(name, 15.5 * 60.0) else {

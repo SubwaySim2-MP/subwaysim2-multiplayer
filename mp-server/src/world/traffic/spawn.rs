@@ -654,6 +654,7 @@ mod tests {
     /// Trains appear as the game spawns them: where a train stops that came in the game's
     /// direction, never the other way round, with the car order that direction gives.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_appear_the_right_way_round() {
         let Some(mut tr) = berlin(4.0 * 60.0 + 30.0) else {
             println!("SKIP: no Berlin data");
@@ -705,6 +706,7 @@ mod tests {
     /// The game's trains go on with their next trip over midnight, and a server started after
     /// midnight has the last trains of the day before (ControlCenter._generateTimetables).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_run_on_over_midnight() {
         for (name, at_night) in [("Berlin", 25), ("Hamburg", 7), ("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 10)] {
             let Some(mut tr) = city(name, 23.75 * 60.0) else {
@@ -750,6 +752,7 @@ mod tests {
     /// Of two trains due at the same time the game mostly takes the one first in its list, but it
     /// may be anywhere in the list just then.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_due_together_appear_in_the_order_of_the_list() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -778,6 +781,7 @@ mod tests {
     /// Trains appear 1.5 to 0.5 min before the departure from the stop they appear at (when the
     /// world starts up to 8 min before, parked ones at any time), and never twice for the same trip.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_appear_in_the_window_of_the_game() {
         let Some(mut tr) = berlin(21.75 * 60.0) else {
             println!("SKIP: no Berlin data");

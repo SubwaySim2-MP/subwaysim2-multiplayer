@@ -404,6 +404,7 @@ mod tests {
     /// Routes that end at a signal for shunting trains are for those only: on the others' way the
     /// sign (Hamburg's "Halt fuer Kehrfahrten" before Roedingsmarkt) would stay at stop.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn only_shunting_trains_get_shunting_routes() {
         for (name, start) in [("Hamburg", 14.5 * 60.0), ("Berlin", 7.0 * 60.0)] {
             let Some(mut tr) = city(name, start) else {
@@ -450,6 +451,7 @@ mod tests {
     /// `allowOccupied`: the aspect into a platform or siding also shows with a train standing there
     /// (InterlockingManager._isTargetFree), not that of the next route in the list.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn an_occupied_track_keeps_its_aspect() {
         let Some(mut tr) = city("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", 7.0 * 60.0) else {
             println!("SKIP: no Gesamt data");
@@ -472,6 +474,7 @@ mod tests {
     /// Aspects look at trains and locked routes; the authority of a train that appeared at a
     /// platform is no route (K#N1 behind a train that starts at Krumme Lanke).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn authority_without_a_route_does_not_lower_an_aspect() {
         let Some(mut tr) = berlin(12.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -511,6 +514,7 @@ mod tests {
     /// A signal's aspect is chosen when it shows, not when its route is locked: the train ahead
     /// may have freed a part by then. The clients get the final choice before they show it.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn signals_choose_their_aspect_when_they_show() {
         let Some(mut tr) = berlin(5.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -551,6 +555,7 @@ mod tests {
     /// Routes to a stop with forceOnSight are on sight where the signal has an aspect for that,
     /// with this aspect's speed.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn stops_that_ask_for_on_sight() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
         let (Some(map), Some(data)) = (crate::maps::find_export("Hamburg", &dir), crate::maps::find_data("Hamburg", &dir)) else {

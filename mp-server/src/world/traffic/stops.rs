@@ -393,6 +393,7 @@ mod tests {
     /// it, 48 km the other way round to BA/1. From there no way leads on in that direction, so it
     /// stays there (until it counts as stuck, which only the server has).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_turn_where_the_timetable_says() {
         let Some(mut tr) = city("Hamburg", 1040.0) else {
             println!("SKIP: no Hamburg data");
@@ -444,6 +445,7 @@ mod tests {
 
     /// Without continueToFollowup another train runs the next trip.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_end_where_the_next_trip_is_not_theirs() {
         let cut = |_: &mut MapData, data: &mut GameData| data.timetables.values_mut().for_each(|t| Arc::get_mut(t).unwrap().continues = false);
         let Some(mut tr) = changed_city("Berlin", 7.0 * 60.0, cut) else {
@@ -457,6 +459,7 @@ mod tests {
     /// A passenger trip that starts where a service run ends starts at once, with its doors open;
     /// a service run that starts where the train stands stays 8 s more (TrainAIController).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trips_change_as_the_game_changes_them() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -509,6 +512,7 @@ mod tests {
     /// 4 min ahead (ControlCenterTrip._createRouteSectionsTo). It ran at once and stood at the
     /// platform for 10 minutes.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_wait_in_the_siding_for_their_next_trip() {
         for (name, start) in [("Berlin", 370.0), ("Hamburg", 300.0)] {
             let Some(mut tr) = city(name, start) else {
@@ -542,6 +546,7 @@ mod tests {
     /// Doors close only when it is time (at least 8 s after arriving, at most 1.5 min early and
     /// only where the game allows it) and the next signal is clear.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn doors_close_when_the_train_may_leave() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -577,6 +582,7 @@ mod tests {
 
     /// Where the timetable has no stop, the train passes slowly.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_pass_stops_without_stopping() {
         let Some(mut tr) = city("Hamburg", 0.0) else {
             println!("SKIP: no Hamburg data");
@@ -660,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_are_driven_as_by_the_game_berlin() {
         let Some(tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -670,6 +677,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_are_driven_as_by_the_game_hamburg() {
         let Some(tr) = city("Hamburg", 7.0 * 60.0) else {
             println!("SKIP: no Hamburg data");
@@ -682,6 +690,7 @@ mod tests {
     /// The routes out of a stop where a train turns only wait for the track, not for the driver
     /// (RouteSection.canSetNextSection); the clients see the turn when the driver changes ends.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn turned_trains_get_their_way_out_before_the_driver_walks() {
         for name in ["Hamburg", "Berlin"] {
             let Some(mut tr) = city(name, 7.0 * 60.0) else {
@@ -721,6 +730,7 @@ mod tests {
 
     /// Only templates that no day plan uses have stops with fastTurnAround, so set it here.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn the_driver_hurries_at_fast_turn_arounds() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");

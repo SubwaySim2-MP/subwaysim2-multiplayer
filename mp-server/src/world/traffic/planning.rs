@@ -370,6 +370,7 @@ mod tests {
     /// The server's ways between the stops are the ones the game's directions give
     /// (Timetable.getInitialDirection), for every trip of the week.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trips_run_in_the_directions_of_the_game() {
         for name in ["Berlin", "Hamburg", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
             let Some(mut tr) = city(name, 10.0 * 60.0) else {
@@ -418,6 +419,7 @@ mod tests {
     /// The timetable's waypoints lead a train over the regular track where another one is
     /// shorter: into Hermannplatz from Schönleinstraße a siding, by 4 m.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_run_over_the_waypoints_of_their_timetable() {
         for (name, stops) in [
             ("mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil", vec![("ST", "1", "Hpo", "1", 99), ("Hpo", "2", "ST", "2", 127)]),
@@ -471,6 +473,7 @@ mod tests {
     /// A trip has the route sections to one more stop while there are at most ten of them, those
     /// the train is still in counted (ControlCenterTrip.executeCurrentCommand).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trips_plan_ten_sections_ahead() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -507,6 +510,7 @@ mod tests {
     /// the other name starts where the last one ended, with open doors, also from an alternative
     /// platform (ControlCenterTrip, Timetable.dontCloseDoorsAtStop).
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn a_station_with_two_names_is_one() {
         let Some(mut tr) = city("Hamburg", 19.0 * 60.0 + 55.0) else {
             println!("SKIP: no Hamburg data");

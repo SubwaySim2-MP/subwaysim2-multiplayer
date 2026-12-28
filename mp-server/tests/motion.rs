@@ -18,9 +18,10 @@ const NEAR: u16 = 8;
 
 /// The world, simulated until a train can be taken over, and the time of its last tick.
 fn world() -> Option<(World, Instant, u16)> {
+    assert!(!cfg!(no_map_data), "needs map data: mark the test with cfg_attr(no_map_data, ignore)");
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data");
-    let map = MapData::load(&maps::find_export("Berlin", &dir)?).ok()?;
-    let mut data = GameData::load(&maps::find_data("Berlin", &dir)?).ok()?;
+    let map = MapData::load(&maps::find_export("Berlin", &dir)?).unwrap();
+    let mut data = GameData::load(&maps::find_data("Berlin", &dir)?).unwrap();
     let off_map = data.mark_off_map(&map);
     let mut w = World::new(Arc::new(map), Arc::new(data), off_map, dates::parse_iso("2026-12-17").unwrap(), 420.0, 1.0, 3, 1);
     let mut now = w.server_start();
@@ -66,6 +67,7 @@ fn state(w: &mut World, now: Instant, id: u16) -> (Data, i64) {
 }
 
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn reports_are_passed_on_at_once() {
     let Some((mut w, start, id)) = world() else {
         println!("SKIP: no Berlin data");
@@ -119,6 +121,7 @@ fn reports_are_passed_on_at_once() {
 }
 
 #[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
 fn ai_trains_tell_their_acceleration() {
     let Some((mut w, mut now, _)) = world() else {
         println!("SKIP: no Berlin data");

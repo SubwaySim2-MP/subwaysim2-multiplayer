@@ -416,6 +416,7 @@ mod tests {
     /// Whatever a player's game reports: the train is never put into another one, forwards or
     /// backwards, and moves back only so far in all.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn player_trains_never_run_into_others() {
         let Some(mut tr) = berlin(7.5 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -514,6 +515,7 @@ mod tests {
     /// A player who passed a red signal is put back before it by the client: the server's
     /// train goes back too, still has no route there, and goes on once the signal clears.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_put_back_before_a_red_signal() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -598,6 +600,7 @@ mod tests {
     /// A player's train that changed ends past a signal (put back too far in a siding) and then
     /// moves back before it: its way on starts at that signal, with a route from it.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_back_before_a_signal_without_route() {
         let Some(mut tr) = berlin(7.0 * 60.0) else {
             println!("SKIP: no Berlin data");
@@ -663,6 +666,7 @@ mod tests {
     /// The same with a route: the train used it up when it passed the signal (its client may have
     /// shown stop there all the same), so it is cancelled and sent again. On any map.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn trains_put_back_get_their_route_again() {
         for name in ["Berlin", "Hamburg"] {
             let Some(mut tr) = city(name, 14.5 * 60.0) else {
@@ -725,6 +729,7 @@ mod tests {
     /// A player's train is routed the other way at once too; everyone sees it turn when the
     /// player changes ends.
     #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn a_player_changes_ends_when_he_likes() {
         let Some(mut tr) = city("Hamburg", 7.0 * 60.0) else {
             println!("SKIP: no Hamburg data");
