@@ -140,12 +140,9 @@ impl Server {
             }
         }
         let map = data.str("mapName");
-        if !self.cfg.map_name.is_empty() && map != self.cfg.map_name {
-            log(format!(
-                "Join from {} with map '{map}', server map is '{}' (allowed until M1)",
-                self.describe(addr),
-                self.cfg.map_name
-            ));
+        // from the main menu it is empty: the game loads the server's map
+        if !map.is_empty() && !self.cfg.map_name.is_empty() && map != self.cfg.map_name {
+            log(format!("Join from {} with map '{map}', server map is '{}'", self.describe(addr), self.cfg.map_name));
         }
         let id = self.next_player_id;
         self.next_player_id = self.next_player_id.wrapping_add(1).max(1);
