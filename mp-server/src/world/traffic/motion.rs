@@ -175,9 +175,7 @@ impl Traffic {
             }
         }
         // lower limits ahead (line speed changes, speed limit signs)
-        let mut s = -train.front.1;
-        for &seg in &train.route {
-            let length = self.router.length(seg);
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
             if s > horizon {
                 break;
             }
@@ -200,7 +198,6 @@ impl Traffic {
                     constraints.push((s + sign.distance - LIMIT_AHEAD, sign.limit * KMH));
                 }
             }
-            s += length;
         }
         // main signals ahead with a route speed; stop before one that does not show it yet
         let now = self.clock.minutes;
@@ -246,8 +243,10 @@ impl Traffic {
                 passed.push(LimitChange { odo: e.odo, kind: LimitKind::Signal, part: TrainPart::FirstBogie, immediate, limit });
             }
         }
-        let mut s = -train.front.1;
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
+            if s > s_after {
+                break;
+            }
             for sign in self.layout.sign_limits.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 let at = s + sign.distance;
                 if s_before < at && at <= s_after {
@@ -259,10 +258,6 @@ impl Traffic {
                     }
                     passed.push(change);
                 }
-            }
-            s += self.router.length(seg);
-            if s > s_after {
-                break;
             }
         }
         for c in passed {
@@ -280,8 +275,7 @@ impl Traffic {
 
     /// Check: every main signal the front passes has a route set for this train.
     fn count_passed_signals(&mut self, train: &Train, ds: f64) {
-        let mut s = -train.front.1;
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
             if s > ds {
                 break;
             }
@@ -308,7 +302,6 @@ impl Traffic {
                     }
                 }
             }
-            s += self.router.length(seg);
         }
     }
 

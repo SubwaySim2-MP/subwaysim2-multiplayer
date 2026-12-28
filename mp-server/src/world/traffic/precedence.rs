@@ -155,9 +155,8 @@ impl Traffic {
             return false;
         }
         let from = (s_sig - LOGIN_RANGE).max(SIGNAL_MARGIN + STOPS_SHORT);
-        let mut s = -train.front.1;
         let mut waits = false;
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
             if s >= s_sig {
                 break;
             }
@@ -168,7 +167,6 @@ impl Traffic {
             if login.is_some() || main.is_some() {
                 waits = login > main;
             }
-            s += self.router.length(seg);
         }
         waits
     }
@@ -386,11 +384,12 @@ impl Traffic {
                 continue;
             }
             // where its waiting route first runs over this block
-            let mut s = -o.front.1;
             let mut s_conflict = None;
             let mut path: Vec<(SegId, f64)> = Vec::new();
-            for &seg in &o.route {
-                let length = self.router.length(seg);
+            for (seg, s, length) in self.router.along(o.front.1, &o.route) {
+                if s >= end {
+                    break;
+                }
                 let (a, b) = (s0.max(s), end.min(s + length));
                 if b > a + 1e-6 {
                     if overlaps(&[self.router.canonical_piece(seg, a - s, b - s)], pieces) {
@@ -398,10 +397,6 @@ impl Traffic {
                         break;
                     }
                     path.push((seg, a));
-                }
-                s += length;
-                if s >= end {
-                    break;
                 }
             }
             // or where it locks a crossing or flank of this block's track

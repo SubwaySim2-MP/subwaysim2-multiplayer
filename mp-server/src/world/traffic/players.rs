@@ -124,14 +124,12 @@ impl Traffic {
             list.iter().filter(|p| p.2 != train.id).map(move |&(lo, hi, _)| if canonical == seg { (lo, hi) } else { (length - hi, length - lo) })
         };
         let mut ahead = f64::INFINITY;
-        let mut s = -train.front.1;
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
             if s > BODY_LOOK || ahead.is_finite() {
                 break;
             }
             let near = others(seg).filter(|&(lo, hi)| s + hi > 0.0 && s + lo > -BODY_INSIDE).map(|(lo, _)| s + lo);
             ahead = near.fold(ahead, f64::min);
-            s += self.router.length(seg);
         }
         let mut back = (PLAYER_BACK_MAX - (train.player.furthest - train.odo)).max(train.short); // (up to its stop point in any case)
         let mut s = 0.0; // m behind the front
@@ -151,14 +149,7 @@ impl Traffic {
 
     /// Distance along the train's route from its front to (segment, distance), or None.
     fn route_distance(&self, train: &Train, segment: SegId, distance: f64) -> Option<f64> {
-        let mut s = -train.front.1;
-        for &seg in &train.route {
-            if seg == segment {
-                return Some(s + distance);
-            }
-            s += self.router.length(seg);
-        }
-        None
+        self.router.along(train.front.1, &train.route).find(|x| x.0 == segment).map(|(_, s, _)| s + distance)
     }
 
     /// How far (segment, distance) lies behind the train's front on the track it came from,
@@ -183,8 +174,7 @@ impl Traffic {
     /// one it stood past: its way on starts at this signal again. Also if it had a route from
     /// there: the signal went back to stop when the train passed it, and only shows a new one.
     fn first_signal_within(&self, train: &Train, d: f64) -> Option<f64> {
-        let mut s = -train.front.1;
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
             if s > d {
                 break;
             }
@@ -192,7 +182,6 @@ impl Traffic {
             if let Some(sd) = signals.iter().map(|x| s + x.0).filter(|&sd| sd > 0.0 && sd <= d).reduce(f64::min) {
                 return Some(sd);
             }
-            s += self.router.length(seg);
         }
         None
     }

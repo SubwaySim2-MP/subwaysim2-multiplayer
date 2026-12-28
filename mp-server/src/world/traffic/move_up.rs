@@ -184,11 +184,7 @@ impl Traffic {
             train.eoa_is_signal = false;
         }
         train.target = Some(s);
-        let mut at = -train.front.1;
-        let n = train.route.iter().position(|&seg| {
-            at += self.router.length(seg);
-            at >= s - 1e-6
-        });
+        let n = self.router.along(train.front.1, &train.route).position(|(_, at, length)| at + length >= s - 1e-6);
         train.route.truncate(n.map_or(train.route.len(), |n| n + 1));
     }
 }

@@ -87,6 +87,16 @@ impl Router {
         self.map.segments.get(&seg).map(|s| s.length).unwrap_or(0.0)
     }
 
+    /// The segments of a way that starts `from` metres into the first one: (segment, distance along
+    /// the way where it starts, its length). The first one starts behind, at -from.
+    pub fn along<'a>(&'a self, from: f64, way: &'a [SegId]) -> impl Iterator<Item = (SegId, f64, f64)> + 'a {
+        way.iter().scan(-from, |s, &seg| {
+            let (start, length) = (*s, self.length(seg));
+            *s += length;
+            Some((seg, start, length))
+        })
+    }
+
     pub fn reverse(&self, seg: SegId) -> Option<SegId> {
         self.map.segments.get(&seg).and_then(|s| s.reverse)
     }

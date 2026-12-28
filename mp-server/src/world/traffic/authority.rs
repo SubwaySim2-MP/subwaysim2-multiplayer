@@ -58,19 +58,16 @@ impl Traffic {
     /// odometer value where the front leaves each piece.
     pub(super) fn pieces_along(&self, train: &Train, s_from: f64, s_to: f64) -> Vec<(SegId, f64, f64, f64)> {
         let mut out = Vec::new();
-        let mut s = -train.front.1;
-        for &seg in &train.route {
-            let length = self.router.length(seg);
+        for (seg, s, length) in self.router.along(train.front.1, &train.route) {
+            if s >= s_to {
+                break;
+            }
             let (a, b) = (s_from.max(s), s_to.min(s + length));
             if b > a + 1e-6 {
                 let (lo, hi) = (a - s, b - s);
                 let (cseg, clo) = self.router.canonical(seg, lo);
                 let (_, chi) = self.router.canonical(seg, hi);
                 out.push((cseg, clo.min(chi), clo.max(chi), train.odo + b));
-            }
-            s += length;
-            if s >= s_to {
-                break;
             }
         }
         out
@@ -79,19 +76,17 @@ impl Traffic {
     /// Route distance of the next block boundary after s_from: a main signal, a stop point
     /// or the end of the route. Returns (distance, is_signal).
     pub(super) fn next_boundary(&self, train: &Train, s_from: f64) -> (f64, bool) {
-        let mut s = -train.front.1;
         let end = train.stop_points().last().map_or_else(|| self.route_length(train), |p| p.s);
         let limit = train.stop_after(s_from + 0.5).unwrap_or(end);
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
+            if s > limit {
+                break;
+            }
             for &(d, _) in self.layout.route_signals.get(&seg).map(|v| v.as_slice()).unwrap_or(&[]) {
                 let sd = s + d;
                 if sd > s_from + SIGNAL_MARGIN + 1.0 && sd <= limit - SIGNAL_AT_STOP {
                     return (sd, true);
                 }
-            }
-            s += self.router.length(seg);
-            if s > limit {
-                break;
             }
         }
         (limit, false)
@@ -196,9 +191,10 @@ impl Traffic {
         self.physical_occupancy(train);
         let physical = self.physical.as_ref().unwrap();
         let mut body = f64::INFINITY;
-        let mut s = -train.front.1;
-        for &seg in &train.route {
-            let length = self.router.length(seg);
+        for (seg, s, length) in self.router.along(train.front.1, &train.route) {
+            if s >= s_to {
+                break;
+            }
             let (a, b) = (s_from.max(s), s_to.min(s + length));
             if b > a {
                 let (cseg, from) = self.router.canonical(seg, a - s);
@@ -209,10 +205,6 @@ impl Traffic {
                         body = body.min(a + near);
                     }
                 }
-            }
-            s += length;
-            if s >= s_to {
-                break;
             }
         }
         // the signals of these routes have to be before its end
@@ -297,17 +289,14 @@ impl Traffic {
             return vec![];
         };
         let (s_a, s_b) = (first.max(s_b - 1.0), s_end);
-        let mut s = -train.front.1;
         let (mut path, mut ends) = (Vec::new(), Vec::new());
-        for &seg in &train.route {
-            let length = self.router.length(seg);
+        for (seg, s, length) in self.router.along(train.front.1, &train.route) {
+            if s >= s_b {
+                break;
+            }
             if s + length > s_a + 1e-6 && s < s_b - 1e-6 {
                 path.push(seg);
                 ends.push((s + length).min(s_b));
-            }
-            s += length;
-            if s >= s_b {
-                break;
             }
         }
         self.path_locks(&path).into_iter().map(|(lock, i)| (lock, ends[i])).collect()
@@ -319,12 +308,9 @@ impl Traffic {
     fn whole_routes(&self, train: &Train, s_from: f64, s_to: f64) -> (Vec<Piece>, Vec<Lock>) {
         let (mut track, mut locks) = (Vec::new(), Vec::new());
         for (s_sig, sig) in self.block_route_signals(train, s_from, s_to) {
-            let mut s = -train.front.1;
-            let at = train.route.iter().position(|&seg| {
-                let here = self.map.signals[sig].segment == Some(seg) && (s + self.map.signals[sig].distance - s_sig).abs() < 0.01;
-                s += self.router.length(seg);
-                here
-            });
+            let signal = &self.map.signals[sig];
+            let mut way = self.router.along(train.front.1, &train.route);
+            let at = way.position(|(seg, s, _)| signal.segment == Some(seg) && (s + signal.distance - s_sig).abs() < 0.01);
             let Some((index, _)) = at.and_then(|i| self.match_route(sig, &train.route[i..], Self::shunts_to(train, s_sig))) else { continue };
             track.extend(self.route_pieces(sig, index));
             locks.extend(self.path_locks(&self.map.signals[sig].routes[index - 1].segments).into_iter().map(|l| l.0));
@@ -473,8 +459,7 @@ impl Traffic {
     /// that are not set yet: (route distance, signal).
     pub(super) fn block_route_signals(&self, train: &Train, s_from: f64, s_to: f64) -> Vec<(f64, usize)> {
         let mut out = Vec::new();
-        let mut s = -train.front.1;
-        for &seg in &train.route {
+        for (seg, s, _) in self.router.along(train.front.1, &train.route) {
             if s > s_to {
                 break;
             }
@@ -486,7 +471,6 @@ impl Traffic {
                     out.push((sd, sig));
                 }
             }
-            s += self.router.length(seg);
         }
         out
     }
@@ -495,12 +479,10 @@ impl Traffic {
     /// order: (distance, signal, passed in its own direction). Markers count both ways.
     pub(super) fn signals_along(&self, train: &Train, a: f64, b: f64) -> Vec<(f64, usize, bool)> {
         let mut out = Vec::new();
-        let mut s = -train.front.1;
-        for &seg in &train.route {
+        for (seg, s, length) in self.router.along(train.front.1, &train.route) {
             if s > b {
                 break;
             }
-            let length = self.router.length(seg);
             for &i in self.map.signals_by_segment.get(&seg).into_iter().flatten() {
                 let d = s + self.map.signals[i].distance;
                 if a <= d && d <= b {
@@ -516,7 +498,6 @@ impl Traffic {
                     }
                 }
             }
-            s += length;
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
         out
@@ -615,13 +596,10 @@ impl Traffic {
 
     /// The position at route distance s.
     pub(super) fn pos_at(&self, train: &Train, s: f64) -> Option<Pos> {
-        let mut at = -train.front.1;
-        for &seg in &train.route {
-            let length = self.router.length(seg);
+        for (seg, at, length) in self.router.along(train.front.1, &train.route) {
             if s <= at + length + 1e-6 {
                 return Some((seg, (s - at).max(0.0)));
             }
-            at += length;
         }
         None
     }

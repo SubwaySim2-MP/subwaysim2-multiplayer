@@ -131,9 +131,9 @@ impl Traffic {
     /// (a signal there is passed now) to before the new one.
     pub(super) fn set_routes(&mut self, train: &mut Train, s_from: f64, s_to: f64) {
         self.physical_occupancy(train);
-        let mut s = -train.front.1;
         let route = train.route.clone();
-        for (i, &seg) in route.iter().enumerate() {
+        let way: Vec<_> = self.router.along(train.front.1, &route).collect();
+        for (i, (seg, s, _)) in way.into_iter().enumerate() {
             if s > s_to {
                 break;
             }
@@ -189,7 +189,6 @@ impl Traffic {
                 }
                 train.signal_routes.push(entry);
             }
-            s += self.router.length(seg);
         }
     }
 
