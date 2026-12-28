@@ -4,7 +4,7 @@
 //! There are no accounts: a player is known by the address only. Bans live in memory, a
 //! restart of the server ends them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +22,10 @@ pub const STRIKE_PAUSE: Duration = Duration::from_secs(10 * 60);
 /// Wrong passwords from one address until it has to wait AUTH_LOCK.
 const AUTH_MAX_FAILURES: u32 = 5;
 const AUTH_LOCK: Duration = Duration::from_secs(60);
+
+/// Senders turned away that are logged within REFUSED_TIME: anyone can send with ever new addresses.
+const REFUSED_LOGGED: usize = 20;
+const REFUSED_TIME: Duration = Duration::from_secs(3600);
 
 /// What a host can change in the config file about players who disturb others (the rest is in
 /// `Traffic`). The limits that keep the server itself alive are fixed.
@@ -254,6 +258,30 @@ impl PasswordLock {
     }
 }
 
+/// UDP senders turned away, by `address_key`: which of them the log still names.
+#[derive(Default)]
+pub struct RefusedSenders {
+    logged: HashSet<IpAddr>,
+    /// when the first of them came
+    since: Option<Instant>,
+}
+
+impl RefusedSenders {
+    /// Should the log name this one? Then with how many more it will name for now.
+    pub fn refuse(&mut self, ip: IpAddr) -> Option<usize> {
+        self.refuse_at(ip, Instant::now())
+    }
+
+    fn refuse_at(&mut self, ip: IpAddr, now: Instant) -> Option<usize> {
+        if self.since.is_none_or(|t| now.saturating_duration_since(t) >= REFUSED_TIME) {
+            self.logged.clear();
+            self.since = Some(now);
+        }
+        let new = self.logged.len() < REFUSED_LOGGED && self.logged.insert(address_key(ip));
+        new.then(|| REFUSED_LOGGED - self.logged.len())
+    }
+}
+
 /// Open connections by address.
 #[derive(Clone, Default)]
 pub struct Connections {
@@ -388,6 +416,18 @@ mod tests {
         assert_eq!((l.failed_at(ip("203.0.113.8"), at(61)), l.failed_at(ip("::ffff:203.0.113.7"), at(62))), (1, 2), "IPv4: each address");
         l.logged_in(ip("203.0.113.7"));
         assert_eq!(l.failed_at(ip("203.0.113.7"), at(63)), 1, "counts from the start again");
+    }
+
+    #[test]
+    fn refused_senders_do_not_fill_the_log() {
+        let start = Instant::now();
+        let mut r = RefusedSenders::default();
+        assert_eq!(r.refuse_at(ip("203.0.113.7"), start), Some(REFUSED_LOGGED - 1));
+        assert_eq!(r.refuse_at(ip("203.0.113.7"), start), None, "once each");
+        let lines: Vec<usize> = (0..5000u32).filter_map(|i| r.refuse_at(IpAddr::V4((0x0b00_0000 + i).into()), start)).collect();
+        assert_eq!((lines.len(), lines.last()), (REFUSED_LOGGED - 1, Some(&0)), "the last one says so");
+        assert_eq!(r.logged.len(), REFUSED_LOGGED);
+        assert_eq!(r.refuse_at(ip("203.0.113.8"), start + REFUSED_TIME), Some(REFUSED_LOGGED - 1), "again an hour later");
     }
 
     #[test]

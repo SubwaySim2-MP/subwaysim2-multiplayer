@@ -145,8 +145,9 @@ impl Server {
                 if a.ip().is_loopback() || self.own_address(a.ip()) {
                     return true;
                 }
-                if self.udp_refused.insert(a) {
-                    log(format!("Ignoring UDP from {a}: the server has a password, players connect with the launcher"));
+                if let Some(left) = self.udp_refused.refuse(a.ip()) {
+                    let more = if left == 0 { " (others are not logged for up to an hour)" } else { "" };
+                    log(format!("Ignoring UDP from {a}: the server has a password, players connect with the launcher{more}"));
                 }
                 false
             }

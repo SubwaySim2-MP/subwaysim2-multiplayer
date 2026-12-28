@@ -52,7 +52,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::MapCheck;
-use crate::moderation::{Bans, Bucket, PasswordLock, Rules, Strikes};
+use crate::moderation::{Bans, Bucket, PasswordLock, RefusedSenders, Rules, Strikes};
 use crate::world::World;
 
 use console::{spawn_console, HELP};
@@ -218,8 +218,8 @@ pub struct Server {
     password_lock: PasswordLock,
     bans: Bans,
     strikes: Strikes,
-    /// UDP senders turned away (password; logged once each)
-    udp_refused: HashSet<SocketAddr>,
+    /// UDP senders turned away (password)
+    udp_refused: RefusedSenders,
     udp_joins: Bucket,
     /// this PC's addresses (password: the only UDP senders let in), and when last read
     own_addresses: (HashSet<IpAddr>, Option<Instant>),
@@ -376,7 +376,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         password_lock: PasswordLock::default(),
         bans: Bans::default(),
         strikes,
-        udp_refused: HashSet::new(),
+        udp_refused: RefusedSenders::default(),
         udp_joins: bucket(LIMIT_UDP_JOINS),
         own_addresses: (HashSet::new(), None),
         peers: HashMap::new(),
