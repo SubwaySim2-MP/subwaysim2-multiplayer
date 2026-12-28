@@ -37,7 +37,8 @@
 -- Questions and messages are the sandbox's own texts where it has one ("$SSB_FreePlay_"),
 -- with the sandbox's service name ("U2 (Pankow - Ruhleben)"); the rest are MP_Texts.
 -- In both modes the server sees a player's train: 20 times a second the client reports the
--- train's front (leading end in the active direction), its speed and acceleration, when
+-- train's front (its end with the cab in use; the other one while it drives backwards), its
+-- speed and acceleration, when
 -- that was (the server's clock) and whether doors are open (PLAYER_TRAIN; the server passes
 -- it on at once), which doors are unlocked or open when that changed (PLAYER_DOORS,
 -- MP_Doors), and what changed of its lights, cabs and announcements (PLAYER_VEHICLE,
@@ -62,6 +63,7 @@ local EXIT_HINT_AFTER	= 3.0;		-- s it stands before its player is told
 local EXIT_RANGE		= 30.0;		-- m before its stop point at most (the server's PLAYER_STOP_TOLERANCE)
 local EXIT_GAP			= 0.5;		-- m it stands before that signal at least once it moved up
 local EXIT_HOPS			= 24;		-- segments to search
+local BACKWARDS			= 0.05;		-- m/s away from the cab in use, with the reverser at R: the train drives backwards
 local FADE_OUT			= 0.5;		-- s until the screen is dark
 local DARK				= 1.5;		-- s it stays dark
 local FADE_IN			= 1.0;		-- s until it is back
@@ -545,14 +547,29 @@ end;
 ---------------------------------------------------------------------------------------
 -- stopped before the train is past the signal it leaves by
 
---- m/s in the direction the train's leading end looks; rolling back counts as standing.
-local function forwardSpeed(driving)
-	local direction = driving.composition:getActiveDirection();
-	if direction ~= 0 and direction ~= nil then
-		driving.direction = direction;		-- reverser at 0: the end that led last
+--- The end of the train its driver is at: that of the cab in use, or of the last one while the
+--- player walks to the other. The composition's active direction is not it: the game turns that
+--- round as soon as the reverser is at R, with the driver still in the same cab.
+local function cabDirection(driving)
+	local composition = driving.composition;
+	local cab = composition:getActiveCab();
+	if cab ~= nil then
+		driving.direction = cab:getCabOrientation();
+	elseif driving.direction == nil or driving.mode == "ai" then		-- the AI may have no cab at that end
+		driving.direction = composition:getActiveDirection();
 	end;
-	direction = (driving.direction or 1) < 0 and -1 or 1;
-	return math.max((driving.composition:getCurrentSpeed() or 0) * direction, 0), direction;
+	return (driving.direction or 1) < 0 and -1 or 1;
+end;
+
+--- m/s in the direction the train's leading end looks; rolling back counts as standing. The end
+--- that leads is the driver's, unless the train is really driven backwards.
+local function forwardSpeed(driving)
+	local direction = cabDirection(driving);
+	local speed = driving.composition:getCurrentSpeed() or 0;
+	if driving.composition:getActiveDirection() == -direction and speed * -direction > BACKWARDS then
+		direction = -direction;
+	end;
+	return math.max(speed * direction, 0), direction;
 end;
 
 local function endOf(composition, direction)
@@ -641,7 +658,7 @@ function MP_Takeover:watchExit(dt)
 		driving.stood = nil;
 		return;
 	end;
-	local _, direction = forwardSpeed(driving);
+	local direction = cabDirection(driving);
 	local stood = driving.stood;
 	if stood == nil then
 		stood = { direction = direction, since = now() };

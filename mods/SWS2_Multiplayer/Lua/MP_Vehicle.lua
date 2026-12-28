@@ -41,6 +41,8 @@
 --   horn					1 pressed, 0 released: text = ms it was pressed ("": not known)
 --   d<n>					cab door: its step (doorStateIndex)
 --   pis					destination display: num = EDestinationDisplayData, text = line \n text
+--   cab (car 1)			the cab in use: text = car:k<end><n>, "" none; num = 1 the player drives, 2 their local AI
+--   trip (car 1)			the timetable the train has there: text = its id, "" none
 --   k<end><n>:i:<name>		cab interactable: switch position, button down (1/0), lever value
 --   k<end><n>:e:<name>		cab button lamp (emissive value)
 --   k<end><n>:g:<path>		cab gauge, 0..1 (AnalogGauge._valueLast)
@@ -49,6 +51,8 @@
 -- On the puppets (AI-controlled, follow the server) the values are set as they are
 -- missing: changes on the next frame, and everything every APPLY_INTERVAL, so the game's own
 -- AI light handling cannot undo them.
+-- Which cab is in use and which timetable the train has is not set here: MP_Puppets asks for
+-- it (MP_Vehicle.told), so that a puppet changes ends and service when its driver does.
 -- Its own announcements stay silent while another player drives. When the AI drives
 -- again the lights are the AI's again.
 --
@@ -423,6 +427,73 @@ function MP_Vehicle.walk(car, level, visit, wantedCab)
 end;
 
 ---------------------------------------------------------------------------------------
+-- the cab in use and the timetable
+
+--- Calls visit(cab, name) for the cabs of a composition, counted from end f, until it returns
+--- true. name: "car:k<end><n>", the same on every client.
+local function eachCab(composition, f, visit)
+	for i, car in ipairs(MP_Vehicle.cars(composition, f)) do
+		local name = namer(car.o);
+		for _, cab in ipairs(car.vehicle.cabs or {}) do
+			if visit(cab, i .. ":" .. name("k", cab.cabOrientation)) then
+				return;
+			end;
+		end;
+	end;
+end;
+
+--- The cab with this name on a puppet, or nil.
+function MP_Vehicle.cabNamed(composition, f, wanted)
+	local found = nil;
+	eachCab(composition, f, function(cab, name)
+		found = name == wanted and cab or nil;
+		return found ~= nil;
+	end);
+	return found;
+end;
+
+--- "cab" and "trip" of the train the player drives: key -> function returning num, text.
+local function driverThings(driving)
+	local composition = driving.composition;
+	return {
+		cab = function()
+			local active, text = composition:getActiveCab(), "";
+			if active ~= nil then
+				eachCab(composition, 1, function(cab, name)
+					text = cab == active and name or "";
+					return cab == active;
+				end);
+			end;
+			return driving.mode == "ai" and 2 or 1, text;
+		end,
+		trip = function()
+			local timetable = composition.timetable;
+			return 0, timetable ~= nil and timetable:getLatestUniqueId() or "";
+		end,
+	};
+end;
+
+--- What the player who drives a train says about its "cab" or "trip": { num, text }. nil when
+--- nobody drives it, or it isn't known here (nothing of the train to be seen, an older mod).
+function MP_Vehicle.told(train, key)
+	local mirror = train.driverId ~= nil and train.vehicleMirror or nil;
+	local car = mirror ~= nil and mirror[MP_Vehicle.LEVEL_EXTERIOR][1] or nil;
+	return car ~= nil and car[key] or nil;
+end;
+
+--- The puppet's own scripts may have changed its lights: the driver's again on the next frame.
+function MP_Vehicle.renew(train)
+	local mirror = train.vehicleMirror;
+	if mirror == nil then
+		return;
+	end;
+	train.vehicleChanged = train.vehicleChanged or { {}, {} };
+	for car in pairs(mirror[MP_Vehicle.LEVEL_EXTERIOR]) do
+		train.vehicleChanged[MP_Vehicle.LEVEL_EXTERIOR][car] = true;
+	end;
+end;
+
+---------------------------------------------------------------------------------------
 -- messages
 
 local function entrySize(e)
@@ -469,24 +540,32 @@ function MP_Vehicle.capture(driving, everything)
 	local changes = {};
 	for _, level in ipairs(LEVELS) do
 		local changed = {};
+		local function look(i, key, get, kind)
+			local ok, num, text = pcall(get);
+			if not ok then
+				return;
+			end;
+			num, text = quantize(num), string.sub(tostring(text or ""), 1, MP_Vehicle.MAX_TEXT);
+			local id = i .. "|" .. key;
+			local old = sent[level][id];
+			local step = kind == "gauge" and MP_Vehicle.GAUGE_STEP or 0;
+			if old == nil or math.abs(old.num - num) > step or old.text ~= text then
+				sent[level][id] = { num = num, text = text };
+				table.insert(changed, { car = i, key = key, num = num, text = text });
+			end;
+		end;
+		if level == MP_Vehicle.LEVEL_EXTERIOR then
+			for key, get in pairs(driverThings(driving)) do
+				look(1, key, get);
+			end;
+		end;
 		for i, car in ipairs(MP_Vehicle.cars(driving.composition, 1)) do
 			MP_Vehicle.walk(car, level, function(key, get, set, kind)
 				if kind == "gauge" and not everything
 					or kind == "horn" and sent[level][i .. "|" .. key] ~= nil then		-- from then on watchHorn
 					return;
 				end;
-				local ok, num, text = pcall(get);
-				if not ok then
-					return;
-				end;
-				num, text = quantize(num), string.sub(tostring(text or ""), 1, MP_Vehicle.MAX_TEXT);
-				local id = i .. "|" .. key;
-				local old = sent[level][id];
-				local step = kind == "gauge" and MP_Vehicle.GAUGE_STEP or 0;
-				if old == nil or math.abs(old.num - num) > step or old.text ~= text then
-					sent[level][id] = { num = num, text = text };
-					table.insert(changed, { car = i, key = key, num = num, text = text });
-				end;
+				look(i, key, get, kind);
 			end, wantedCab);
 		end;
 		changes[level] = changed;

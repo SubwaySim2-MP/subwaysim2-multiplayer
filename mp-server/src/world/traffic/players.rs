@@ -389,7 +389,7 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use mp_proto::msg;
     use super::super::testing::{berlin, city};
 
@@ -742,5 +742,54 @@ mod tests {
             return;
         }
         panic!("no train changed ends");
+    }
+
+    /// The next trip begins when it is due and the way out is set for it, also while the player
+    /// still sits in the old cab: that is the one everyone sees until the player changes ends.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn the_next_trip_does_not_change_a_players_cab() {
+        let Some(mut tr) = city("Hamburg", 7.0 * 60.0) else {
+            println!("SKIP: no Hamburg data");
+            return;
+        };
+        tr.idle_takeover = 0.0;
+        let mut players: HashMap<u16, (super::super::Pos, bool, usize)> = HashMap::new(); // where, which end led, trip
+        let mut stations = HashSet::new(); // one player each: the way out of one that stays keeps the next one in
+        let (mut routed, mut begun) = (HashSet::new(), HashSet::new());
+        for _ in 0..(40 * 60 * 2) {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+            let turning = |t: &&Train| t.state == State::Dwell && t.turn_pending && !t.is_hidden() && !tr.rear_past_signal(t, 30.0);
+            let new: Vec<u16> = tr.trains.values().filter(turning).filter(|t| !players.contains_key(&t.id)).map(|t| t.id).collect();
+            for id in new {
+                let station = tr.trains[&id].stop().unwrap().station.clone();
+                if !stations.contains(&station) && tr.take_over(id, id).0 {
+                    stations.insert(station);
+                    let t = &tr.trains[&id];
+                    players.insert(id, (t.front, t.rear_leads, t.trip_index));
+                }
+            }
+            for (&id, &(front, led, trip)) in &players {
+                tr.player_report(id, id, front.0, front.1, 0.0, true);
+                let t = &tr.trains[&id];
+                assert_eq!(t.cab_rear_leads, led, "train {id}: nobody changed ends");
+                let shown = tr.snapshot().into_iter().find(|s| s.0 == id).unwrap();
+                assert!(shown.1 == front.0 && (shown.2 - front.1).abs() < 0.01 && shown.4 == led, "train {id}: {shown:?} {front:?}");
+                if t.rear_leads != led && !t.signal_routes.is_empty() {
+                    routed.insert(id);
+                }
+                if t.trip_index != trip {
+                    begun.insert(id);
+                }
+            }
+        }
+        println!("{} players at {stations:?}, {} with a way out, {} next trips", players.len(), routed.len(), begun.len());
+        assert!(players.len() >= 2 && routed.len() == players.len() && begun.len() == players.len(), "{players:?} {routed:?} {begun:?}");
+        for (&id, &(_, led, _)) in &players {
+            let other = tr.trains[&id].front;
+            tr.player_report(id, id, other.0, other.1, 0.0, true);
+            assert_eq!(tr.trains[&id].cab_rear_leads, !led, "train {id}: now its player has");
+        }
     }
 }

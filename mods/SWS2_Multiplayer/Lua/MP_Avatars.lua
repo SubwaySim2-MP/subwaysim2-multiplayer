@@ -32,7 +32,9 @@
 -- The figure is the game's career-mode companion (SSB_Companion: a MetaHuman that the
 -- game's own code spawns, turns and animates) with the player's character, attached to the
 -- car body while riding (as seated passengers are). In a cab the figure is hidden: the
--- cab's own driver figure shows the player's character instead (BaseCab.createDriverActor).
+-- cab's own driver figure shows the player's character instead (BaseCab.createDriverActor). It is
+-- seen in the cab the player sits in, whether that one is in use or not, and in no other cab of a
+-- train a player drives: the game itself puts a figure into the cab in use.
 --
 -- The character is the player's career persona (SSB_BaseScenario sets it from the career
 -- profile), sent once per connection (PLAYER_LOOK, reliable); the server gives it to
@@ -622,10 +624,36 @@ local function nearestCab(vehicle, loc)
 	return best;
 end;
 
+--- Is a driver to be seen in this cab? true: a remote player sits in it; false: not in a train
+--- another player drives (MP_PuppetController.mirrorCab); nil: as the game has it.
+function MP_Avatars.showsDriver(cab)
+	if cab.mpDriverCharacter ~= nil then
+		return true;
+	end;
+	local vehicle = cab:getVehicle();
+	local composition = vehicle ~= nil and vehicle:getTrainComposition() or nil;
+	local controller = composition ~= nil and composition.aiController or nil;
+	if controller ~= nil and controller.hidesDriver then
+		return false;
+	end;
+	return nil;
+end;
+
+--- The remote player has left the cab: their figure goes with them.
+local function freeCab(cab)
+	cab.mpDriverCharacter = nil;
+	if cab.currentUser == nil then
+		pcall(function()
+			cab:despawnDriverActor();
+			cab:updateCharacterVisibility();		-- the game's own driver, if one is to be seen there
+		end);
+	end;
+end;
+
 --- A remote player sits in a cab here: its driver figure shows that player's character.
 local function useCab(remote, cab)
 	if remote.cab ~= nil and remote.cab ~= cab then
-		remote.cab.mpDriverCharacter = nil;
+		freeCab(remote.cab);
 	end;
 	remote.cab = cab;
 	if cab == nil then
@@ -881,7 +909,15 @@ local function patchCabDriver()
 				self._driverDataTable, self._driverClothingOverride, self._driverIsRandom = want, mapName, true;
 			end;
 		end;
-		return original(self, isPlayerEntered);
+		original(self, isPlayerEntered);
+		if self.currentUser ~= nil or self.driverActor == nil or not Object.isValid(self.driverActor.id) then
+			return;
+		end;
+		local ok, shown = pcall(MP_Avatars.showsDriver, self);
+		if ok and shown ~= nil then
+			Actor.setHiddenInGame(self.driverActor, not shown);
+			SceneComponent.setVisibility(self.driverCharacter, shown);
+		end;
 	end;
 end;
 

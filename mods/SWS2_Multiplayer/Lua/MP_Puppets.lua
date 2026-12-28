@@ -104,6 +104,7 @@ local DOOR_STOP_GAP		= 3.0;		-- m from the server's position: close enough to op
 local DOOR_UNLOCK_GIVE_UP = 10.0;	-- s trying to find the platform side
 local DOORS_WARNING		= 2.0;		-- s of closing warning (TrainAIController.DOORS_CLOSING_WARNING_TIME)
 local DOORS_CLOSE_MAX	= 10.0;		-- s at most holding for the doors to close
+local DRIVER_BACK		= 1.0;		-- s until the AI's driver switches a cab on that the player left off (the server may send them to the other one)
 local WALK_FAST			= 3.0;		-- s the walk to the other cab takes at most at stops with fastTurnAround
 local PARKED_CAB_OFF	= 10.0;		-- s until the driver of a parked train switches the cab off (deactivateCabTimer)
 local PARKED_CAB_ON		= 5;		-- min before the departure the driver comes back (updateWalkToOtherCab)
@@ -406,7 +407,7 @@ function MP_PuppetController:lookUp(state)
 	end;
 
 	if bestDirection ~= self.direction then
-		self:changeEnds(bestDirection, state.driverId ~= nil);
+		self:changeEnds(bestDirection, state.driverId ~= nil, MP_Vehicle.told(state, "cab") ~= nil);
 	end;
 	self.places		= placesAhead(bestPath, bestStart, SWITCH_AHEAD + 2 * math.abs(self.lastSpeed));
 	self.gap		= best;
@@ -522,12 +523,18 @@ end;
 --- follow it instead of the cab. The server reverses its trains early in the dwell and
 --- leaves them the same time to walk.
 ---@param byPlayer boolean another player drives: their train turns when they switch the other cab on
-function MP_PuppetController:changeEnds(direction, byPlayer)
+---@param cabTold boolean and their game says which cab is on (mirrorCab): the other end only leads now
+function MP_PuppetController:changeEnds(direction, byPlayer, cabTold)
 	local composition = self.trainComposition;
+	if cabTold then
+		self.direction = direction;
+		MP_Puppets.stats.reversed = MP_Puppets.stats.reversed + 1;
+		return;
+	end;
 	local activeCab = composition:getActiveCab();
 	local walk = composition:getLength() or 0;
 	local newCab = composition:getCabForDirection(direction);
-	local walks = activeCab ~= nil or self.cabChangeAt ~= nil;		-- or turns back on the way
+	local walks = activeCab ~= nil or self.cabChangeAt ~= nil or self.mirrorsCab;		-- or turns back on the way, or a player left the cab off
 	if activeCab ~= nil then
 		if newCab ~= nil and not composition.isVirtual then
 			local ok, distance = pcall(function()
@@ -567,9 +574,70 @@ function MP_PuppetController:activateLeadingCab()
 	end;
 end;
 
+--- Another player drives the train: the cab they have switched on is on here, and none while they
+--- have none on, whichever end leads. (The driver figure: MP_Avatars.)
+---@return boolean known false: nobody drives it, or their game doesn't say
+function MP_PuppetController:mirrorCab(state, serverSpeed)
+	local told = MP_Vehicle.told(state, "cab");
+	local composition = self.trainComposition;
+	-- the player is seen where they are, in a cab or not; their local AI sits in the cab in use
+	local hidesDriver = told ~= nil and told.num < 1.5;
+	if hidesDriver ~= (self.hidesDriver or false) then
+		self.hidesDriver = hidesDriver;
+		composition:foreachVehicle(function(vehicle)
+			for _, cab in ipairs(vehicle.cabs or {}) do
+				pcall(cab.updateCharacterVisibility, cab);
+			end;
+		end);
+	end;
+	local active = composition:getActiveCab();
+	if told == nil then
+		if self.mirrorsCab and state.driverId == nil then
+			self.mirrorsCab = nil;
+			-- the AI drives on: its driver goes to the cab in front, if the player has left another one on, or none
+			if self.cabChangeAt == nil and (active == nil or active:getCabOrientation() ~= self.direction) then
+				if active ~= nil then
+					composition:deactivateCab(active);
+				end;
+				self.cabChangeAt = now() + DRIVER_BACK;
+			end;
+		end;
+		return false;
+	end;
+	self.mirrorsCab, self.cabChangeAt = true, nil;
+	local frame = MP_Doors.frameFor(self, state);
+	if frame == nil then
+		return true;		-- which end is which isn't known yet
+	end;
+	local cab = MP_Vehicle.cabNamed(composition, frame, told.text);
+	local changed = false;
+	if active ~= cab and (cab ~= nil or told.text == "") then
+		if active ~= nil then
+			composition:deactivateCab(active);
+		end;
+		if cab ~= nil then
+			composition:activateCab(cab);
+		end;
+		changed = true;
+	end;
+	-- driven backwards the train looks the way it goes, as the driver's does with the reverser at R
+	if serverSpeed > 0.1 and composition:getActiveDirection() ~= self.direction then
+		composition:setActiveDirection(self.direction);
+		changed = true;
+	end;
+	if changed then
+		MP_Vehicle.renew(state);
+	end;
+	return true;
+end;
+
 --- Switches the cab at the leading end on once the driver got there, or at once when the
 --- train starts to move (the server did not wait).
-function MP_PuppetController:updateCab(serverSpeed)
+---@param state table|nil the server's train: another player's has the cab on that they say
+function MP_PuppetController:updateCab(serverSpeed, state)
+	if state ~= nil and self:mirrorCab(state, serverSpeed) then
+		return;
+	end;
 	if self.cabChangeAt == nil or ((self.cabOff or now() < self.cabChangeAt) and serverSpeed < 0.1) then
 		return;
 	end;
@@ -756,7 +824,7 @@ function MP_PuppetController:drive(dt)
 
 	-- where the server's train is now: it moved on since its last state
 	local covered, serverSpeed = MP_PuppetController.moved(state);
-	self:updateCab(serverSpeed);
+	self:updateCab(serverSpeed, state);
 	local target		= self.gap + covered;
 	local held, unknown	= self:clearWay();
 	if unknown ~= nil then
@@ -870,10 +938,23 @@ end;
 ---------------------------------------------------------------------------------------
 -- timetable and displays
 
---- The game's timetable for a server trip, or nil. The index maps the game's timetable
---- ids (date prefix included) to timetables; rebuilt when the ControlCenter's list changes.
+--- The game's id of a server trip's timetable, with its date prefix; nil without a trip.
+function MP_Puppets.timetableId(tripKey, tripDay)
+	if tripKey == nil or tripKey == "" then
+		return nil;
+	end;
+	return os.date("!%y-%m-%d_", (tripDay or 0) * 86400) .. tripKey;
+end;
+
+--- The game's timetable for a server trip, or nil.
 function MP_Puppets:findTimetable(tripKey, tripDay)
-	if tripKey == nil or tripKey == "" or g_controlCenter == nil then
+	return self:findTimetableById(MP_Puppets.timetableId(tripKey, tripDay));
+end;
+
+--- The game's timetable with this id, or nil. The index maps the ids (date prefix included) to
+--- timetables; rebuilt when the ControlCenter's list changes.
+function MP_Puppets:findTimetableById(wanted)
+	if wanted == nil or wanted == "" or g_controlCenter == nil then
 		return nil;
 	end;
 	local timetables = g_controlCenter:getTimetables() or {};
@@ -889,7 +970,7 @@ function MP_Puppets:findTimetable(tripKey, tripDay)
 			end;
 		end;
 	end;
-	return self.timetableIndex[os.date("!%y-%m-%d_", (tripDay or 0) * 86400) .. tripKey];
+	return self.timetableIndex[wanted];
 end;
 
 --- Shows the stop with the game's index stopIndex on the displays. Announced only when
@@ -917,29 +998,56 @@ function MP_PuppetController:showStop(stopIndex, announce)
 	end;
 end;
 
---- Assigns the server train's trip and keeps the displays on its stops.
+--- The trip the train is to have here: the server's; while another player drives, the one the
+--- train has in their game. The server starts the next trip when it is due, its driver when they
+--- take it, perhaps later or before that.
+---@return string|nil wanted id of the timetable
+---@return string|nil served the same of the server's trip
+function MP_PuppetController:wantedTrip(state)
+	if state.tripKey ~= self.servedKey or state.tripDay ~= self.servedDay then
+		self.servedKey, self.servedDay = state.tripKey, state.tripDay;
+		self.served = MP_Puppets.timetableId(state.tripKey, state.tripDay);
+	end;
+	local told = MP_Vehicle.told(state, "trip");
+	if told == nil then
+		return self.served, self.served;
+	elseif told.text == "" then
+		return self.trip or self.served, self.served;		-- between two services: the last one stays
+	elseif told.text ~= self.trip and MP_Puppets:findTimetableById(told.text) == nil then
+		return self.served, self.served;
+	end;
+	return told.text, self.served;
+end;
+
+--- Assigns the train's trip and keeps the displays on its stops.
 function MP_PuppetController:updateTimetable(state, dt)
 	local composition = self.trainComposition;
-	if state.tripKey ~= self.tripKey or state.tripDay ~= self.tripDay then
+	local wanted, served = self:wantedTrip(state);
+	self.tripApart = wanted ~= served;
+	if wanted ~= self.trip then
 		if now() < (self.timetableRetryAt or 0) then
 			return;
 		end;
-		local timetable = MP_Puppets:findTimetable(state.tripKey, state.tripDay);
+		local timetable = MP_Puppets:findTimetableById(wanted);
 		if timetable == nil then
 			self.timetableRetryAt = now() + TIMETABLE_RETRY;
-			if state.tripKey ~= nil and state.tripKey ~= "" and state.tripKey ~= self.missingKey then
-				self.missingKey = state.tripKey;
+			if wanted ~= nil and wanted ~= self.missingTrip then
+				self.missingTrip = wanted;
 				MP_Puppets.stats.tripsMissing = MP_Puppets.stats.tripsMissing + 1;
 			end;
 			return;
 		end;
-		self.newTripAt = self.tripKey ~= nil and self.doorPhase == "open" and now() or nil;
-		self.tripKey, self.tripDay = state.tripKey, state.tripDay;
+		self.newTripAt = self.trip ~= nil and self.doorPhase == "open" and now() or nil;
+		self.trip = wanted;
+		if self.tripApart then
+			self.stops = { stopIndex = 1, atStop = 1, departed = false };		-- taken before it is due: at its first stop
+		end;
 		self.atStop, self.departedFrom, self.pisStop, self.shownPIS = nil, nil, nil, nil;
 		composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
 		-- seeded: components draw here too (the driver's number in Hamburg's IBIS)
+		local first = not self.tripApart and state.stopIndex or 1;
 		local ok, err = MP_Identity.seeded("trip " .. tostring(self.trainId), composition.assignTimetable, composition,
-			timetable, false, math.max(state.stopIndex or 1, 1), true);
+			timetable, false, math.max(first, 1), true);
 		if not ok then
 			error(err, 0);
 		end;
@@ -950,15 +1058,16 @@ function MP_PuppetController:updateTimetable(state, dt)
 	-- As the game's AI: the displays move on to the next stop 30 m after the train left a
 	-- stop, and that is when the next stop is announced. Arriving changes nothing, unless
 	-- the displays are behind (then silently).
-	if composition.timetable == nil or self.tripKey == nil then
+	if composition.timetable == nil or self.trip == nil then
 		return;
 	end;
-	if state.atStop ~= nil and state.atStop > 0 and state.atStop ~= self.atStop then
-		self.atStop			= state.atStop;
-		self.departedFrom	= state.atStop;
+	local stops = self:stopsOf(state);
+	if stops.atStop ~= nil and stops.atStop > 0 and stops.atStop ~= self.atStop then
+		self.atStop			= stops.atStop;
+		self.departedFrom	= stops.atStop;
 		self.sinceDeparture	= 0;
-		if self.pisStop == nil or self.pisStop < state.atStop then
-			self:showStop(state.atStop, false);
+		if self.pisStop == nil or self.pisStop < stops.atStop then
+			self:showStop(stops.atStop, false);
 		end;
 	end;
 	if self.departedFrom ~= nil and self.doorPhase == "closed" then
@@ -973,12 +1082,24 @@ function MP_PuppetController:updateTimetable(state, dt)
 	end;
 end;
 
+--- Where the train is on the trip it has here: stopIndex, atStop, departed. The server's belong
+--- to the server's trip: while the driver of the train has another one, the last ones known for it.
+function MP_PuppetController:stopsOf(state)
+	local stops = self.stops;
+	if stops == nil or not self.tripApart then
+		stops = stops or {};
+		stops.stopIndex, stops.atStop, stops.departed = state.stopIndex, state.atStop, state.departed;
+		self.stops = stops;
+	end;
+	return stops;
+end;
+
 --- Keeps timetable, currentStopIndex, currentStop and currentStopPhase as a
 --- TrainAIController would have them. The vehicles' announcement systems read them
 --- (AnnouncementData.getAIStop: the station announcement when the doors open, the
 --- terminus announcement at the last stop); without them the puppets stayed silent.
 function MP_PuppetController:updateStopInfo(state)
-	local timetable = self.tripKey ~= nil and self.trainComposition.timetable or nil;
+	local timetable = self.trip ~= nil and self.trainComposition.timetable or nil;
 	self.timetable = timetable;
 	if timetable == nil then
 		self.currentStopIndex, self.currentStop = nil, nil;
@@ -986,9 +1107,10 @@ function MP_PuppetController:updateStopInfo(state)
 		return;
 	end;
 	local numStops = timetable:getNumStops();
-	local index = math.max(state.stopIndex or 1, 1);
+	local stops = self:stopsOf(state);
+	local index = math.max(stops.stopIndex or 1, 1);
 	-- the game's AI heads for the next stop once its doors are shut
-	if state.departed and self.doorPhase == "closed" and index < numStops then
+	if stops.departed and self.doorPhase == "closed" and index < numStops then
 		index = index + 1;
 	end;
 	index = math.min(index, numStops);
@@ -998,7 +1120,7 @@ function MP_PuppetController:updateStopInfo(state)
 	local phases = TAIC_StopPhase or { approaching = 1, waitingForDeparture = 7, closingDoors = 8 };
 	if self.doorPhase == "closing" then
 		self.currentStopPhase = phases.closingDoors;
-	elseif self.doorPhase == "open" or (not state.departed and state.atStop == state.stopIndex and math.abs(self.lastSpeed) < 0.1) then
+	elseif self.doorPhase == "open" or (not stops.departed and stops.atStop == stops.stopIndex and math.abs(self.lastSpeed) < 0.1) then
 		self.currentStopPhase = phases.waitingForDeparture;
 	else
 		self.currentStopPhase = phases.approaching;
@@ -1007,7 +1129,8 @@ end;
 
 --- Is the train standing at the stop the server names?
 function MP_PuppetController:standsAtStop(state)
-	return not state.departed and state.atStop ~= nil and state.atStop == state.stopIndex and math.abs(self.lastSpeed) < 0.1;
+	local stops = self:stopsOf(state);
+	return not stops.departed and stops.atStop ~= nil and stops.atStop == stops.stopIndex and math.abs(self.lastSpeed) < 0.1;
 end;
 
 --- Once per stop: does the train stand where the server has it, at the platform its timetable names
@@ -1056,8 +1179,9 @@ function MP_PuppetController:updateCargo(state)
 	if timetable == nil or CargoManager == nil then
 		return;
 	end;
-	local last = math.min(math.max(state.stopIndex or 1, 1), timetable:getNumStops());
-	if not state.departed and not self:standsAtStop(state) then
+	local stops = self:stopsOf(state);
+	local last = math.min(math.max(stops.stopIndex or 1, 1), timetable:getNumStops());
+	if not stops.departed and not self:standsAtStop(state) then
 		last = last - 1;		-- still on its way there
 	end;
 	if self.cargoTimetable == timetable and self.cargoStop == last then
@@ -1360,8 +1484,9 @@ end;
 function MP_PuppetController:onTimetableChanged(timetable, stopIndex)
 	self.timetablePIS = timetable ~= nil and timetable:getTimetablePIS() or nil;
 	self.shownPIS = nil;
-	-- lights and displays, as the game's AI does; not while the driver walks to the other end
-	if timetable ~= nil and self.trainComposition:getActiveCab() == nil and self.cabChangeAt == nil then
+	-- lights and displays, as the game's AI does; not while the driver walks to the other end, nor
+	-- in another player's train
+	if timetable ~= nil and self.trainComposition:getActiveCab() == nil and self.cabChangeAt == nil and not self.mirrorsCab then
 		self:activateLeadingCab();
 	end;
 	self.pisStop = nil;
@@ -1483,6 +1608,10 @@ function MP_Puppets:adopt(trainId)
 		return;
 	end;
 	local composition = puppet.composition;
+	local cab = composition:getActiveCab();
+	if cab ~= nil and MP_Takeover.isStanding(composition) and composition:getActiveDirection() ~= cab:getCabOrientation() then
+		composition:setActiveDirection(cab:getCabOrientation());		-- the player left the reverser at R
+	end;
 	local controller = MP_PuppetController.new(trainId, composition);
 	controller.lastSpeed = composition:getCurrentSpeed(true);
 	composition.aiController = controller;			-- set first: no TrainAIController is created

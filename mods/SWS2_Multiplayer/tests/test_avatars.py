@@ -118,14 +118,42 @@ SSB_Companion = {
 }
 
 -- the cab's driver figure (BaseCab.updateCharacterVisibility, as far as the patch needs it)
+-- all trains here are the AI's for the game: a driver is seen in the cab in use
+SceneComponent = SceneComponent or {}
+SceneComponent.setVisibility = function(component, visible) component.visible = visible end
 BaseCab = {}
 BaseCab.__index = BaseCab
 function BaseCab:updateCharacterVisibility()
   self.visibilityUpdates = (self.visibilityUpdates or 0) + 1
-  if self.driverActor == nil then self:createDriverActor({ contentName = "random" }, "Berlin") end
+  if self.driverActor == nil then
+    self._driverDataTable = { contentName = "random" }
+    self:createDriverActor(self._driverDataTable, "Berlin")
+  end
+  local shown = self.vehicle.composition.activeCab == self
+  Actor.setHiddenInGame(self.driverActor, not shown)
+  SceneComponent.setVisibility(self.driverCharacter, shown)
+end
+-- the character whose figure is seen in the cab, "" without one
+function BaseCab:seen()
+  if self.driverActor == nil or self.driverActor.hiddenInGame or not self.driverCharacter.visible then return "" end
+  return self.driverActor.data.contentName
+end
+-- the figures in all cabs of a train: "car+end:character", physically
+function cabFigures(c)
+  local out = {}
+  for p = 1, 3 do for _, east in ipairs({ 1, -1 }) do
+    local who = cabAt(c, p, east):seen()
+    if who ~= "" then table.insert(out, p .. (east > 0 and "E" or "W") .. ":" .. who) end
+  end end
+  return table.concat(out, " ")
+end
+-- what the game (a cab goes on or off) and MP_PuppetController.mirrorCab do on a puppet
+function cabInUse(c, cab, hidesDriver)
+  c.activeCab, c.aiController = cab, { hidesDriver = hidesDriver }
+  for _, v in ipairs(c.vehicles) do for _, each in ipairs(v.cabs) do each:updateCharacterVisibility() end end
 end
 function BaseCab:createDriverActor(data, clothing)
-  self.driverActor = newActor({ loc = self.body.loc, yaw = 0, data = data, clothing = clothing })
+  self.driverActor = newActor({ loc = self:getTransform().location, yaw = 0, data = data, clothing = clothing })
 end
 function BaseCab:despawnDriverActor() self.driverActor = nil end
 function BaseCab:getTransform()
@@ -222,6 +250,7 @@ Widget = {
   end,
   getChild = function(id, name) return id * 10 + (name == "Tag" and 1 or 0) end,
   projectLocation = function(loc)
+    projected = loc
     local d = loc - g_cameraLocation
     if d.x < 0 then return Vector2:new(-1, -1), false end
     return Vector2:new(960 + d.y * 100, 540 - d.z * 100), true
@@ -420,6 +449,40 @@ def main():
     a.execute("localCab = nil; playerFeet = Vector3:new(470, 3.5, 1)")
     step(n=20)
     check(east.mpDriverCharacter is None and not figure().hiddenInGame, "left the cab: figure back")
+
+    print("== a driver is seen where they are: figure and name tag in the same cab")
+    figures = lambda: b.eval("cabFigures(train)")
+    b.execute("cabInUse(train, cabAt(train, 1, 1), false)")
+    check(figures().startswith("1E:"), f"an AI train: the game's driver in the cab in use ({figures()})")
+
+    def sits(car, east):
+        a.execute("localCab = " + ("nil" if car is None else f"cabAt(train, {car}, {east})"))
+        step(n=20)
+
+    def tag_near(car, east):
+        """the tag's head is above the seat of that cab"""
+        p = gb.cabAt(gb.train, car, east).getTransform(gb.cabAt(gb.train, car, east)).location
+        h = gb.projected
+        return h is not None and abs(h.x - p.x) < 2 and abs(h.y - p.y) < 2
+
+    b.execute("camera = g_cameraLocation; g_cameraLocation = Vector3:new(440, 0, 2)")
+    a.execute("playerFeet = Vector3:new(469, 0, 1)")
+    sits(1, 1)
+    b.execute("cabInUse(train, cabAt(train, 1, 1), true)")
+    check(figures() == "1E:MH_Sarah" and tag_near(1, 1), f"A drives from the cab in use: figure and tag there ({figures()})")
+    sits(3, -1)
+    check(figures() == "3W:MH_Sarah" and tag_near(3, -1),
+          f"A sits at the other end, that cab isn't in use: figure and tag there, nobody in the one in use ({figures()})")
+    b.execute("cabInUse(train, cabAt(train, 3, -1), true)")
+    check(figures() == "3W:MH_Sarah", "A switches it on: still the only one")
+    b.execute("cabInUse(train, nil, true)")
+    check(figures() == "3W:MH_Sarah", "A switches it off and stays seated: still there")
+    b.execute("cabInUse(train, cabAt(train, 1, 1), true)")
+    sits(None, None)
+    check(figures() == "", f"A walks through the train, a cab is on: nobody in any cab ({figures()})")
+    b.execute("cabInUse(train, cabAt(train, 1, 1), false)")
+    check(figures().startswith("1E:") and "Sarah" not in figures(), "A's local AI, or the server's, drives: the game's driver in the cab in use")
+    b.execute("cabInUse(train, nil, nil); g_cameraLocation = camera")
 
     print("== feet height: the floor below the player, not getPlayerFeet")
     a.execute("playerFeet = Vector3:new(310, 0, 1.25)")

@@ -444,6 +444,9 @@ function MP_World:trainsAtPlatforms(station)
 		local train = trainId ~= nil and self.trains[trainId] or nil;
 		local puppet = train ~= nil and MP_Puppets.puppets[trainId] or nil;
 		local timetable = puppet ~= nil and puppet.composition.timetable or nil;
+		if puppet ~= nil and train.driverId ~= nil and not puppet.driven then
+			timetable = MP_Puppets:findTimetable(train.tripKey, train.tripDay);		-- the puppet has the one its driver has
+		end;
 		if timetable == nil or listed[timetable] or self:trainForTimetable(timetable) ~= train then
 			return;
 		end;

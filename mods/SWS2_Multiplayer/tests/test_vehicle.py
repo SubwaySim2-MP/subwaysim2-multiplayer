@@ -219,7 +219,14 @@ end
 -- the driver's cab (east end of car 1) and its things
 function driverCab() local v = car(A, 1) for _, cab in ipairs(v.cabs) do if cab.cabOrientation * v.facing > 0 then return cab end end end
 
-function A:getActiveCab() return driverCab() end
+activeCab = driverCab()
+function A:getActiveCab() return activeCab end
+A.timetable = { id = "26-12-16_First", getLatestUniqueId = function(self) return self.id end }
+-- the cab of a composition at one physical end of a car (1 east, -1 west)
+function cabOf(c, p, east) local v = car(c, p) for _, cab in ipairs(v.cabs) do if cab.cabOrientation * v.facing == east then return cab end end end
+-- the cab player 9's client finds for the one the driver has on
+function toldCab() return MP_Vehicle.cabNamed(B, MP_Doors.frameFor(puppet, train), MP_Vehicle.told(train, "cab").text) end
+function toldCabIs(p, east) return rawequal(toldCab(), cabOf(B, p, east)) end
 
 sent = {}
 driving = { trainId = 7, composition = A }
@@ -364,6 +371,32 @@ def main():
     step()
     same("lights, passenger lights and destination as the driver's (mirrored middle car too)", False)
     check(len(list(g.train.vehicleMirror[2])) == 0, "the cabs are not sent: not seen")
+
+    print("== the cab in use and the timetable")
+    told = lambda key: (lambda e: None if e is None else (e.num, e.text))(g.MP_Vehicle.told(g.train, key))
+    check(told("cab") == (1, "1:kF1") and g.toldCabIs(1, 1), f"the driver's cab, on the puppet the same physical one ({told('cab')})")
+    check(told("trip") == (0, "26-12-16_First"), "the timetable their train has")
+    for p in (3, 2, 1):
+        for east in (1, -1):
+            g.activeCab = g.cabOf(g.A, p, east)
+            got = step()
+            check(g.toldCabIs(p, east) and [e["key"] for m in got for e in m["entries"]] == ["cab"],
+                  f"car {p}, {'east' if east > 0 else 'west'} end: that one, sent alone")
+    g.activeCab = None
+    step()
+    check(told("cab") == (1, "") and g.toldCab() is None, "no cab on: none")
+    lua.execute("activeCab = driverCab(); driving.mode = 'ai'; A.timetable.id = '26-12-16_Second'")
+    step()
+    check(told("cab") == (2, "1:kF1") and told("trip") == (0, "26-12-16_Second"), "their local AI drives; the next service")
+    lua.execute("driving.mode = nil; plan = A.timetable; A.timetable = nil")
+    step()
+    check(told("cab") == (1, "1:kF1") and told("trip") == (0, ""), "no service")
+    g.A.timetable = g.plan
+    step()
+    lua.execute("for _, v in ipairs(B.vehicles) do v.components[LightManager]:_updateHeadTailLights(true) end; train.vehicleChanged = nil")
+    g.MP_Vehicle.renew(g.train)
+    g.MP_Vehicle.applyAll(g.MP_Vehicle, True)
+    same("switching a cab on changes the puppet's lights: the driver's again on the next frame", False)
 
     print("== the AI's light handling does not undo them")
     lua.execute("for _, v in ipairs(B.vehicles) do v.components[LightManager]:_updateHeadTailLights(true) end")
@@ -574,7 +607,9 @@ def main():
     same("cabs again as the driver's", True)
 
     print("== hand-back")
+    check(told("cab") is not None, "known until then")
     g.train.driverId = None
+    check(told("cab") is None and told("trip") is None, "nobody drives: nobody says which cab is on, nor which service it has")
     w.handed_back()
     g.MP_Vehicle.applyAll(g.MP_Vehicle)
     lm = g.car(g.B, 1).components[g.LightManager]

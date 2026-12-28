@@ -152,6 +152,8 @@ function Composition:assignTimetable(tt, isClone, idx, dontInform)
 end
 function Composition:getActiveCab() return self.activeCab end
 function Composition:getCabForDirection(d) return "cab" .. d end
+-- the cabs are strings here: "cab1" at the train's front, "cab-1" at its rear
+function string.getCabOrientation(cab) return cab == "cab-1" and -1 or 1 end
 function Composition:activateCab(c)
   self.activeCab = c; self.cabLog = (self.cabLog or "") .. "+" .. c
   self.activeDirection = (c == "cab-1") and -1 or 1     -- the cab's own direction (onCabActivated)
@@ -493,6 +495,148 @@ end
 '''
 
 
+# train 5 as another player's: two cars with a cab each, the cars and their cabs back to back
+ANOTHERS = r'''
+refreshed = 0
+function string.updateCharacterVisibility(cab) refreshed = refreshed + 1 end
+do
+  local c = puppet()
+  c.getVehicles = function(self) return self.vehicles end
+  for i, v in ipairs(c.vehicles) do
+    v.cabs = { i == 1 and "cab1" or "cab-1" }
+    v.getOrientation = function() return i == 1 and 1 or -1 end
+  end
+end
+-- what their game says (MP_Vehicle.capture); nil: nothing new
+function tells(cab, trip, who)
+  local entries = {}
+  if cab ~= nil then table.insert(entries, { car = 1, key = "cab", num = who or 1, text = cab }) end
+  if trip ~= nil then table.insert(entries, { car = 1, key = "trip", num = 0, text = trip }) end
+  MP_Vehicle.receive(MP_World.trains[5], { level = 1, entries = entries }, 3)
+end
+function theirs()
+  MP_World.trains[5].driverId = 9
+  puppet().aiController.mpFrame, puppet().aiController.mpFrameDriver = 1, 9      -- both see it the same way round
+end
+function givenBack() MP_World.trains[5].driverId, MP_World.trains[5].vehicleMirror = nil, nil end
+'''
+
+
+def another_players_train(g, server, run):
+    """Everything about it changes when its driver does it, whatever the server's train does."""
+    print("== another player's train changes ends when they do")
+    L.execute(ANOTHERS)
+    first, second = "26-12-16_MB:0480_Zo:0500", "26-12-16_Zo:0450_MB:0470"
+    c = g.puppet()
+    x = server["x"]
+    kept = L.eval("{ key = MP_World.trains[5].tripKey, doors = MP_World.trains[5].doors, stop = MP_World.trains[5].stopIndex, at = MP_World.trains[5].atStop }")
+    looks = lambda: (c.activeCab, c.activeDirection)
+    L.execute(f"MP_World.trains[5].tripKey, MP_World.trains[5].stopIndex, MP_World.trains[5].atStop, MP_World.trains[5].departed = 'MB:0480_Zo:0500', 9, 9, false; "
+              f"MP_World.trains[5].doors = 'open'; theirs(); tells('1:kF1', '{first}')")
+    run(1)
+    check(looks() == ("cab1", 1) and c.aiController.hidesDriver is True and g.refreshed == 2,
+          "taken over: the cab stays on, the game's driver has left it")
+    c.cabLog = ""
+
+    server["o"], server["x"] = -1, x - 60      # what an older server or mod shows, and what driving backwards starts with
+    run(60)
+    check(c.aiController.direction == -1 and looks() == ("cab1", 1) and c.cabLog == "",
+          "the other end leads, but they are still in the old cab: it stays on, the lights stay")
+    run(4, accel_to=3.0)
+    check(looks() == ("cab1", -1) and abs(c.x - 60 - server["x"]) < 3, "driven backwards: the lights turn, the cab stays")
+    run(8, accel_to=0.0)
+    server["o"], server["x"] = 1, server["x"] + 60
+    run(3)
+    server["v"] = 1.0
+    run(1)
+    server["v"] = 0.0
+    run(3)
+    check(looks() == ("cab1", 1) and c.cabLog == "", "forwards again: as before, no cab was switched")
+
+    L.execute("tells('')")
+    run(1)
+    check(c.activeCab is None, "they switch the cab off: off here")
+    run(60)
+    check(c.activeCab is None and c.cabLog == "-cab1", "and it stays off: no AI walks to the other one")
+    L.execute("tells('2:kR1')")
+    run(0.1)
+    check(looks() == ("cab-1", -1) and c.cabLog == "-cab1+cab-1", "they switch the other one on: on at once")
+
+    print("== and gets its next trip when they take it")
+    shown = lambda: (c.timetable.id, c.pisOf, c.pis)
+    before = shown()
+    check(before[:2] == (first, first), f"the old trip is shown ({before})")
+    calls = c.assignCalls
+    L.execute("MP_World.trains[5].tripKey, MP_World.trains[5].stopIndex, MP_World.trains[5].atStop = 'Zo:0450_MB:0470', 1, 1")
+    run(5)
+    check(shown() == before and c.assignCalls == calls and L.eval("puppet().aiController.currentStopIndex") == 9,
+          "the server's next trip has begun, theirs hasn't: sign, service and stop stay")
+    L.execute(f"tells(nil, '{second}')")
+    run(0.5)
+    check(shown() == (second, second, 1) and c.assignCalls == calls + 1, "they take the next service: now the sign changes")
+    L.execute(f"tells(nil, '{first}')")
+    run(0.5)
+    L.execute("MP_World.trains[5].stopIndex, MP_World.trains[5].atStop = 7, 7")
+    run(0.5)
+    check(shown() == (first, first, 1) and L.eval("puppet().aiController.currentStopIndex") == 1,
+          "taken before the server's begins: at its first stop, whatever stop the server's train is at")
+    calls = c.assignCalls
+    L.execute("MP_World.trains[5].tripKey, MP_World.trains[5].stopIndex, MP_World.trains[5].atStop = 'MB:0480_Zo:0500', 2, 2")
+    run(0.5)
+    check(shown() == (first, first, 2) and c.assignCalls == calls, "the server's follows: its stops count again, nothing is assigned twice")
+    L.execute("tells(nil, '')")
+    run(0.5)
+    check(shown() == (first, first, 2) and c.assignCalls == calls, "no service for a moment: the last one stays")
+    L.execute("tells(nil, 'unknown here'); MP_World.trains[5].tripKey, MP_World.trains[5].stopIndex, MP_World.trains[5].atStop = 'Zo:0450_MB:0470', 1, 1")
+    run(0.5)
+    check(shown() == (second, second, 1), "one that isn't known here: the server's")
+    L.execute("MP_World.trains[5].vehicleMirror = nil; MP_World.trains[5].tripKey = 'MB:0480_Zo:0500'")
+    run(0.5)
+    check(shown()[0] == first and c.activeCab == "cab-1", "a mod that doesn't say: the server's, as before")
+
+    print("== their local AI, and the AI after them")
+    L.execute(f"tells('2:kR1', '{first}', 2)")
+    run(0.5)
+    check(c.aiController.hidesDriver is False, "their local AI drives: it sits in the cab in use")
+    c.cabLog = ""
+    server["o"], server["x"] = -1, server["x"] - 60
+    run(2)
+    L.execute("givenBack()")
+    run(3)
+    check(looks() == ("cab-1", -1) and c.cabLog == "", "given back in the right cab: nothing is switched")
+    L.execute(f"theirs(); tells('', '{first}')")
+    run(1)
+    L.execute("givenBack()")
+    run(0.5)
+    check(c.activeCab is None and c.aiController.hidesDriver is False, "given back with the cab off")
+    run(1)
+    check(looks() == ("cab-1", -1), "the AI's driver switches the one in front on")
+    server["o"], server["x"] = 1, server["x"] + 60
+    L.execute(f"theirs(); tells('2:kR1', '{first}')")
+    run(2)
+    check(looks() == ("cab-1", -1), "given back while the cab behind is on:")
+    L.execute("givenBack()")
+    run(2)
+    check(looks() == ("cab1", 1), "the AI's driver switches it off and the one in front on")
+    L.execute("theirs(); tells('')")
+    run(1)
+    L.execute("givenBack()")
+    run(0.2)
+    server["o"], server["x"] = -1, server["x"] - 60
+    run(10)
+    check(c.activeCab is None, "the server sends its driver to the other end at once: they walk")
+    run(40)
+    check(looks() == ("cab-1", -1), "and switch that one on")
+    server["o"], server["x"] = 1, server["x"] + 60
+    run(50)
+    check(looks() == ("cab1", 1), "an AI train changes ends as before")
+    L.globals().kept = kept
+    L.execute("""for _, v in ipairs(puppet().vehicles) do v.cabs, v.getOrientation = nil, nil end
+      puppet().getVehicles, string.updateCharacterVisibility = nil, nil
+      MP_World.trains[5].tripKey, MP_World.trains[5].doors, MP_World.trains[5].stopIndex, MP_World.trains[5].atStop = kept.key, kept.doors, kept.stop, kept.at""")
+    run(8)
+
+
 def main():
     global L
     L = lj.LuaRuntime(unpack_returned_tuples=True)
@@ -622,7 +766,7 @@ def main():
     run(5)
 
     print("== the next trip starts while the doors are open, then the train changes ends")
-    L.execute('MP_World.trains[5].doors = "open"; MP_World.trains[5].load = 0; puppet().aiController.tripKey = "old"')
+    L.execute('MP_World.trains[5].doors = "open"; MP_World.trains[5].load = 0; puppet().aiController.trip = "old"')
     L.execute('puppet().aiController.doorPhase = "open"; for _, v in ipairs(puppet().vehicles) do v.dm.unlockedSide = nil; v.dm.allLeave = nil end')
     run(1)
     check(L.eval("puppet().aiController.newTripAt") is not None and L.eval("puppet().vehicles[1].dm.unlockedSide") is None,
@@ -1144,7 +1288,7 @@ def main():
       wasStop, wasPlayerStop = TT.getStop, MP_Takeover.updatePlayerStop
       TT.getStop = function(tt, i) return { index = i, turnAround = turns, station = { nameShort = "S" .. i } } end
       MP_Takeover.updatePlayerStop = function() return puppet().timetable, 3 end
-      function ends(direction) puppet().activeDirection = direction end''')
+      function ends(direction) puppet().activeDirection, puppet().activeCab = direction, "cab" .. direction end''')
 
     def stop_short(short, past, turns="true", others=""):
         """the player stops `short` m before the stop point, the train `past` m past its exit signal"""
@@ -1171,6 +1315,11 @@ def main():
     check(last.segment == 2 and abs(last.distance - (2000 - (x + 8 - 60))) < 0.1, "reported from the other end")
     play(3, 0.0)
     check(L.eval("#fades") == 2 and abs(g.puppet().x - x - 8) < 0.1, "once")
+    x = stop_short(12, 3)
+    play(1, 0.0)
+    L.execute("puppet().activeDirection = -1")
+    play(5, 0.0)
+    check(g.puppet().x == x and L.eval("#fades") == 0, "the reverser at R in the same cab is no change of ends: it stays")
 
     x = stop_short(12, 3, others="puppet().x - 30, ")
     play(1, 0.0)
@@ -1211,6 +1360,42 @@ def main():
     server["x"], server["v"] = g.puppet().x, 0.0
     run(3)
 
+    print("== the end the driver sits at leads, whatever the reverser says")
+    L.execute('''MP_World.trains[5].driverId = nil; MP_World.trains[5].doors = "open"; cab.currentUser = "player"; MP_Takeover:prompt(freePlay, cab); freePlay.yes()
+      MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" }); sent = {}; ends(1)''')
+    server["gone"] = True
+    front = lambda: (1, g.puppet().x)
+    back = lambda: (2, 2000 - (g.puppet().x - 60))
+
+    def reported(seconds, speed):
+        """what is reported at the end: (segment, distance), speed; within a step of the train's"""
+        L.execute("sent = {}")
+        play(seconds, speed)
+        r = reports()[-1]
+        return (r.segment, r.distance), r.speed
+
+    def at(got, place, speed):
+        return got[0][0] == place[0] and abs(got[0][1] - place[1]) < 0.2 and abs(got[1] - speed) < 0.01
+
+    check(at(reported(0.5, 0.0), front(), 0), "in the front cab: the front")
+    L.execute("puppet().activeDirection = -1")
+    check(at(reported(2, 0.0), front(), 0), "reverser at R: still the front, nobody has changed ends")
+    check(at(reported(2, -3.0), back(), 3), "driven backwards: the rear leads, at 3 m/s")
+    check(at(reported(0.5, 0.0), front(), 0), "stopped: the front again")
+    check(at(reported(0.5, 0.5), front(), 0.5), "rolling forwards with the reverser at R: the front")
+    L.execute("puppet().activeDirection = 1")
+    check(at(reported(0.5, -0.5), front(), 0), "rolling back with the reverser at F: the front, standing")
+    L.execute("puppet().activeCab = nil; puppet().activeDirection = -1")
+    check(at(reported(2, 0.0), front(), 0), "the cab is off, the player walks: the front")
+    L.execute("ends(-1)")
+    check(at(reported(0.5, 0.0), back(), 0), "the other cab is on: now the rear")
+    L.execute("ends(1); puppet().currentSpeed = 0; puppet().activeDirection = -1; MP_Takeover:handBack('test')")
+    check(g.puppet().activeDirection == 1 and g.puppet().activeCab == "cab1", "given back with the reverser at R: it looks the way of its cab")
+    L.execute("MP_World.trains[5].doors = 'closed'")
+    server["gone"] = False
+    server["x"], server["v"] = g.puppet().x, 0.0
+    run(3)
+
     print("== another player's train is put back")
     spawned = g.MP_Puppets.stats.respawned
     server["x"] -= 12
@@ -1224,6 +1409,7 @@ def main():
     check(abs(g.puppet().x - server["x"]) < 3, "and follows it again")
     run(12, accel_to=0.0)
     L.execute("MP_World.trains[5].driverId = nil")
+    another_players_train(g, server, run)
 
     print("== a train given back moves up to its stop point: the server shows it from the cab it came in with")
     L.execute("MP_World.trains[5].doors = 'open'; MP_World.trains[5].atStop = 9")
