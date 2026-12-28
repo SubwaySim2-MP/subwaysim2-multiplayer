@@ -602,7 +602,7 @@ class Game:
         for mod in mods:
             self.lua.execute(mod)
         self.lua.execute(before)
-        for name in ("MP_Vehicle.lua", "MP_Announcements.lua"):
+        for name in ("MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
             with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
                 self.lua.execute(f.read())
         if gesamt:      # loaded after this mod

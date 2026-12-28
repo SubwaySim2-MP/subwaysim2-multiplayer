@@ -237,6 +237,7 @@ function MP_World:onReliableMessage(msgType, data)
 			train.load		= data.load;
 			train.doors		= "closing";
 			train.departed	= true;			-- left stopIndex (until TRAIN_STOP at the next one)
+			train.leaves	= true;			-- MP_Use closes the cabs' doors, if nobody drives
 		end;
 		return true;
 
@@ -283,6 +284,8 @@ function MP_World:onReliableMessage(msgType, data)
 				train.vehicleEvents = nil;
 				train.vehicleChanged = nil;
 				train.horns = nil;
+				train.leaves, train.closingCabs = nil, nil;
+				train.used, train.doorUses = nil, nil;	-- windows and seats: the driver's client reports them, or the server says how they were left (MP_Use)
 			end;
 			train.driverId = driverId;
 		end;
@@ -297,6 +300,10 @@ function MP_World:onReliableMessage(msgType, data)
 
 	elseif msgType == MP_Msg.TRAIN_VEHICLE then
 		MP_Vehicle.receive(self.trains[data.trainId], data, MP_Session.server ~= nil and MP_Session.server.playerId or nil);
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_USE then
+		MP_Use.receive(self.trains[data.trainId], data, MP_Session.server ~= nil and MP_Session.server.playerId or nil);
 		return true;
 
 	elseif msgType == MP_Msg.PLAYER_IDLE then

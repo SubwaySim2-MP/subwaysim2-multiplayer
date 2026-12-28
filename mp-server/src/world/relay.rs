@@ -145,6 +145,18 @@ impl Relay {
         vec![Out { t: msg::TRAIN_DOORS, data: msg, reliable: changed, to: None }]
     }
 
+    /// Whether the driver has a side of a car unlocked (side 1 left, 2 right, as in TRAIN_DOORS).
+    pub fn is_unlocked(&self, train_id: u16, car: i64, side: i64) -> bool {
+        let cars = self.doors.get(&train_id).map_or(&[][..], |d| d.list("cars"));
+        usize::try_from(car - 1).ok().and_then(|i| cars.get(i)).is_some_and(|c| c.int("unlocked") & side != 0)
+    }
+
+    /// The driver's last values of the outside of a train: car, key, number.
+    pub fn outside(&self, train_id: u16) -> impl Iterator<Item = (u8, &str, f64)> {
+        let values = self.vehicle.get(&train_id).into_iter().flat_map(|s| &s.values);
+        values.filter(|(_, v)| v.level == 1).map(|((car, key), v)| (*car, key.as_str(), v.num))
+    }
+
     /// PLAYER_VEHICLE from `player_id`: levels 1 and 2 are kept; passed on as TRAIN_VEHICLE
     /// to the players who see that much of the train (events: who sees it at all).
     pub fn vehicle(&mut self, driver: Option<u16>, player_id: u16, d: &Data) -> Vec<Out> {

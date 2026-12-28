@@ -13,6 +13,7 @@ pub mod selfblock;
 pub mod signalcheck;
 pub mod signalspeed;
 pub mod traffic;
+pub mod uses;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::mapdata::MapData;
 use clock::WorldClock;
 use relay::Relay;
 use traffic::{Doors, Offence, State, Traffic};
+use uses::Uses;
 
 pub const TICK: f64 = 0.2; // s real time between simulation updates and state messages
 pub const MAX_SUBSTEP: f64 = 0.5; // s simulated per traffic step
@@ -107,6 +109,8 @@ pub struct World {
     server_start: Instant,
     /// doors, lights and cabs of player trains (doors repeated every DOORS_INTERVAL)
     relay: Relay,
+    /// what players did with the trains nobody drives
+    uses: Uses,
     next_doors: Option<Instant>,
     /// the player trains' newest reports: more exact than the simulation, which takes them
     /// over at its next tick
@@ -136,6 +140,7 @@ impl World {
             next_clock: None,
             server_start: Instant::now(),
             relay: Relay::default(),
+            uses: Uses::default(),
             next_doors: None,
             motions: HashMap::new(),
             speeds: HashMap::new(),
@@ -181,6 +186,7 @@ impl World {
         let (ok, reason) = self.traffic.take_over(train_id, player_id);
         let mut out = self.drain_events();
         if ok {
+            self.uses.forget(train_id); // its driver's client reports them now
             out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train_id).with("playerId", player_id)));
         }
         (ok, reason, out)
@@ -189,12 +195,14 @@ impl World {
     pub fn hand_back(&mut self, player_id: Option<u16>, train_id: u16) -> (bool, Vec<Out>) {
         let ok = self.traffic.hand_back(train_id, player_id);
         if ok {
+            self.uses.take_over_from(train_id, self.relay.outside(train_id));
             self.relay.released(train_id);
             self.motions.remove(&train_id);
         }
         let mut out = self.drain_events();
         if ok && self.traffic.trains.contains_key(&train_id) {
             out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train_id).with("playerId", 0)));
+            out.extend(self.uses.messages(train_id).into_iter().map(|d| Out::reliable(msg::TRAIN_USE, d)));
         }
         (ok, out)
     }
@@ -283,6 +291,8 @@ impl World {
 
     fn door_repeats(&mut self) -> Vec<Out> {
         let trains = &self.traffic.trains;
+        self.uses.retain(|id| trains.contains_key(&id));
+        self.uses.close_cab_doors(|id| trains.get(&id).is_some_and(|t| t.stands_open()));
         self.relay.door_repeats(|id| trains.get(&id).is_some_and(|t| t.driver.is_some()))
     }
 
@@ -321,6 +331,7 @@ impl World {
             if let Some(driver) = train.driver {
                 out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train.id).with("playerId", driver)));
             }
+            out.extend(self.uses.messages(train.id).into_iter().map(|d| Out::reliable(msg::TRAIN_USE, d)));
             for e in &train.signal_routes {
                 if e.odo > train.odo {
                     // signals still ahead of the train

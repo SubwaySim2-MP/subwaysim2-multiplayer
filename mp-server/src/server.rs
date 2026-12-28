@@ -87,6 +87,8 @@ const LIMIT_CHAT: (f64, f64) = (0.5, 12.0);
 const LIMIT_TAKEOVERS: (f64, f64) = (0.5, 6.0);
 /// changes of the character, and of loading or playing: everybody else or the log gets them
 const LIMIT_CHANGES: (f64, f64) = (0.5, 10.0);
+/// doors, windows and seats of trains the player doesn't drive
+const LIMIT_USES: (f64, f64) = (1.0, 10.0);
 
 fn bucket((rate, burst): (f64, f64)) -> Bucket {
     Bucket::new(rate, burst)
@@ -170,6 +172,7 @@ struct Peer {
     chat_warned: bool,
     takeovers: Bucket,
     changes: Bucket,
+    uses: Bucket,
 }
 
 #[derive(Default, Debug)]

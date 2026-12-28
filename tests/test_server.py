@@ -486,6 +486,22 @@ def main():
             a.ex(veh_msg % (1, "hF1", 9, ""))
             H.run(clients, 0.5)
             check(a.ev(f"{vm}[1][1].hF1.num") == 2, "  Anna can't send for Bert's train")
+            # a passenger's click (v25): to the driver, only from somebody at the train
+            b.ex("""uses = {}; local f = MP_World.onReliableMessage
+              MP_World.onReliableMessage = function(self, t, d) if t == MP_Msg.TRAIN_USE then table.insert(uses, d) end return f(self, t, d) end""")
+            use = ("MP_Net:sendReliable(MP_Session.server.connection, MP_Msg.PLAYER_USE, "
+                   "{ trainId = %d, car = 1, kind = %%d, side = %%d, index = %%d, state = %%d })" % granted)
+            a.ex(use % (1, 1, 2, 1))
+            H.run(clients, 0.5)
+            check(b.ev("#uses") == 0, "Anna isn't at the train: her click on a door goes nowhere")
+            a.ex(f"testReport = {{ state = 2, x = 0, y = 0, z = 0, yaw = 0, trainId = {granted}, car = 1, lx = 0, ly = 0, lz = 0, lyaw = 0 }}")
+            a.ex("MP_Avatars.capture = function() local r = {} for k, v in pairs(testReport) do r[k] = v end return r end")
+            H.run(clients, 1)
+            a.ex(use % (1, 2, 2, 1))        # not unlocked on that side
+            a.ex(use % (1, 1, 2, 1))
+            check(H.run(clients, 3, lambda: b.ev("#uses") == 1) and b.ev("uses[1].side") == 1 and b.ev("uses[1].index") == 2
+                  and b.ev("uses[1].kind") == 1 and b.ev("uses[1].state") == 1 and b.ev("uses[1].car") == 1,
+                  "she rides in it: Bert gets the click on the unlocked side, not the one on the locked side")
             b.ex(f"MP_Net:sendReliable(MP_Session.server.connection, MP_Msg.HANDBACK, {{ trainId = {granted} }})")
             check(H.run(clients, 3, lambda: a.ev(f"MP_World.trains[{granted}] == nil or MP_World.trains[{granted}].driverId == nil")),
                   "handed back")

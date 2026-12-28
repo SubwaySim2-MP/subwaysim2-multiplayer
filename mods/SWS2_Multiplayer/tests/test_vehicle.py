@@ -257,7 +257,7 @@ def check(cond, text):
 def main():
     lua = lj.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
-    for name in ("MP_Doors.lua", "MP_Vehicle.lua", "MP_Announcements.lua"):
+    for name in ("MP_Doors.lua", "MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             lua.execute(f.read())
     g = lua.globals()

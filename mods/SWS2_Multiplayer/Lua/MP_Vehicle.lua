@@ -39,7 +39,8 @@
 --   x<n>					other exterior lights: dim value, 0 off
 --   il						passenger light switch (EInteriorLightState)
 --   horn					1 pressed, 0 released: text = ms it was pressed ("": not known)
---   d<n>					cab door: its step (doorStateIndex)
+--   d<n>					cab door, end door or window: its step (doorStateIndex)
+--   a<n>					folding seat: its step, 0 as it was built (MP_Use.seats)
 --   pis					destination display: num = EDestinationDisplayData, text = line \n text
 --   cab (car 1)			the cab in use: text = car:k<end><n>, "" none; num = 1 the player drives, 2 their local AI
 --   trip (car 1)			the timetable the train has there: text = its id, "" none
@@ -140,6 +141,7 @@ local function component(vehicle, class)
 	return ok and c or nil;
 end;
 MP_Vehicle.component = component;
+MP_Vehicle.isA = isA;
 
 --- A car's horn and the component that sounds it.
 local function hornOf(vehicle)
@@ -296,6 +298,18 @@ local function stepCabDoor(door, target)
 	end);
 end;
 
+MP_Vehicle.silently = silently;
+MP_Vehicle.stepCabDoor = stepCabDoor;
+
+--- set, unless the player here just used the thing and the driver's game hasn't answered yet.
+local function unlessAsked(item, set)
+	return function(v)
+		if item.mpAsked == nil or not MP_Use.isWaiting(item, v) then
+			set(v);
+		end;
+	end;
+end;
+
 local function walkExterior(car, visit)
 	local vehicle, name = car.vehicle, namer(car.o);
 	local lm = component(vehicle, LightManager);
@@ -333,7 +347,17 @@ local function walkExterior(car, visit)
 		for n, door in ipairs(doorManager.cabDoors or {}) do
 			visit("d" .. n,
 				function() return tonumber(door.doorStateIndex) or 1; end,
-				function(v) stepCabDoor(door, v); end);
+				unlessAsked(door, function(v) stepCabDoor(door, v); end),
+				"used");
+		end;
+	end;
+
+	for n, seat in ipairs(MP_Use.seats(vehicle)) do
+		if not MP_Use.isCab(vehicle, MP_Use.SEAT, n, seat) then
+			visit("a" .. n,
+				function() return MP_Use.seatState(seat); end,
+				unlessAsked(seat, function(v) MP_Use.stepSeat(seat, v); end),
+				"used");
 		end;
 	end;
 
@@ -758,7 +782,8 @@ end;
 
 --- Sets the driver's values on a puppet where they differ.
 ---@param changed table|nil { [level] = { [car] = true } }: only these; nil: all
-function MP_Vehicle.apply(controller, train, f, changed)
+---@param news table|nil the same: these the driver just told (among all)
+function MP_Vehicle.apply(controller, train, f, changed, news)
 	local composition = controller.trainComposition;
 	local cars = MP_Vehicle.cars(composition, f);
 	local mirror = train.vehicleMirror;
@@ -776,7 +801,8 @@ function MP_Vehicle.apply(controller, train, f, changed)
 						end;
 						local ok, num, text = pcall(get);
 						if kind == "gauge" or not ok or math.abs((tonumber(num) or 0) - w.num) > 0.0015
-							or (text ~= nil and text ~= w.text) then
+							or (text ~= nil and text ~= w.text)
+							or kind == "used" and news ~= nil and news[level][i] then		-- also as it is: that is the answer (unlessAsked)
 							local done, err = pcall(set, w.num, w.text);
 							if done then
 								if kind ~= "gauge" then
@@ -906,7 +932,7 @@ function MP_Vehicle:applyAll(onlyChanges)
 				local f = MP_Doors.frameFor(controller, train);
 				if f ~= nil then
 					train.vehicleChanged = nil;
-					local ok, err = pcall(self.apply, controller, train, f, onlyChanges and (changed or { {}, {} }) or nil);
+					local ok, err = pcall(self.apply, controller, train, f, onlyChanges and (changed or { {}, {} }) or nil, changed);
 					if not ok and not train.vehicleWarned then
 						train.vehicleWarned = true;
 						log("Train %d: cannot apply the driver's train: %s", id, tostring(err));

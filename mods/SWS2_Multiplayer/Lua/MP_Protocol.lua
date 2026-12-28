@@ -56,6 +56,8 @@ MP_Msg = {
 	INTEREST		= 57,	-- client -> server, on change: how much of each player's train can be seen here
 	PLAYER_LOOK		= 59,	-- both directions: a player's character (client: playerId 0; server: whose)
 	MAP_CHECK		= 60,	-- client -> server, once when a mod's map has loaded: its track
+	PLAYER_USE		= 62,	-- client -> server: a door, window or seat of a train the player doesn't drive, please (MP_Use)
+	TRAIN_USE		= 45,	-- server -> the train's driver, or everyone when nobody drives: do it
 	PLAYER_IDLE		= 61,	-- server -> the driver: may go on but stands; the AI drives in some seconds, or now
 
 	-- unreliable, frequent
@@ -120,6 +122,12 @@ MP_Protocol.SCHEMA = {
 								{"entries", "list", { {"car", "u8"}, {"key", "str"}, {"num", "fix"}, {"text", "str"} } } },
 	[MP_Msg.TRAIN_VEHICLE]	= { {"trainId", "u16"}, {"level", "u8"},
 								{"entries", "list", { {"car", "u8"}, {"key", "str"}, {"num", "fix"}, {"text", "str"} } } },
+	-- anybody may use it, and how it should be then (MP_Use): cars counted as in PLAYER_DOORS (nobody
+	-- drives: as the game lists them); kind 1 passenger door (side 1 left, 2 right; index front to
+	-- back; state 1 open, 0 closed), 2 window or end door, 3 folding seat (index, state: MP_Vehicle's d, a),
+	-- 4 a cab's door as 2, only while nobody drives
+	[MP_Msg.PLAYER_USE]		= { {"trainId", "u16"}, {"car", "u8"}, {"kind", "u8"}, {"side", "u8"}, {"index", "u8"}, {"state", "u8"} },
+	[MP_Msg.TRAIN_USE]		= { {"trainId", "u16"}, {"car", "u8"}, {"kind", "u8"}, {"side", "u8"}, {"index", "u8"}, {"state", "u8"} },
 	-- per train another player drives: 1 near (outside seen), 2 cabs seen; missing: 0
 	[MP_Msg.INTEREST]		= { {"trains", "list", { {"id", "u16"}, {"level", "u8"} } } },
 	-- a player's avatar (MP_Avatars): state 0 none, 1 on foot, 2 in a train, 3 in a cab, 4 on

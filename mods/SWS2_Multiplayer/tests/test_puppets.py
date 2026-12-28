@@ -641,7 +641,7 @@ def main():
     global L
     L = lj.LuaRuntime(unpack_returned_tuples=True)
     L.execute(STUBS)
-    for script in ("MP_Texts.lua", "MP_Doors.lua", "MP_Identity.lua", "MP_Puppets.lua", "MP_Vehicle.lua"):
+    for script in ("MP_Texts.lua", "MP_Doors.lua", "MP_Identity.lua", "MP_Puppets.lua", "MP_Vehicle.lua", "MP_Use.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
     L.execute("MP_Texts.install()")

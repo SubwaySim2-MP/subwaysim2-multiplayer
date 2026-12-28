@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use mp_proto::{msg, version, Data, Val, PROTOCOL_VERSION};
 
-use super::{bucket, log, now_ms, sanitize, Channel, Peer, PeerAddr, Server, LIMIT_CHANGES, LIMIT_CHAT, LIMIT_TAKEOVERS, MAX_CHAT_LENGTH, MAX_NAME_LENGTH};
+use super::{bucket, log, now_ms, sanitize, Channel, Peer, PeerAddr, Server, LIMIT_CHANGES, LIMIT_CHAT, LIMIT_TAKEOVERS, LIMIT_USES, MAX_CHAT_LENGTH, MAX_NAME_LENGTH};
 use crate::mapcheck::Verdict;
 use crate::moderation::{address_key, describe_duration, is_local};
 
@@ -160,6 +160,7 @@ impl Server {
             chat_warned: false,
             takeovers: bucket(LIMIT_TAKEOVERS),
             changes: bucket(LIMIT_CHANGES),
+            uses: bucket(LIMIT_USES),
         };
         let name = peer.name.clone();
         self.peers.insert(addr, peer);
@@ -241,6 +242,15 @@ impl Server {
             msg::PLAYER_VEHICLE => {
                 if let Some(w) = self.world.as_mut() {
                     let out = w.player_vehicle(pid, &data);
+                    self.send_world(out);
+                }
+            }
+            msg::PLAYER_USE => {
+                if !peer.uses.take() {
+                    return;
+                }
+                if let Some(w) = self.world.as_mut() {
+                    let out = w.player_use(pid, &data, self.avatars.place(pid));
                     self.send_world(out);
                 }
             }

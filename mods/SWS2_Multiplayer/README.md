@@ -38,6 +38,9 @@ front of you. The key is in the game's settings as **Sit Down / Stand Up**, once
 server. The others see you sitting there, and no
 AI passenger takes your seat.
 
+Everybody sees which doors, windows and folding seats you open or close as a passenger, also
+in a train another player drives. Locked doors stay locked, and the cab belongs to its driver.
+
 Texts are the game's own where it has them, in every language of the game; the
 mod's few own texts are in English and German.
 

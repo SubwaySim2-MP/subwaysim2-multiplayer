@@ -23,7 +23,7 @@
 -- The receiving puppet unlocks and locks the sides as the driver's train does, and keeps
 -- the driver's open doors open. It closes a door when its bit changes (or when the car gets
 -- a body): passengers on the receiving side may still open a door of an unlocked side by
--- themselves.
+-- themselves. What the player there does with a door goes to the driver's game: MP_Use.
 --
 --
 -- Author:	divadsn
@@ -263,7 +263,16 @@ function MP_Doors.apply(controller, mirror)
 					end;
 					local open = hasBit(mask, k);
 					any = any or open;
-					if open then
+					local waiting, refused = false, false;
+					if entry.door.mpAsked ~= nil then		-- the player here just opened or closed it
+						waiting, refused = MP_Use.isWaiting(entry.door, open and 1 or 0);
+					end;
+					if refused then
+						applied[entry.door] = nil;
+					end;
+					if waiting then
+						-- the driver's game hasn't answered yet
+					elseif open then
 						-- by the door itself, not by what was applied last: it may have been shut
 						-- here since (by the server's AI before this driver, or by itself)
 						if not doorWantsOpen(entry.door) then

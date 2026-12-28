@@ -47,6 +47,15 @@ impl Avatar {
     }
 }
 
+/// Where a player is.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    /// the train the player is in, None: on foot outside
+    pub train_id: Option<u16>,
+    /// in the world, m
+    pub at: [f64; 3],
+}
+
 #[derive(Default)]
 pub struct Avatars {
     avatars: HashMap<u16, Avatar>,
@@ -101,6 +110,14 @@ impl Avatars {
         let mut ids: Vec<u16> = self.looks.keys().copied().filter(|id| *id != player_id).collect();
         ids.sort();
         ids.into_iter().map(|id| Data::new().with("playerId", id).with("character", self.looks[&id].as_str())).collect()
+    }
+
+    /// Where a player last reported to be. None: no place (loading), or no report yet.
+    pub fn place(&self, player_id: u16) -> Option<Place> {
+        let a = self.avatars.get(&player_id).filter(|a| a.placed())?;
+        let (x, y, z) = a.position();
+        let riding = a.data.int("state") >= STATE_RIDING;
+        Some(Place { train_id: riding.then(|| a.data.int("trainId") as u16), at: [x, y, z] })
     }
 
     pub fn player_left(&mut self, player_id: u16) {

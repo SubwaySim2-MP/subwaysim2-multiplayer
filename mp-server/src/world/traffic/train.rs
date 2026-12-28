@@ -331,6 +331,11 @@ pub struct Train {
 }
 
 impl Train {
+    /// At a stop with open doors.
+    pub fn stands_open(&self) -> bool {
+        self.state == State::Dwell && self.doors == Doors::Open
+    }
+
     pub fn trip(&self) -> Option<&Arc<Timetable>> {
         self.chain.get(self.trip_index)
     }

@@ -537,6 +537,39 @@ impl MapData {
         seg.points.last().copied()
     }
 
+    /// Whether a point is within `reach` m of a piece of track (from `lo` to `hi` on a segment) seen
+    /// from above, and within `height` m of its height. No geometry: no.
+    pub fn is_near(&self, segment: SegId, lo: f64, hi: f64, at: [f64; 3], reach: f64, height: f64) -> bool {
+        let Some(mut seg) = self.segments.get(&segment) else { return false };
+        let (mut lo, mut hi) = (lo, hi);
+        if seg.points.is_empty() {
+            (lo, hi) = (seg.length - hi, seg.length - lo);
+            let Some(other) = seg.reverse.and_then(|r| self.segments.get(&r)) else { return false };
+            seg = other;
+        }
+        let steps: Vec<f64> = seg.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).collect();
+        let total: f64 = steps.iter().sum();
+        let scale = if seg.length > 0.0 { total / seg.length } else { 0.0 }; // as in `position`
+        let (lo, hi) = (lo * scale, hi * scale);
+        let mut begin = 0.0;
+        for (i, &step) in steps.iter().enumerate() {
+            let (from, to) = ((lo - begin).max(0.0), (hi - begin).min(step));
+            begin += step;
+            if step <= 0.0 || from > to {
+                continue;
+            }
+            let (a, b) = (seg.points[i], seg.points[i + 1]);
+            let along = [(b[0] - a[0]) / step, (b[1] - a[1]) / step];
+            let f = ((at[0] - a[0]) * along[0] + (at[1] - a[1]) * along[1]).clamp(from, to);
+            let off = (a[0] + along[0] * f - at[0]).hypot(a[1] + along[1] * f - at[1]);
+            let level = seg.heights.get(i).zip(seg.heights.get(i + 1)).is_none_or(|(p, q)| (p + (q - p) * f / step - at[2]).abs() <= height);
+            if off <= reach && level {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The track at a point, in the direction nearer to `forward` (RailwaySystem.
     /// getSegmentAtLocation). None: no track within AT_LOCATION metres.
     pub fn segment_at(&self, location: [f64; 3], forward: [f64; 3]) -> Option<SegId> {
