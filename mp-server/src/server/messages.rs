@@ -208,17 +208,20 @@ impl Server {
             }
             msg::PLAYER_STATE if data.int("state") == 2 => {} // at the controls: counted above
             msg::PLAYER_STATE => {
-                peer.loading = data.int("state") == 1;
+                // who drives has loaded the map: no long silence with a train in their hands
+                peer.loading = data.int("state") == 1 && !self.world.as_ref().is_some_and(|w| w.is_driving(pid));
                 if peer.changes.take() {
                     log(format!("{pname} is {}", if peer.loading { "loading the map" } else { "playing" }));
                 }
             }
             msg::TAKEOVER_REQUEST => {
                 let train_id = data.int("trainId") as u16;
-                let hurried = !peer.takeovers.take();
+                let (hurried, loading) = (!peer.takeovers.take(), peer.loading);
                 let key = self.strike_key(addr, pid);
                 let (ok, reason, out) = match (self.strikes.paused(&key), self.world.as_mut()) {
                     _ if hurried => (false, "too many requests, wait a moment".to_string(), vec![]),
+                    // a train would wait up to LOADING_TIMEOUT for a player who is gone
+                    _ if loading => (false, "your map is still loading".to_string(), vec![]),
                     (Some(wait), _) => {
                         (false, format!("your trains held up the others too often, wait {}", describe_duration(wait)), vec![])
                     }
@@ -246,7 +249,7 @@ impl Server {
                 }
             }
             msg::PLAYER_USE => {
-                if !peer.uses.take() {
+                if peer.loading || !peer.uses.take() {
                     return;
                 }
                 if let Some(w) = self.world.as_mut() {

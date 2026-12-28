@@ -267,6 +267,10 @@ impl World {
         vec![Out { t: msg::TRAIN_MOTION, data, reliable: false, to: Some(to) }]
     }
 
+    pub fn is_driving(&self, player_id: u16) -> bool {
+        self.traffic.trains.values().any(|t| t.driver == Some(player_id))
+    }
+
     fn driver_of(&self, train_id: u16) -> Option<u16> {
         self.traffic.trains.get(&train_id).and_then(|t| t.driver)
     }

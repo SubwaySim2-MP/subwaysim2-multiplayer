@@ -298,7 +298,12 @@ impl Client {
 
     /// Reads for `seconds`; the TRAIN_USE that came in then.
     async fn uses(&mut self, seconds: f64) -> usize {
-        let mut uses = 0;
+        self.read(seconds).await.iter().filter(|(t, _)| *t == msg::TRAIN_USE).count()
+    }
+
+    /// Reads for `seconds`; the reliable messages that came in then.
+    async fn read(&mut self, seconds: f64) -> Vec<(u8, Data)> {
+        let mut new = Vec::new();
         let wait = tokio::time::sleep(Duration::from_secs_f64(seconds));
         tokio::pin!(wait);
         loop {
@@ -307,19 +312,31 @@ impl Client {
                 m = self.ws.next() => m,
             };
             let Message::Binary(b) = m.expect("still connected").unwrap() else { continue };
-            let (t, seq, _) = decode(unframe(&b).unwrap()).unwrap();
+            let (t, seq, data) = decode(unframe(&b).unwrap()).unwrap();
             if let Some(seq) = seq {
                 self.send(msg::ACK, Data::new().with("seq", seq), false).await;
-                uses += (self.seen.insert(seq) && t == msg::TRAIN_USE) as usize;
+                if self.seen.insert(seq) {
+                    new.push((t, data));
+                }
             }
         }
-        uses
+        new
+    }
+
+    async fn state(&mut self, state: i64) {
+        self.send(msg::PLAYER_STATE, Data::new().with("state", state), true).await;
+    }
+
+    /// Asks for a train: None: yes, or why not.
+    async fn take_over(&mut self, train: u16) -> Option<String> {
+        self.send(msg::TAKEOVER_REQUEST, Data::new().with("trainId", train), true).await;
+        let reply = self.read(0.5).await.into_iter().find(|(t, _)| *t == msg::TAKEOVER_REPLY).expect("an answer").1;
+        (reply.int("ok") != 1).then(|| reply.str("reason").to_string())
     }
 }
 
-#[tokio::test]
-async fn requests_are_limited() {
-    let t = Test::new();
+/// A server with the train of `t`: its address.
+fn serve_train(t: Test) -> (String, u16) {
     let (train, ws_port) = (t.train, std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port());
     let cfg = Config {
         name: "Uses".into(),
@@ -335,7 +352,47 @@ async fn requests_are_limited() {
         map_check: None,
     };
     tokio::spawn(async move { serve(cfg, Some(t.w)).await.unwrap() });
-    let url = format!("ws://127.0.0.1:{ws_port}");
+    (format!("ws://127.0.0.1:{ws_port}"), train)
+}
+
+/// Whose map is loading may be silent for long, so they can do nothing with the trains; and who
+/// drives can't get that long time by saying that it loads.
+#[tokio::test]
+async fn nothing_while_loading() {
+    let (url, train) = serve_train(Test::new());
+    let (mut loads, mut sees) = (Client::join(&url, 1).await, Client::join(&url, 2).await);
+    loads.state(1).await;
+    let aboard = Data::new().with("seq", 1).with("state", 1).with("x", 250.0).with("y", 3.0).with("z", 11.0).with("yaw", 0.0).with("speed", 0.0);
+    let aboard = aboard.with("trainId", 0).with("car", 0).with("segment", 0).with("distance", 0.0);
+    loads.send(msg::PLAYER_AVATAR, aboard.with("lx", 0.0).with("ly", 0.0).with("lz", 0.0).with("lyaw", 0.0), false).await;
+    let window = request(train, [WINDOW, 1, 0, 4, 2]);
+    loads.send(msg::PLAYER_USE, window.clone(), true).await;
+    assert_eq!(sees.uses(0.5).await, 0, "no window");
+    assert_eq!(loads.take_over(train).await.as_deref(), Some("your map is still loading"));
+
+    loads.state(0).await;
+    loads.send(msg::PLAYER_USE, window, true).await;
+    assert_eq!(sees.uses(0.5).await, 1, "loaded: a window");
+    assert_eq!(loads.take_over(train).await, None, "and the train");
+
+    // says that it loads, and is gone: the train is back after 10 s, not after two minutes
+    loads.state(1).await;
+    sees.read(0.5).await;
+    let gone = Instant::now();
+    let back = loop {
+        sees.send(msg::ACK, Data::new().with("seq", 1), false).await; // still there
+        let news = sees.read(0.5).await;
+        if news.iter().any(|(t, d)| *t == msg::TRAIN_CONTROL && d.int("trainId") == train as i64 && d.int("playerId") == 0) {
+            break gone.elapsed().as_secs_f64();
+        }
+        assert!(gone.elapsed().as_secs_f64() < 15.0, "still theirs");
+    };
+    assert!(back > 7.0, "after {back} s");
+}
+
+#[tokio::test]
+async fn requests_are_limited() {
+    let (url, train) = serve_train(Test::new());
     let (mut asks, mut sees) = (Client::join(&url, 1).await, Client::join(&url, 2).await);
     asks.uses(0.3).await;
 

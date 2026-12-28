@@ -24,7 +24,8 @@ end
 EventManager = { addModListener = function(t) end, addDelayedCall = function(owner, delay, fn) fn() end }
 Utils = { getMidnightTime = function(t) return t end }
 GameplayStatics = { getIsPaused = function() return false end, setIsPaused = function() end }
-MP_Net = { log = function(fmt, ...) end }
+clock = 0
+MP_Net = { log = function(fmt, ...) end, now = function() return clock end, getPendingCount = function() return 0 end }
 MP_Gate = { addListener = function() end }
 MP_Texts = { install = function() end }
 MP_Settings = { show = function() settingsShown = true end }
@@ -119,6 +120,43 @@ def main():
     check(ev("g_scenario.driversViewSettings") is None and ev("g_GUI.popups") == 0, "Escape closes them")
     ex('press("F1")')
     check(ev("g_GUI.activeScreen") == "sandbox", "after that the menu keys work again")
+
+    print("== when the server is told that the map has loaded")
+    ex('''g_GUI.activeScreen = nil
+      function join()          -- from the main menu, until the map loads
+        g_scenario, told = nil, {}
+        MP_Session.state = "joining"; MP_GameMode:updateNoPause(0)
+        MP_Session.state, MP_Session.server = "connected", { mapName = "Berlin" }
+        MP_World.clock = {}
+        MP_Session.setLoading = function(self, loading) self.loading = loading; table.insert(told, tostring(loading)) end
+        frames(0.1)
+      end
+      function frames(seconds, length)
+        for _ = 1, math.floor(seconds / (length or 0.05) + 0.5) do clock = clock + (length or 0.05); MP_GameMode:updateNoPause(length or 0.05) end
+      end
+      function said() return table.concat(told, " ") end
+      function SSB_FreePlayController:onScenarioStarted() end
+      function SSB_FreePlayController:spawnPlayerAtStation() end
+      MP_GameMode.installTakeover = MP_GameMode.installTakeover or function() end''')
+
+    def started():
+        ex("g_scenario.isLoading = false; g_scenario.hasGameStarted = false; g_scenario:onScenarioStarted()")
+
+    ex("join()")
+    check(ev("said()") == "true" and ev("g_scenario.isLoading") is True, "loading: said before it starts")
+    started()
+    ex("frames(50)")
+    check(ev("said()") == "true", "the scenario has started, the level is still streamed in: still loading")
+    ex("g_scenario.hasGameStarted = true; frames(0.05)")
+    check(ev("said()") == "true false", "the game runs: playing")
+    ex("frames(20)")
+    check(ev("said()") == "true false", "said once")
+    ex("join()")
+    started()
+    ex("frames(4)")
+    check(ev("said()") == "true", "another join: from the beginning")
+    ex("g_scenario.hasGameStarted = true; frames(0.05)")
+    check(ev("said()") == "true false", "and said again")
 
     print("== the station to start at")
     ex('''function start(mapName, stations)

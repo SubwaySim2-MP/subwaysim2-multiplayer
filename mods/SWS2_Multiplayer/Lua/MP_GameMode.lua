@@ -98,7 +98,6 @@ local function defineScenarioClass()
 
 	function Scenario:onScenarioStarted()
 		SSB_BaseScenario.onScenarioStarted(self);		-- BaseScenario: mod listeners, devices
-		MP_Session:setLoading(false);
 
 		MP_GameMode.applyWorld(self, true);
 		self.freePlay:onScenarioStarted();
@@ -847,6 +846,10 @@ function MP_GameMode:updateNoPause(dt)
 
 	local server = MP_Session.server;
 	if self.startedFor == server then
+		-- not in onScenarioStarted: the level around the player is streamed in only after that
+		if MP_Session.loading and MP_GameMode.isRunning() then
+			MP_Session:setLoading(false);
+		end;
 		return;
 	end;
 

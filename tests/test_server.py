@@ -367,11 +367,14 @@ def main():
               "world control blocked with a message")
         a.ex("g_scenario.environment = FakeEnvironment:new(); g_scenario.isLoading = false; g_scenario:onScenarioStarted()")
         check(a.ev("g_scenario.baseStarted") is True and a.ev("g_scenario.spawnedAt") == "Alex", "player spawned on foot at the first station")
-        check(H.wait(3, lambda: server.has("Anna is playing"), clients), "Anna playing: normal timeout again")
         check(abs(a.ev("g_scenario.environment.time - MP_World:getOSTime()")) < 2
               and a.ev("os.date('%Y-%m-%d', g_scenario.environment.time)") == "2026-12-16", "game clock set to the world clock")
         check(a.ev("g_scenario.environment.situation") is not None and a.ev("g_scenario.environment.duration") == float("inf"), "server weather set, no random changes")
-        a.ex("g_scenario.hasGameStarted = true; g_scenario.environment.time = g_scenario.environment.time - 100; g_scenario:update(1.5)")
+        H.run(clients, 2)
+        check(not server.has("Anna is playing"), "the level is still streamed in: Anna still counts as loading")
+        a.ex("g_scenario.hasGameStarted = true")
+        check(H.wait(3, lambda: server.has("Anna is playing"), clients), "Anna playing: normal timeout again")
+        a.ex("g_scenario.environment.time = g_scenario.environment.time - 100; g_scenario:update(1.5)")
         check(abs(a.ev("g_scenario.environment.time - MP_World:getOSTime()")) < 2, "clock drift corrected")
         a.ex("GameplayStatics.setIsPaused(true)")
         check(a.ev("GameplayStatics.getIsPaused()") is False, "pause menu doesn't pause the world")
@@ -385,6 +388,11 @@ def main():
               tfp = { msgs = {}, showMessage = function(fp, t) table.insert(fp.msgs, t) end }
               tcab = { currentUser = "player", setCurrentUser = function(c, u) c.currentUser = u end }''')
         granted = None
+        b.ex("MP_Takeover:request(next(MP_World.trains), tfp, tcab)")
+        check(H.run(clients, 3, lambda: "still loading" in (b.ev("tfp.msgs[1] or ''") or "")) and b.ev("MP_Takeover.granted") is None,
+              "Bert's map is still loading: no train for them")
+        b.ex("MP_Session:setLoading(false)")
+        check(H.wait(3, lambda: server.has("Bert is playing"), clients), "Bert playing")
         for _ in range(5):
             tid = b.ev("(function() for id, t in pairs(MP_World.trains) do "
                        "if t.doors == 'open' and not t.hidden then return id end end end)()")
@@ -620,7 +628,7 @@ def main():
         check(not server.has("Olga joined"), "Olga never joined")
 
         # the next checks don't run Anna's game: back to loading, so the server keeps her
-        a.ex("MP_Session:setLoading(true)")
+        a.ex("g_scenario.hasGameStarted = false; MP_Session:setLoading(true)")
         check(H.wait(3, lambda: server.count("Anna is loading the map") == 2, [a]), "Anna loading again")
         launcher_checks(server, a)
         password_checks()
