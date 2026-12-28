@@ -23,7 +23,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::dates;
-use crate::json::{arr, as_f64, as_i64, as_str, obj_get, truthy};
+use crate::json::{arr, as_f64, as_i64, as_str, entries, ints, obj_get, read_file, truthy};
 use crate::mapdata::MapData;
 
 use timetable::value_text;
@@ -45,6 +45,16 @@ pub struct Composition {
     pub vmax: Option<f64>,
     /// s from the closing warning until all doors are closed
     pub door_time: f64,
+}
+
+impl Composition {
+    fn parse(v: &Value) -> Composition {
+        Composition {
+            length: as_f64(obj_get(v, "length")),
+            vmax: as_f64(obj_get(v, "vmax")),
+            door_time: door_time(arr(obj_get(v, "vehicles")).iter().filter_map(|v| v.as_str())),
+        }
+    }
 }
 
 /// Seconds the game's AI needs to close the doors: the warning (TrainAIController.
@@ -152,12 +162,105 @@ pub struct GameData {
     pub warnings: usize,
 }
 
+/// Each stop also gets the station its track belongs to, where that is another one.
+fn parse_timetables(v: &Value) -> HashMap<i64, Arc<Timetable>> {
+    let track_station = |(name, station): (&'_ String, &Value)| {
+        let tracks = obj_get(station, "detectorStation").and_then(|d| as_str(obj_get(d, "$station")))?;
+        Some((name.clone(), tracks.to_string()))
+    };
+    let track_stations: HashMap<String, String> = entries(obj_get(v, "stations")).filter_map(track_station).collect();
+    let stop_lists = obj_get(v, "stopLists").and_then(|s| s.as_object());
+    let mut timetables = HashMap::new();
+    for (k, t) in entries(obj_get(v, "timetables")) {
+        let Ok(id) = k.parse::<i64>() else { continue };
+        let mut timetable = Timetable::parse(id, t, stop_lists);
+        for stop in &mut timetable.stops {
+            if let Some(tracks) = track_stations.get(&stop.station) {
+                stop.track_station.clone_from(tracks);
+            }
+        }
+        timetables.insert(id, Arc::new(timetable));
+    }
+    timetables
+}
+
+/// The timetables of a plan, in order, without unknown ones.
+fn known_ids(list: Option<&Value>, timetables: &HashMap<i64, Arc<Timetable>>) -> Vec<i64> {
+    ints(list).into_iter().filter(|i| timetables.contains_key(i)).collect()
+}
+
+/// Which timetables run on which day (the fields of `GameData`).
+#[derive(Default)]
+struct Calendar {
+    day_plans: HashMap<i64, Vec<i64>>,
+    first: i64,
+    days: Vec<u32>,
+    dated_plans: HashMap<u32, Vec<i64>>,
+}
+
+impl Calendar {
+    fn parse(v: &Value, timetables: &HashMap<i64, Arc<Timetable>>) -> Result<Calendar, String> {
+        let mut out = Calendar::default();
+        for (k, list) in entries(obj_get(v, "dayPlans")) {
+            if let Ok(day) = k.parse::<i64>() {
+                out.day_plans.insert(day, known_ids(Some(list), timetables));
+            }
+        }
+        if let Some(cal) = obj_get(v, "calendar").filter(|c| c.is_object()) {
+            out.first = as_str(obj_get(cal, "first"))
+                .and_then(dates::parse_iso)
+                .ok_or_else(|| "game data: calendar without a valid first date".to_string())?;
+            out.days = arr(obj_get(cal, "days")).iter().map(|k| as_i64(Some(k)).unwrap_or(0).max(0) as u32).collect();
+            for (k, list) in entries(obj_get(cal, "plans")) {
+                if let Ok(n) = k.parse::<u32>() {
+                    out.dated_plans.insert(n, known_ids(Some(list), timetables));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What the map's interlockings say, in the order of their names (the fields of `GameData`).
+#[derive(Default)]
+struct Interlockings {
+    count: usize,
+    routes: Vec<(String, Value)>,
+    upgrades: HashSet<String>,
+    types: HashMap<String, usize>,
+    direction_blocks: Vec<Vec<String>>,
+    detours: Vec<Detour>,
+}
+
+impl Interlockings {
+    fn parse(v: &Value) -> Interlockings {
+        let mut out = Interlockings::default();
+        let mut all: Vec<(&String, &Value)> = entries(obj_get(v, "interlockings")).collect();
+        all.sort_by_key(|x| x.0);
+        out.count = all.len();
+        for (name, interlocking) in all {
+            if truthy(obj_get(interlocking, "aspectUpgrade")) {
+                out.upgrades.insert(name.clone());
+            }
+            for block in arr(obj_get(interlocking, "directionBlocks")) {
+                let markers: Vec<String> = arr(obj_get(block, "markers")).iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                if !markers.is_empty() {
+                    out.direction_blocks.push(markers);
+                }
+            }
+            out.detours.extend(arr(obj_get(interlocking, "detours")).iter().filter_map(Detour::parse));
+            if let Some(kind) = as_f64(obj_get(interlocking, "interlockingType")) {
+                out.types.insert(name.clone(), kind as usize);
+            }
+            out.routes.extend(arr(obj_get(interlocking, "routes")).iter().map(|route| (name.clone(), route.clone())));
+        }
+        out
+    }
+}
+
 impl GameData {
     pub fn load(path: &Path) -> Result<GameData, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let text = text.trim_start_matches('\u{feff}');
-        let v: Value = serde_json::from_str(text).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::from_value(&v, path.display().to_string())
+        Self::from_value(&read_file(path)?, path.display().to_string())
     }
 
     pub fn from_value(v: &Value, source: String) -> Result<GameData, String> {
@@ -169,135 +272,41 @@ impl GameData {
         if version != Some(FORMAT_VERSION) {
             return Err(format!("unsupported game data version {version:?} (expected {FORMAT_VERSION})"));
         }
-        let stop_lists = obj_get(v, "stopLists").and_then(|s| s.as_object());
-        let mut track_stations: HashMap<&str, &str> = HashMap::new();
-        for (name, station) in obj_get(v, "stations").and_then(|s| s.as_object()).into_iter().flatten() {
-            if let Some(tracks) = obj_get(station, "detectorStation").and_then(|d| as_str(obj_get(d, "$station"))) {
-                track_stations.insert(name, tracks);
-            }
-        }
-        let mut timetables = HashMap::new();
-        if let Some(m) = obj_get(v, "timetables").and_then(|t| t.as_object()) {
-            for (k, t) in m {
-                if let Ok(id) = k.parse::<i64>() {
-                    let mut timetable = Timetable::parse(id, t, stop_lists);
-                    for stop in &mut timetable.stops {
-                        if let Some(tracks) = track_stations.get(stop.station.as_str()) {
-                            stop.track_station = tracks.to_string();
-                        }
-                    }
-                    timetables.insert(id, Arc::new(timetable));
-                }
-            }
-        }
-        let ids = |val: Option<&Value>| -> Vec<i64> {
-            arr(val).iter().filter_map(|i| as_i64(Some(i))).filter(|i| timetables.contains_key(i)).collect()
-        };
-        let schedule = ids(obj_get(v, "schedule"));
-        let mut day_plans = HashMap::new();
-        if let Some(m) = obj_get(v, "dayPlans").and_then(|t| t.as_object()) {
-            for (k, list) in m {
-                if let Ok(day) = k.parse::<i64>() {
-                    day_plans.insert(day, ids(Some(list)));
-                }
-            }
-        }
-        let mut calendar_first = 0;
-        let mut calendar = Vec::new();
-        let mut dated_plans = HashMap::new();
-        if let Some(cal) = obj_get(v, "calendar").filter(|c| c.is_object()) {
-            calendar_first = as_str(obj_get(cal, "first"))
-                .and_then(dates::parse_iso)
-                .ok_or_else(|| "game data: calendar without a valid first date".to_string())?;
-            calendar = arr(obj_get(cal, "days")).iter().map(|k| as_i64(Some(k)).unwrap_or(0).max(0) as u32).collect();
-            if let Some(m) = obj_get(cal, "plans").and_then(|t| t.as_object()) {
-                for (k, list) in m {
-                    if let Ok(n) = k.parse::<u32>() {
-                        dated_plans.insert(n, ids(Some(list)));
-                    }
-                }
-            }
-        }
-        let compositions = obj_get(v, "compositions")
-            .and_then(|c| c.as_object())
-            .map(|m| {
-                m.iter()
-                    .map(|(k, c)| {
-                        let door_time = door_time(arr(obj_get(c, "vehicles")).iter().filter_map(|v| v.as_str()));
-                        (k.clone(), Composition { length: as_f64(obj_get(c, "length")), vmax: as_f64(obj_get(c, "vmax")), door_time })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let composition_draws = obj_get(v, "compositionDraws")
-            .and_then(|c| c.as_object())
-            .map(|m| m.iter().map(|(k, d)| (k.clone(), Draw::parse_list(Some(d)))).collect());
-        let mut interlocking_routes = Vec::new();
-        let mut interlocking_count = 0;
-        let mut interlocking_upgrades = HashSet::new();
-        let mut interlocking_types = HashMap::new();
-        let mut direction_blocks = Vec::new();
-        let mut detours = Vec::new();
-        if let Some(m) = obj_get(v, "interlockings").and_then(|t| t.as_object()) {
-            let mut names: Vec<&String> = m.keys().collect();
-            names.sort();
-            interlocking_count = names.len();
-            for name in names {
-                if truthy(obj_get(&m[name], "aspectUpgrade")) {
-                    interlocking_upgrades.insert(name.clone());
-                }
-                for block in arr(obj_get(&m[name], "directionBlocks")) {
-                    let markers: Vec<String> = arr(obj_get(block, "markers")).iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
-                    if !markers.is_empty() {
-                        direction_blocks.push(markers);
-                    }
-                }
-                detours.extend(arr(obj_get(&m[name], "detours")).iter().filter_map(Detour::parse));
-                if let Some(kind) = as_f64(obj_get(&m[name], "interlockingType")) {
-                    interlocking_types.insert(name.clone(), kind as usize);
-                }
-                for route in arr(obj_get(&m[name], "routes")) {
-                    interlocking_routes.push((name.clone(), route.clone()));
-                }
-            }
-        }
+        let timetables = parse_timetables(v);
+        let calendar = Calendar::parse(v, &timetables)?;
+        let interlockings = Interlockings::parse(v);
         // the game reads it only where the map has no interlocking (ControlCenter.setupInterlocking)
         let max_blocks_ahead = obj_get(v, "map")
             .and_then(|m| obj_get(m, "simpleInterlockingConfig"))
-            .filter(|c| c.is_object() && interlocking_count == 0)
+            .filter(|c| c.is_object() && interlockings.count == 0)
             .map(|c| as_i64(obj_get(c, "maxBlocksAhead")).unwrap_or(DEFAULT_MAX_BLOCKS_AHEAD).max(0) as usize);
         let map_plugin = obj_get(v, "mapPlugin").and_then(|p| {
             Some((as_str(obj_get(p, "kind"))?.to_string(), as_str(obj_get(p, "name"))?.to_string()))
         });
-        let full_names = obj_get(v, "stations")
-            .and_then(|s| s.as_object())
-            .map(|m| m.iter().filter_map(|(k, s)| Some((k.clone(), as_str(obj_get(s, "nameFull"))?.to_string()))).collect())
-            .unwrap_or_default();
         Ok(GameData {
             source,
             unknown_settings: crate::settings::unknown_settings(v),
-            full_names,
+            full_names: entries(obj_get(v, "stations")).filter_map(|(k, s)| Some((k.clone(), as_str(obj_get(s, "nameFull"))?.to_string()))).collect(),
             map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
             imported_at: obj_get(v, "importedAt").map(value_text).unwrap_or_default(),
-            station_names: obj_get(v, "stations")
-                .and_then(|s| s.as_object())
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default(),
+            station_names: entries(obj_get(v, "stations")).map(|(k, _)| k.clone()).collect(),
+            schedule: known_ids(obj_get(v, "schedule"), &timetables),
             timetables,
-            schedule,
-            day_plans,
-            calendar_first,
-            calendar,
-            dated_plans,
-            compositions,
-            composition_draws,
+            day_plans: calendar.day_plans,
+            calendar_first: calendar.first,
+            calendar: calendar.days,
+            dated_plans: calendar.dated_plans,
+            compositions: entries(obj_get(v, "compositions")).map(|(k, c)| (k.clone(), Composition::parse(c))).collect(),
+            composition_draws: obj_get(v, "compositionDraws")
+                .filter(|c| c.is_object())
+                .map(|c| entries(Some(c)).map(|(k, d)| (k.clone(), Draw::parse_list(Some(d)))).collect()),
             interlocking_system: obj_get(v, "interlockingSystem").cloned().unwrap_or(Value::Null),
-            interlocking_routes,
-            interlocking_upgrades,
-            interlocking_types,
-            direction_blocks,
-            detours,
-            interlocking_count,
+            interlocking_routes: interlockings.routes,
+            interlocking_upgrades: interlockings.upgrades,
+            interlocking_types: interlockings.types,
+            direction_blocks: interlockings.direction_blocks,
+            detours: interlockings.detours,
+            interlocking_count: interlockings.count,
             max_blocks_ahead,
             map_plugin,
             warnings: arr(obj_get(v, "warnings")).len(),

@@ -7,9 +7,9 @@ use rand::rngs::StdRng;
 
 use super::cars::CarDraw;
 use super::motion::LimitChange;
-use super::{round_half_even, PLAYER_BACK};
+use super::PLAYER_BACK;
 use crate::gamedata::{Stop, Timetable};
-use crate::mapdata::SegId;
+use crate::mapdata::{round_half_even, SegId};
 use crate::world::crossings::Lock;
 use crate::world::routing::{Piece, Pos};
 use crate::world::signalspeed::Choice;

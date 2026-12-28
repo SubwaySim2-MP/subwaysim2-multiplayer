@@ -107,14 +107,6 @@ pub const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game h
 pub const STRAY_TIME: f64 = 60.0; // s (real time) after it to come back, then the server takes the train back (wrong_way_take_back)
 const PAST_EXIT: &str = "stands past its exit signal"; // why a train gets no way out
 
-fn round_half_even(x: f64) -> f64 {
-    if (x - x.trunc()).abs() == 0.5 {
-        2.0 * (x / 2.0).round()
-    } else {
-        x.round()
-    }
-}
-
 /// Removal reasons (TRAIN_REMOVE)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveReason {

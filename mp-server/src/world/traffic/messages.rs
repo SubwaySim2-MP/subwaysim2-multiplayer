@@ -3,7 +3,8 @@
 use mp_proto::{msg, Data};
 
 use super::train::{Doors, RouteEntry, StopKey, Train};
-use super::{round_half_even, Traffic};
+use super::Traffic;
+use crate::mapdata::round_half_even;
 
 impl Traffic {
     pub(super) fn emit(&mut self, t: u8, data: Data) {

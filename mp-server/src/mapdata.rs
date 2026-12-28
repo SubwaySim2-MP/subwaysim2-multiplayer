@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::json::{arr, as_f64, as_i64, as_str, obj_get, truthy};
+use crate::json::{arr, as_f64, as_i64, as_str, entries, ints, obj_get, read_file, truthy};
 
 pub const FORMAT: &str = "SWS2_Multiplayer.map";
 /// The format id before the mod was renamed (2026-12-19); such exports still load.
@@ -84,6 +84,30 @@ pub struct Segment {
 }
 
 impl Segment {
+    fn parse(v: &Value) -> Option<Segment> {
+        let points = arr(obj_get(v, "points"));
+        Some(Segment {
+            id: as_i64(obj_get(v, "id"))?,
+            length: as_f64(obj_get(v, "length")).unwrap_or(0.0),
+            reverse: as_i64(obj_get(v, "reverse")),
+            next: ints(obj_get(v, "next")),
+            channels: entries(obj_get(v, "channels")).map(|(k, c)| (k.clone(), Channel::parse(c))).collect(),
+            points: points
+                .iter()
+                .filter_map(|p| {
+                    let p = p.as_array()?;
+                    Some([as_f64(p.first())?, as_f64(p.get(1))?])
+                })
+                .collect(),
+            heights: points.iter().filter_map(|p| as_f64(p.as_array()?.get(2))).collect(),
+            cp: match arr(obj_get(v, "cp")) {
+                [a, b] => as_i64(Some(a)).zip(as_i64(Some(b))).filter(|&(a, b)| a != 0 && b != 0),
+                _ => None,
+            },
+            crossing: obj_get(v, "crossing").map(|c| ints(Some(c))),
+        })
+    }
+
     /// CCT_OperationMode: 1 with routes, 2 without; nothing or 0 counts as 1.
     pub fn operation_mode(&self, distance: f64) -> Option<f64> {
         self.channels.get("OperationMode").and_then(|c| c.at(distance))
@@ -131,6 +155,19 @@ pub struct RouteSpeeds {
 fn parse_shown(v: Option<&Value>) -> Option<Shown> {
     let a = v?.as_array()?;
     Some((as_str(a.first()).unwrap_or("").to_string(), as_f64(a.get(1))))
+}
+
+impl Route {
+    fn parse(v: &Value) -> Route {
+        Route {
+            target: as_str(obj_get(v, "target")).map(str::to_string),
+            segments: ints(obj_get(v, "segments")),
+            priority: as_f64(obj_get(v, "priority")).unwrap_or(0.0),
+            shunting: obj_get(v, "shunting").and_then(|b| b.as_bool()).unwrap_or(false),
+            target_distance: as_f64(obj_get(v, "targetDistance")),
+            on_sight: parse_shown(obj_get(v, "onSight")),
+        }
+    }
 }
 
 impl RouteSpeeds {
@@ -201,6 +238,34 @@ pub struct Signal {
 }
 
 impl Signal {
+    fn parse(v: &Value) -> Option<Signal> {
+        let aspects = obj_get(v, "aspects");
+        Some(Signal {
+            id: as_str(obj_get(v, "id"))?.to_string(),
+            name: as_str(obj_get(v, "name")).map(str::to_string),
+            cls: as_str(obj_get(v, "class")).map(str::to_string),
+            segment: as_i64(obj_get(v, "segment")),
+            distance: as_f64(obj_get(v, "distance")).unwrap_or(0.0),
+            speed_limit: as_f64(obj_get(v, "speedLimit")),
+            routes: arr(obj_get(v, "routes")).iter().map(Route::parse).collect(),
+            signal_speed_limit: as_f64(obj_get(v, "signalSpeedLimit")),
+            shunting_only: truthy(obj_get(v, "shuntingOnly")),
+            shunting_sign: truthy(obj_get(v, "forShunting")),
+            aspects: aspects.filter(|a| a.is_object()).map(|a| entries(Some(a)).map(|(k, a)| (k.clone(), as_f64(obj_get(a, "speed")))).collect()),
+            aspect_types: entries(aspects).filter_map(|(k, a)| Some((k.clone(), as_i64(obj_get(a, "type"))?))).collect(),
+            aspects_ai: entries(aspects).filter_map(|(k, a)| Some((k.clone(), as_f64(obj_get(a, "speedAI"))?))).collect(),
+            auto_block: truthy(obj_get(v, "autoBlock")),
+            // only main signals have it (MainSignal.getIsAutoBlockEnabled)
+            main: obj_get(v, "autoBlock").is_some(),
+            terminates_route: truthy(obj_get(v, "terminatesRoute")),
+            route_speeds: obj_get(v, "routeSpeeds").and_then(RouteSpeeds::parse),
+            limit_type: as_i64(obj_get(v, "limitType")),
+            immediate_limit: truthy(obj_get(v, "limitImmediate")),
+            supersedes_limits: truthy(obj_get(v, "limitSupersedes")),
+            routing_priority: if truthy(obj_get(v, "routingClosed")) { f64::INFINITY } else { as_f64(obj_get(v, "routingPriority")).unwrap_or(0.0) },
+        })
+    }
+
     /// A speed limit sign (SpeedLimitSignal of type Sign or TempSign), any class.
     pub fn is_speed_sign(&self) -> bool {
         if !self.routes.is_empty() || !matches!(self.speed_limit, Some(v) if v != 0.0) {
@@ -264,16 +329,53 @@ pub struct Platform {
     pub stop_points: Vec<Option<Vec<StopRange>>>,
 }
 
-fn round_half_even(x: f64) -> f64 {
-    let r = x.round();
+/// Rounded to a whole number, a half to the even one.
+pub fn round_half_even(x: f64) -> f64 {
     if (x - x.trunc()).abs() == 0.5 {
         2.0 * (x / 2.0).round()
     } else {
-        r
+        x.round()
     }
 }
 
 impl Platform {
+    fn parse(v: &Value) -> Platform {
+        Platform {
+            number: match obj_get(v, "number") {
+                Some(Value::String(n)) => n.clone(),
+                Some(n) => n.to_string(),
+                None => String::new(),
+            },
+            segments: ints(obj_get(v, "segments")),
+            range: as_f64(obj_get(v, "sourceDistance")).zip(as_f64(obj_get(v, "targetDistance"))),
+            aim_segments: arr(obj_get(v, "aimSegments")).iter().map(|n| as_i64(Some(n))).collect(),
+            aim_distances: arr(obj_get(v, "aimDistances")).iter().map(|n| as_f64(Some(n))).collect(),
+            stop_points: arr(obj_get(v, "stopPoints"))
+                .iter()
+                .map(|dir| {
+                    let ranges: Vec<StopRange> = dir
+                        .as_array()?
+                        .iter()
+                        .filter_map(|r| {
+                            let a = r.as_array()?;
+                            Some((
+                                as_f64(a.first())?,
+                                as_f64(a.get(1))?,
+                                as_i64(a.get(2))?,
+                                as_f64(a.get(3))?,
+                            ))
+                        })
+                        .collect();
+                    if ranges.is_empty() {
+                        None
+                    } else {
+                        Some(ranges)
+                    }
+                })
+                .collect(),
+        }
+    }
+
     /// (segment, distance) where a train of `length` metres stops for direction 1 or 2, as
     /// the game picks it (stop boards, the map's aim offset); the aim point without stop
     /// point data or length. None if the platform has no aim point that way.
@@ -308,6 +410,14 @@ pub struct Station {
 }
 
 impl Station {
+    fn parse(v: &Value) -> Option<Station> {
+        Some(Station {
+            name_short: as_str(obj_get(v, "nameShort"))?.to_string(),
+            name_full: as_str(obj_get(v, "nameFull")).map(str::to_string),
+            platforms: arr(obj_get(v, "platforms")).iter().map(Platform::parse).collect(),
+        })
+    }
+
     pub fn platform(&self, number: &str) -> Option<&Platform> {
         self.platforms.iter().find(|p| p.number == number)
     }
@@ -342,12 +452,35 @@ fn parse_switch_states(states: Option<&Value>, segments: &HashMap<SegId, Segment
         .collect()
 }
 
+/// Exports before 2026-12-27 don't say which signals are for shunting: only shunting routes lead there.
+fn mark_shunting_signs(signals: &mut [Signal], index: &HashMap<String, usize>) {
+    let targets = |shunting: bool| -> HashSet<usize> {
+        let routes = signals.iter().flat_map(|s| &s.routes).filter(|r| r.shunting == shunting);
+        routes.filter_map(|r| index.get(r.target.as_ref()?).copied()).collect()
+    };
+    let (shunting, normal) = (targets(true), targets(false));
+    for i in shunting.difference(&normal) {
+        signals[*i].shunting_sign |= signals[*i].main;
+    }
+}
+
+/// The signals of each segment, in the order a train passes them.
+fn signals_by_segment(signals: &[Signal]) -> HashMap<SegId, Vec<usize>> {
+    let mut out: HashMap<SegId, Vec<usize>> = HashMap::new();
+    for (i, s) in signals.iter().enumerate() {
+        if let Some(seg) = s.segment {
+            out.entry(seg).or_default().push(i);
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| signals[*a].distance.total_cmp(&signals[*b].distance));
+    }
+    out
+}
+
 impl MapData {
     pub fn load(path: &Path) -> Result<MapData, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let text = text.trim_start_matches('\u{feff}');
-        let v: Value = serde_json::from_str(text).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::from_value(&v, path.display().to_string())
+        Self::from_value(&read_file(path)?, path.display().to_string())
     }
 
     pub fn from_value(v: &Value, source: String) -> Result<MapData, String> {
@@ -359,165 +492,21 @@ impl MapData {
         if version != Some(FORMAT_VERSION) {
             return Err(format!("unsupported map format version {version:?} (expected {FORMAT_VERSION})"));
         }
-        let mut segments = HashMap::new();
-        for s in arr(obj_get(v, "segments")) {
-            let Some(id) = as_i64(obj_get(s, "id")) else { continue };
-            let channels = obj_get(s, "channels")
-                .and_then(|c| c.as_object())
-                .map(|m| m.iter().map(|(k, c)| (k.clone(), Channel::parse(c))).collect())
-                .unwrap_or_default();
-            segments.insert(
-                id,
-                Segment {
-                    id,
-                    length: as_f64(obj_get(s, "length")).unwrap_or(0.0),
-                    reverse: as_i64(obj_get(s, "reverse")),
-                    next: arr(obj_get(s, "next")).iter().filter_map(|n| as_i64(Some(n))).collect(),
-                    channels,
-                    points: arr(obj_get(s, "points"))
-                        .iter()
-                        .filter_map(|p| {
-                            let p = p.as_array()?;
-                            Some([as_f64(p.first())?, as_f64(p.get(1))?])
-                        })
-                        .collect(),
-                    heights: arr(obj_get(s, "points")).iter().filter_map(|p| as_f64(p.as_array()?.get(2))).collect(),
-                    cp: match arr(obj_get(s, "cp")) {
-                        [a, b] => as_i64(Some(a)).zip(as_i64(Some(b))).filter(|&(a, b)| a != 0 && b != 0),
-                        _ => None,
-                    },
-                    crossing: obj_get(s, "crossing").map(|c| arr(Some(c)).iter().filter_map(|n| as_i64(Some(n))).collect()),
-                },
-            );
-        }
-        let mut signals = Vec::new();
-        for s in arr(obj_get(v, "signals")) {
-            let Some(id) = as_str(obj_get(s, "id")) else { continue };
-            let routes = arr(obj_get(s, "routes"))
-                .iter()
-                .map(|r| Route {
-                    target: as_str(obj_get(r, "target")).map(str::to_string),
-                    segments: arr(obj_get(r, "segments")).iter().filter_map(|n| as_i64(Some(n))).collect(),
-                    priority: as_f64(obj_get(r, "priority")).unwrap_or(0.0),
-                    shunting: obj_get(r, "shunting").and_then(|b| b.as_bool()).unwrap_or(false),
-                    target_distance: as_f64(obj_get(r, "targetDistance")),
-                    on_sight: parse_shown(obj_get(r, "onSight")),
-                })
-                .collect();
-            let aspects = obj_get(s, "aspects").and_then(|a| a.as_object()).map(|m| {
-                m.iter().map(|(k, a)| (k.clone(), as_f64(obj_get(a, "speed")))).collect::<Vec<_>>()
-            });
-            let aspect_types = obj_get(s, "aspects")
-                .and_then(|a| a.as_object())
-                .map(|m| m.iter().filter_map(|(k, a)| Some((k.clone(), as_i64(obj_get(a, "type"))?))).collect())
-                .unwrap_or_default();
-            let aspects_ai = obj_get(s, "aspects")
-                .and_then(|a| a.as_object())
-                .map(|m| m.iter().filter_map(|(k, a)| Some((k.clone(), as_f64(obj_get(a, "speedAI"))?))).collect())
-                .unwrap_or_default();
-            signals.push(Signal {
-                aspects_ai,
-                routing_priority: if truthy(obj_get(s, "routingClosed")) { f64::INFINITY } else { as_f64(obj_get(s, "routingPriority")).unwrap_or(0.0) },
-                id: id.to_string(),
-                name: as_str(obj_get(s, "name")).map(str::to_string),
-                cls: as_str(obj_get(s, "class")).map(str::to_string),
-                segment: as_i64(obj_get(s, "segment")),
-                distance: as_f64(obj_get(s, "distance")).unwrap_or(0.0),
-                speed_limit: as_f64(obj_get(s, "speedLimit")),
-                routes,
-                signal_speed_limit: as_f64(obj_get(s, "signalSpeedLimit")),
-                shunting_only: truthy(obj_get(s, "shuntingOnly")),
-                shunting_sign: truthy(obj_get(s, "forShunting")),
-                aspects,
-                aspect_types,
-                auto_block: truthy(obj_get(s, "autoBlock")),
-                // only main signals have it (MainSignal.getIsAutoBlockEnabled)
-                main: obj_get(s, "autoBlock").is_some(),
-                terminates_route: truthy(obj_get(s, "terminatesRoute")),
-                route_speeds: obj_get(s, "routeSpeeds").and_then(RouteSpeeds::parse),
-                limit_type: as_i64(obj_get(s, "limitType")),
-                immediate_limit: truthy(obj_get(s, "limitImmediate")),
-                supersedes_limits: truthy(obj_get(s, "limitSupersedes")),
-            });
-        }
-        let signal_index: HashMap<String, usize> = signals.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
-        // exports before 2026-12-27 don't say which signals are for shunting: only shunting routes lead there
-        let targets = |shunting: bool| -> HashSet<usize> {
-            let routes = signals.iter().flat_map(|s| &s.routes).filter(|r| r.shunting == shunting);
-            routes.filter_map(|r| signal_index.get(r.target.as_ref()?).copied()).collect()
-        };
-        let (shunting, normal) = (targets(true), targets(false));
-        for i in shunting.difference(&normal) {
-            signals[*i].shunting_sign |= signals[*i].main;
-        }
-        let mut stations = HashMap::new();
-        for s in arr(obj_get(v, "stations")) {
-            let Some(name) = as_str(obj_get(s, "nameShort")) else { continue };
-            let platforms = arr(obj_get(s, "platforms"))
-                .iter()
-                .map(|p| Platform {
-                    number: match obj_get(p, "number") {
-                        Some(Value::String(n)) => n.clone(),
-                        Some(n) => n.to_string(),
-                        None => String::new(),
-                    },
-                    segments: arr(obj_get(p, "segments")).iter().filter_map(|n| as_i64(Some(n))).collect(),
-                    range: as_f64(obj_get(p, "sourceDistance")).zip(as_f64(obj_get(p, "targetDistance"))),
-                    aim_segments: arr(obj_get(p, "aimSegments")).iter().map(|n| as_i64(Some(n))).collect(),
-                    aim_distances: arr(obj_get(p, "aimDistances")).iter().map(|n| as_f64(Some(n))).collect(),
-                    stop_points: arr(obj_get(p, "stopPoints"))
-                        .iter()
-                        .map(|dir| {
-                            let ranges: Vec<StopRange> = dir
-                                .as_array()?
-                                .iter()
-                                .filter_map(|r| {
-                                    let a = r.as_array()?;
-                                    Some((
-                                        as_f64(a.first())?,
-                                        as_f64(a.get(1))?,
-                                        as_i64(a.get(2))?,
-                                        as_f64(a.get(3))?,
-                                    ))
-                                })
-                                .collect();
-                            if ranges.is_empty() {
-                                None
-                            } else {
-                                Some(ranges)
-                            }
-                        })
-                        .collect(),
-                })
-                .collect();
-            stations.insert(
-                name.to_string(),
-                Station {
-                    name_short: name.to_string(),
-                    name_full: as_str(obj_get(s, "nameFull")).map(str::to_string),
-                    platforms,
-                },
-            );
-        }
-        let mut signals_by_segment: HashMap<SegId, Vec<usize>> = HashMap::new();
-        for (i, s) in signals.iter().enumerate() {
-            if let Some(seg) = s.segment {
-                signals_by_segment.entry(seg).or_default().push(i);
-            }
-        }
-        for list in signals_by_segment.values_mut() {
-            list.sort_by(|a, b| signals[*a].distance.total_cmp(&signals[*b].distance));
-        }
+        let segments = arr(obj_get(v, "segments")).iter().filter_map(Segment::parse).map(|s| (s.id, s)).collect();
+        let mut signals: Vec<Signal> = arr(obj_get(v, "signals")).iter().filter_map(Signal::parse).collect();
+        let signal_index = signals.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        mark_shunting_signs(&mut signals, &signal_index);
+        let stations = arr(obj_get(v, "stations")).iter().filter_map(Station::parse).map(|s| (s.name_short.clone(), s)).collect();
         Ok(MapData {
             source,
             map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
             export_errors: as_i64(obj_get(v, "errors")).unwrap_or(0),
             switch_states: parse_switch_states(obj_get(v, "switchStates"), &segments),
             segments,
+            signals_by_segment: signals_by_segment(&signals),
             signals,
             signal_index,
             stations,
-            signals_by_segment,
         })
     }
 

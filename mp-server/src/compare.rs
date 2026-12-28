@@ -314,124 +314,273 @@ fn list<T: std::fmt::Display>(values: impl IntoIterator<Item = T>) -> String {
     texts.into_iter().collect::<Vec<_>>().join(" or ")
 }
 
+/// A trip of the first recording that others have too.
+struct Shared<'a> {
+    id: &'a String,
+    trip: &'a Trip,
+    same: Vec<&'a Trip>,
+}
+
+/// A stop of such a trip, with the others' stands there.
+struct SharedStand<'a> {
+    id: &'a String,
+    trip: &'a Trip,
+    stop: usize,
+    stand: &'a Stand,
+    others: Vec<&'a Stand>,
+}
+
+impl SharedStand<'_> {
+    fn on_the_same_platform(&self) -> impl Iterator<Item = &Stand> {
+        self.others.iter().copied().filter(|o| o.platform == self.stand.platform)
+    }
+}
+
+/// A way from stop to stop that others drove over the same platforms.
+struct SharedWay<'a> {
+    id: &'a String,
+    trip: &'a Trip,
+    way: Way<'a>,
+    /// "platform -> platform"
+    name: String,
+    others: Vec<(&'a Trip, Way<'a>)>,
+}
+
+/// A signal passed on such a way, with those of the others that passed it there too.
+struct SharedPass<'a> {
+    id: &'a String,
+    trip: &'a Trip,
+    passed: &'a Passed,
+    there: Vec<(&'a Trip, &'a Passed)>,
+}
+
+/// One recording against others: a method per section of the report.
+struct Comparison<'a> {
+    game: Run,
+    runs: Vec<Run>,
+    by_length: ByLength,
+    depot_stops: &'a HashSet<(String, usize)>,
+    map: Option<&'a MapData>,
+}
+
 /// `one` against `others`. `depot_stops`: stops at parking tracks every game gives out anew.
 pub fn compare(one: &Recording, others: &[Recording], depot_stops: &HashSet<(String, usize)>, map: Option<&MapData>) -> Report {
-    let game = Run::new(one);
     let runs: Vec<Run> = others.iter().map(Run::new).collect();
-    let signal_name = |id: &str| -> String {
-        let signal = map.and_then(|m| m.signals.iter().find(|s| s.id == id));
-        signal.and_then(|s| s.name.clone()).filter(|n| !n.is_empty() && n != "Signal").unwrap_or_else(|| id.to_string())
-    };
-    let by_length = ByLength::new(&runs);
-    let mut report = Report::default();
-    let in_runs = |id: &str| -> Vec<&Trip> { runs.iter().filter_map(|r| r.trips.get(id)).filter(|t| !t.player).collect() };
+    let c = Comparison { game: Run::new(one), by_length: ByLength::new(&runs), runs, depot_stops, map };
+    let shared = c.shared();
+    let stands = c.stands(&shared);
+    let ways = c.ways(&shared);
+    let passes = c.passes(&ways);
 
-    // -- trips -------------------------------------------------------------------------------
-    let mut trips = Section::new("Trips that run");
-    let mut knock_on = 0;
-    for (id, trip) in game.trips.iter().filter(|(_, t)| !t.player && game.is_inside(t)) {
-        trips.compared += 1;
-        if in_runs(id).is_empty() {
-            if trip.before.as_ref().is_some_and(|b| in_runs(b).is_empty()) {
+    let (trips, knock_on) = c.trips();
+    let [driving, driving_far] = c.driving(&ways);
+    let [aspects, speeds_shown] = c.aspects(&passes);
+    let sections = vec![
+        trips,
+        c.chains(&shared),
+        c.lengths(&shared),
+        c.appears(&shared),
+        c.platforms(&stands),
+        c.places(&stands),
+        c.standing(&stands),
+        driving,
+        driving_far,
+        c.way_signals(&ways),
+        aspects,
+        speeds_shown,
+        c.clearing(&passes),
+        c.limits(&shared),
+        c.speeds(&shared),
+    ];
+
+    let mut notes = Vec::new();
+    if knock_on > 0 {
+        notes.push(format!("{knock_on} more trips differ because their trains' trips before do"));
+    }
+    let players = c.game.trips.values().filter(|t| t.player).count();
+    if players > 0 {
+        notes.push(format!("{players} trips left out: a player drove them"));
+    }
+    Report { sections, notes }
+}
+
+impl Comparison<'_> {
+    fn signal_name(&self, id: &str) -> String {
+        let signal = self.map.and_then(|m| m.signals.iter().find(|s| s.id == id));
+        signal.and_then(|s| s.name.clone()).filter(|n| !n.is_empty() && n != "Signal").unwrap_or_else(|| id.to_string())
+    }
+
+    fn is_depot(&self, id: &str, stop: usize) -> bool {
+        self.depot_stops.contains(&(id.to_string(), stop))
+    }
+
+    // -- what is compared --------------------------------------------------------------------
+
+    /// The trip in the other recordings.
+    fn in_runs(&self, id: &str) -> Vec<&Trip> {
+        self.runs.iter().filter_map(|r| r.trips.get(id)).filter(|t| !t.player).collect()
+    }
+
+    fn shared(&self) -> Vec<Shared<'_>> {
+        let trips = self.game.trips.iter().filter(|(_, t)| !t.player);
+        trips.map(|(id, trip)| Shared { id, trip, same: self.in_runs(id) }).filter(|s| !s.same.is_empty()).collect()
+    }
+
+    fn stands<'a>(&self, shared: &[Shared<'a>]) -> Vec<SharedStand<'a>> {
+        let mut out = Vec::new();
+        for &Shared { id, trip, ref same } in shared {
+            for (&stop, stand) in &trip.stands {
+                let others: Vec<&Stand> = same.iter().filter_map(|t| t.stands.get(&stop)).collect();
+                if !others.is_empty() {
+                    out.push(SharedStand { id, trip, stop, stand, others });
+                }
+            }
+        }
+        out
+    }
+
+    fn ways<'a>(&self, shared: &[Shared<'a>]) -> Vec<SharedWay<'a>> {
+        let mut out = Vec::new();
+        for &Shared { id, trip, ref same } in shared {
+            for way in trip.ways() {
+                let others: Vec<(&Trip, Way)> = same.iter().filter_map(|t| Some((*t, t.way_like(&way)?))).collect();
+                if !others.is_empty() {
+                    let name = format!("{} -> {}", way.a.platform, way.b.platform);
+                    out.push(SharedWay { id, trip, way, name, others });
+                }
+            }
+        }
+        out
+    }
+
+    fn passes<'a>(&self, ways: &[SharedWay<'a>]) -> Vec<SharedPass<'a>> {
+        let mut out = Vec::new();
+        for &SharedWay { id, trip, ref way, ref others, .. } in ways {
+            for passed in trip.passed_on(way) {
+                let there = others.iter().filter_map(|(t, w)| Some((*t, t.passed_on(w).find(|p| p.signal == passed.signal)?))).collect();
+                out.push(SharedPass { id, trip, passed, there });
+            }
+        }
+        out
+    }
+
+    // -- the sections ------------------------------------------------------------------------
+
+    /// Also how many more trips differ only because their trains' trips before do.
+    fn trips(&self) -> (Section, usize) {
+        let (game, runs) = (&self.game, &self.runs);
+        let mut trips = Section::new("Trips that run");
+        let mut knock_on = 0;
+        for (id, trip) in game.trips.iter().filter(|(_, t)| !t.player && game.is_inside(t)) {
+            trips.compared += 1;
+            if self.in_runs(id).is_empty() {
+                if trip.before.as_ref().is_some_and(|b| self.in_runs(b).is_empty()) {
+                    knock_on += 1;
+                    continue;
+                }
+                let reasons: BTreeSet<&String> = runs.iter().filter_map(|r| r.refused.get(id)).flatten().collect();
+                let place = trip.stands.values().next().map_or("?", |s| s.platform.as_str());
+                trips.add(format!("only in the first recording, from {place}"), 1.0, format!("{id}, {} {}", clock(trip.first), list(reasons)));
+            }
+        }
+        let everywhere: Vec<&String> = runs.first().map(|r| r.trips.keys().filter(|id| runs.iter().all(|r| r.trips.get(*id).is_some_and(|t| r.is_inside(t)))).collect()).unwrap_or_default();
+        for id in everywhere.into_iter().filter(|id| !game.trips.contains_key(*id)) {
+            trips.compared += 1;
+            let trip = &runs[0].trips[id];
+            if trip.before.as_ref().is_some_and(|b| !game.trips.contains_key(b)) {
                 knock_on += 1;
                 continue;
             }
-            let reasons: BTreeSet<&String> = runs.iter().filter_map(|r| r.refused.get(id)).flatten().collect();
             let place = trip.stands.values().next().map_or("?", |s| s.platform.as_str());
-            trips.add(format!("only in the first recording, from {place}"), 1.0, format!("{id}, {} {}", clock(trip.first), list(reasons)));
+            let reasons = game.refused.get(id).map(|r| format!(", no room: {}", list(r))).unwrap_or_default();
+            trips.add(format!("missing in the first recording, from {place}"), 1.0, format!("{id}, {}{reasons}", clock(trip.first)));
         }
-    }
-    let everywhere: Vec<&String> = runs.first().map(|r| r.trips.keys().filter(|id| runs.iter().all(|r| r.trips.get(*id).is_some_and(|t| r.is_inside(t)))).collect()).unwrap_or_default();
-    for id in everywhere.into_iter().filter(|id| !game.trips.contains_key(*id)) {
-        trips.compared += 1;
-        let trip = &runs[0].trips[id];
-        if trip.before.as_ref().is_some_and(|b| !game.trips.contains_key(b)) {
-            knock_on += 1;
-            continue;
-        }
-        let place = trip.stands.values().next().map_or("?", |s| s.platform.as_str());
-        let reasons = game.refused.get(id).map(|r| format!(", no room: {}", list(r))).unwrap_or_default();
-        trips.add(format!("missing in the first recording, from {place}"), 1.0, format!("{id}, {}{reasons}", clock(trip.first)));
-    }
-    if knock_on > 0 {
-        report.notes.push(format!("{knock_on} more trips differ because their trains' trips before do"));
+        (trips, knock_on)
     }
 
-    // -- trip by trip ------------------------------------------------------------------------
-    let mut chains = Section::new("Which trip a train runs next");
-    let mut lengths = Section::new("Lengths of the trains (m)");
-    let mut appears = Section::new("Where and when trains appear");
-    let mut platforms = Section::new("Platforms");
-    let mut places = Section::new("Where trains stop (m)");
-    let mut standing = Section::new("Time at stops (s)");
-    let mut driving = Section::new("Time from stop to stop (s)");
-    let mut driving_far = Section::new("Time from stop to stop, trains without bodies (s)");
-    let mut way_signals = Section::new("Signals passed");
-    let mut aspects = Section::new("Aspects of passed signals");
-    let mut speeds_shown = Section::new("Speeds of passed signals (km/h)");
-    let mut clearing = Section::new("How long before the train a signal clears (s)");
-    let mut limits = Section::new("Speed limits on the way (km/h)");
-    let mut speeds = Section::new("Speeds on the way (km/h)");
-    let mut by_stretch: BTreeMap<(i64, i64), Vec<(f64, String)>> = BTreeMap::new();
-
-    for (id, trip) in game.trips.iter().filter(|(_, t)| !t.player) {
-        let same = in_runs(id);
-        if same.is_empty() {
-            continue;
-        }
-        let depot = |stop: usize| depot_stops.contains(&(id.clone(), stop));
-
-        let before: Vec<&String> = same.iter().filter_map(|t| t.before.as_ref()).collect();
-        if let Some(own) = trip.before.as_ref().filter(|_| !before.is_empty()) {
-            chains.compared += 1;
-            if !before.contains(&own) {
-                chains.add("another trip before".into(), 1.0, format!("{id} after {own}, the others after {}", list(before)));
-            }
-        }
-        if let Some(theirs) = by_length.lines.get(&line_of(id)).filter(|_| trip.length > 0) {
-            lengths.compared += 1;
-            if !theirs.contains(&trip.length) {
-                lengths.add(format!("{}: {} instead of {}", line_of(id), trip.length, list(theirs)), 1.0, format!("{id}, {}", clock(trip.first)));
-            }
-        }
-        if let Some((t, stop, platform)) = &trip.appeared {
-            let others: Vec<&(f64, usize, String)> = same.iter().filter_map(|t| t.appeared.as_ref()).collect();
-            if !others.is_empty() {
-                appears.compared += 1;
-                if !depot(*stop) && !others.iter().any(|o| (o.1, &o.2) == (*stop, platform)) {
-                    appears.add(format!("at {platform}, the others at {}", list(others.iter().map(|o| &o.2))), 1.0, format!("{id}, {}", clock(*t)));
-                } else {
-                    let off = outside(*t, &others.iter().map(|o| o.0).collect::<Vec<_>>()) * 60.0;
-                    if off.abs() > APPEARS_TOLERANCE {
-                        appears.add(format!("at {platform} {}", if off > 0.0 { "later" } else { "earlier" }), off, format!("{id}, {}: {off:+.0} s", clock(*t)));
-                    }
+    fn chains(&self, shared: &[Shared]) -> Section {
+        let mut chains = Section::new("Which trip a train runs next");
+        for Shared { id, trip, same } in shared {
+            let before: Vec<&String> = same.iter().filter_map(|t| t.before.as_ref()).collect();
+            if let Some(own) = trip.before.as_ref().filter(|_| !before.is_empty()) {
+                chains.compared += 1;
+                if !before.contains(&own) {
+                    chains.add("another trip before".into(), 1.0, format!("{id} after {own}, the others after {}", list(before)));
                 }
             }
         }
+        chains
+    }
 
-        for (stop, stand) in &trip.stands {
-            let others: Vec<&Stand> = same.iter().filter_map(|t| t.stands.get(stop)).collect();
+    fn lengths(&self, shared: &[Shared]) -> Section {
+        let mut lengths = Section::new("Lengths of the trains (m)");
+        for Shared { id, trip, .. } in shared {
+            if let Some(theirs) = self.by_length.lines.get(&line_of(id)).filter(|_| trip.length > 0) {
+                lengths.compared += 1;
+                if !theirs.contains(&trip.length) {
+                    lengths.add(format!("{}: {} instead of {}", line_of(id), trip.length, list(theirs)), 1.0, format!("{id}, {}", clock(trip.first)));
+                }
+            }
+        }
+        lengths
+    }
+
+    fn appears(&self, shared: &[Shared]) -> Section {
+        let mut appears = Section::new("Where and when trains appear");
+        for Shared { id, trip, same } in shared {
+            let Some((t, stop, platform)) = &trip.appeared else { continue };
+            let others: Vec<&(f64, usize, String)> = same.iter().filter_map(|t| t.appeared.as_ref()).collect();
             if others.is_empty() {
                 continue;
             }
-            if !depot(*stop) {
-                platforms.compared += 1;
-                if !others.iter().any(|o| o.platform == stand.platform) {
-                    let there = list(others.iter().map(|o| &o.platform));
-                    platforms.add(format!("{} instead of {there}", stand.platform), 1.0, format!("{id}, stop {stop}, {}", clock(stand.arrived.unwrap_or(trip.first))));
+            appears.compared += 1;
+            if !self.is_depot(id, *stop) && !others.iter().any(|o| (o.1, &o.2) == (*stop, platform)) {
+                appears.add(format!("at {platform}, the others at {}", list(others.iter().map(|o| &o.2))), 1.0, format!("{id}, {}", clock(*t)));
+            } else {
+                let off = outside(*t, &others.iter().map(|o| o.0).collect::<Vec<_>>()) * 60.0;
+                if off.abs() > APPEARS_TOLERANCE {
+                    appears.add(format!("at {platform} {}", if off > 0.0 { "later" } else { "earlier" }), off, format!("{id}, {}: {off:+.0} s", clock(*t)));
                 }
             }
-            let others: Vec<&&Stand> = others.iter().filter(|o| o.platform == stand.platform).collect();
-            // where a train stops depends on its length
-            if let Some(there) = by_length.places.get(&(stand.platform.clone(), stand.at.0, trip.length)) {
+        }
+        appears
+    }
+
+    fn platforms(&self, stands: &[SharedStand]) -> Section {
+        let mut platforms = Section::new("Platforms");
+        for s @ SharedStand { id, trip, stop, stand, others } in stands {
+            if self.is_depot(id, *stop) {
+                continue;
+            }
+            platforms.compared += 1;
+            if s.on_the_same_platform().next().is_none() {
+                let there = list(others.iter().map(|o| &o.platform));
+                platforms.add(format!("{} instead of {there}", stand.platform), 1.0, format!("{id}, stop {stop}, {}", clock(stand.arrived.unwrap_or(trip.first))));
+            }
+        }
+        platforms
+    }
+
+    /// Where a train stops depends on its length.
+    fn places(&self, stands: &[SharedStand]) -> Section {
+        let mut places = Section::new("Where trains stop (m)");
+        for SharedStand { id, trip, stop, stand, .. } in stands {
+            if let Some(there) = self.by_length.places.get(&(stand.platform.clone(), stand.at.0, trip.length)) {
                 places.compared += 1;
                 let off = outside(stand.at.1, there);
                 if off.abs() > PLACE_TOLERANCE {
                     places.add(stand.platform.clone(), off, format!("{id}, stop {stop}: {off:+.1} m"));
                 }
             }
-            let time = |s: &Stand| Some((s.departed? - s.arrived?) * 60.0);
-            let others: Vec<f64> = others.iter().filter_map(|o| time(o)).collect();
+        }
+        places
+    }
+
+    fn standing(&self, stands: &[SharedStand]) -> Section {
+        let mut standing = Section::new("Time at stops (s)");
+        let time = |s: &Stand| Some((s.departed? - s.arrived?) * 60.0);
+        for s @ SharedStand { id, stop, stand, .. } in stands {
+            let others: Vec<f64> = s.on_the_same_platform().filter_map(time).collect();
             if let Some(own) = time(stand).filter(|_| !others.is_empty()) {
                 standing.compared += 1;
                 let off = outside(own, &others);
@@ -441,114 +590,146 @@ pub fn compare(one: &Recording, others: &[Recording], depot_stops: &HashSet<(Str
                 }
             }
         }
+        standing
+    }
 
-        for way in trip.ways() {
-            let others: Vec<(&Trip, Way)> = same.iter().filter_map(|t| Some((*t, t.way_like(&way)?))).collect();
-            if others.is_empty() {
-                continue;
-            }
-            let name = format!("{} -> {}", way.a.platform, way.b.platform);
+    /// Trains with bodies, and those without.
+    fn driving(&self, ways: &[SharedWay]) -> [Section; 2] {
+        let mut driving = Section::new("Time from stop to stop (s)");
+        let mut driving_far = Section::new("Time from stop to stop, trains without bodies (s)");
+        for SharedWay { id, trip, way, name, others } in ways {
             let own = (way.arrived - way.departed) * 60.0;
             let times: Vec<f64> = others.iter().map(|(_, w)| (w.arrived - w.departed) * 60.0).collect();
-            let section = if trip.bodiless_on(&way) { &mut driving_far } else { &mut driving };
+            let section = if trip.bodiless_on(way) { &mut driving_far } else { &mut driving };
             section.compared += 1;
             let off = outside(own, &times);
             if off.abs() > TIME_TOLERANCE {
                 let how = if off > 0.0 { "slower" } else { "faster" };
                 section.add(format!("{name} {how}"), off, format!("{id}, {}: {own:.0} s, {off:+.0}", clock(way.departed)));
             }
+        }
+        [driving, driving_far]
+    }
 
+    fn way_signals(&self, ways: &[SharedWay]) -> Section {
+        let mut way_signals = Section::new("Signals passed");
+        for SharedWay { id, trip, way, name, others } in ways {
             let theirs: Vec<HashSet<&str>> = others.iter().map(|(t, w)| t.passed_on(w).map(|p| p.signal.as_str()).collect()).collect();
-            let ours: HashSet<&str> = trip.passed_on(&way).map(|p| p.signal.as_str()).collect();
+            let ours: HashSet<&str> = trip.passed_on(way).map(|p| p.signal.as_str()).collect();
             way_signals.compared += ours.len();
             for signal in ours.iter().filter(|s| !theirs.iter().any(|t| t.contains(*s))) {
-                way_signals.add(format!("{} only in the first recording", signal_name(signal)), 1.0, format!("{id}, {name}"));
+                way_signals.add(format!("{} only in the first recording", self.signal_name(signal)), 1.0, format!("{id}, {name}"));
             }
             for signal in theirs[0].iter().filter(|s| theirs.iter().all(|t| t.contains(*s)) && !ours.contains(*s)) {
-                way_signals.add(format!("{} not in the first recording", signal_name(signal)), 1.0, format!("{id}, {name}"));
-            }
-            for passed in trip.passed_on(&way) {
-                let there: Vec<(&Trip, &Passed)> = others.iter().filter_map(|(t, w)| Some((*t, t.passed_on(w).find(|p| p.signal == passed.signal)?))).collect();
-                let known: Vec<&Passed> = there.iter().map(|x| x.1).filter(|p| !p.aspect.is_empty()).collect();
-                let signal = signal_name(&passed.signal);
-                if !known.is_empty() && !passed.aspect.is_empty() {
-                    aspects.compared += 1;
-                    if !known.iter().any(|p| p.aspect == passed.aspect) {
-                        let what = format!("{signal}: {} instead of {}", passed.aspect, list(known.iter().map(|p| &p.aspect)));
-                        aspects.add(what, 1.0, format!("{id}, {}", clock(passed.t)));
-                    }
-                    speeds_shown.compared += 1;
-                    if !known.iter().any(|p| (p.speed - passed.speed).abs() < 0.5) {
-                        let what = format!("{signal}: {} instead of {}", kmh(passed.speed), list(known.iter().map(|p| kmh(p.speed))));
-                        speeds_shown.add(what, passed.speed - known[0].speed, format!("{id}, {}", clock(passed.t)));
-                    }
-                }
-                let lead = |t: &Trip, p: &Passed| Some((p.t - t.cleared.get(&p.signal)?.iter().copied().filter(|&c| c <= p.t).reduce(f64::max)?) * 60.0);
-                let leads: Vec<f64> = there.iter().filter_map(|(t, p)| lead(t, p)).collect();
-                if let Some(own) = lead(trip, passed).filter(|_| !leads.is_empty()) {
-                    clearing.compared += 1;
-                    let off = outside(own, &leads);
-                    if off.abs() > TIME_TOLERANCE {
-                        let how = if off > 0.0 { "earlier" } else { "later" };
-                        clearing.add(format!("{signal} {how}"), off, format!("{id}, {}: {own:.0} s before, {off:+.0}", clock(passed.t)));
-                    }
-                }
+                way_signals.add(format!("{} not in the first recording", self.signal_name(signal)), 1.0, format!("{id}, {name}"));
             }
         }
+        way_signals
+    }
 
-        if let (Some(spot), Some(theirs)) = (trip.spots.last(), by_length.vmax.get(&trip.length)) {
-            limits.compared += 1;
-            let own = spot.limits[VEHICLE];
-            if !theirs.iter().any(|v| (v - own).abs() < 0.5) {
-                let what = format!("vehicle of {} m: {} instead of {}", trip.length, kmh(own), list(theirs.iter().map(|v| kmh(*v))));
-                limits.add(what, own - theirs[0], format!("{id}, {}", clock(spot.t)));
+    /// The aspects of passed signals, and their speeds.
+    fn aspects(&self, passes: &[SharedPass]) -> [Section; 2] {
+        let mut aspects = Section::new("Aspects of passed signals");
+        let mut speeds_shown = Section::new("Speeds of passed signals (km/h)");
+        for SharedPass { id, passed, there, .. } in passes {
+            let known: Vec<&Passed> = there.iter().map(|x| x.1).filter(|p| !p.aspect.is_empty()).collect();
+            if known.is_empty() || passed.aspect.is_empty() {
+                continue;
+            }
+            let signal = self.signal_name(&passed.signal);
+            aspects.compared += 1;
+            if !known.iter().any(|p| p.aspect == passed.aspect) {
+                let what = format!("{signal}: {} instead of {}", passed.aspect, list(known.iter().map(|p| &p.aspect)));
+                aspects.add(what, 1.0, format!("{id}, {}", clock(passed.t)));
+            }
+            speeds_shown.compared += 1;
+            if !known.iter().any(|p| (p.speed - passed.speed).abs() < 0.5) {
+                let what = format!("{signal}: {} instead of {}", kmh(passed.speed), list(known.iter().map(|p| kmh(p.speed))));
+                speeds_shown.add(what, passed.speed - known[0].speed, format!("{id}, {}", clock(passed.t)));
             }
         }
-        for spot in trip.spots.iter().filter(|s| s.speed.is_some()) {
-            for (kind, limit_name) in LIMIT_NAMES.iter().enumerate().filter(|(kind, _)| *kind != VEHICLE) {
-                // the game doesn't keep the track's limit up to date for trains without bodies
-                if kind == TRACK && spot.bodiless {
-                    continue;
+        [aspects, speeds_shown]
+    }
+
+    fn clearing(&self, passes: &[SharedPass]) -> Section {
+        let mut clearing = Section::new("How long before the train a signal clears (s)");
+        let lead = |t: &Trip, p: &Passed| Some((p.t - t.cleared.get(&p.signal)?.iter().copied().filter(|&c| c <= p.t).reduce(f64::max)?) * 60.0);
+        for SharedPass { id, trip, passed, there } in passes {
+            let leads: Vec<f64> = there.iter().filter_map(|(t, p)| lead(t, p)).collect();
+            if let Some(own) = lead(trip, passed).filter(|_| !leads.is_empty()) {
+                clearing.compared += 1;
+                let off = outside(own, &leads);
+                if off.abs() > TIME_TOLERANCE {
+                    let how = if off > 0.0 { "earlier" } else { "later" };
+                    let what = format!("{} {how}", self.signal_name(&passed.signal));
+                    clearing.add(what, off, format!("{id}, {}: {own:.0} s before, {off:+.0}", clock(passed.t)));
                 }
-                let Some(own) = trip.limit_at(spot.at, kind) else { continue };
-                let theirs: Vec<f64> = same.iter().filter_map(|t| t.limit_at(spot.at, kind)).collect();
-                if theirs.is_empty() {
-                    continue;
-                }
+            }
+        }
+        clearing
+    }
+
+    fn limits(&self, shared: &[Shared]) -> Section {
+        let mut limits = Section::new("Speed limits on the way (km/h)");
+        for Shared { id, trip, same } in shared {
+            if let (Some(spot), Some(theirs)) = (trip.spots.last(), self.by_length.vmax.get(&trip.length)) {
                 limits.compared += 1;
+                let own = spot.limits[VEHICLE];
                 if !theirs.iter().any(|v| (v - own).abs() < 0.5) {
-                    let what = format!("{limit_name} on segment {}: {} instead of {}", spot.at.0, kmh(own), list(theirs.iter().map(|v| kmh(*v))));
-                    limits.add(what, own - theirs[0], format!("{id}, {}, at {:.0} m", clock(spot.t), spot.at.1));
+                    let what = format!("vehicle of {} m: {} instead of {}", trip.length, kmh(own), list(theirs.iter().map(|v| kmh(*v))));
+                    limits.add(what, own - theirs[0], format!("{id}, {}", clock(spot.t)));
                 }
             }
-            let theirs: Vec<f64> = same.iter().filter_map(|t| t.speed_at(spot.at)).collect();
-            if !theirs.is_empty() && !spot.bodiless {
-                let off = outside(spot.speed.unwrap(), &theirs);
-                let stretch = (spot.at.0, (spot.at.1 / SPEED_STRETCH) as i64);
-                by_stretch.entry(stretch).or_default().push((off, format!("{id}, {}: {:.0} km/h, {off:+.0}", clock(spot.t), spot.speed.unwrap())));
+            for spot in trip.spots.iter().filter(|s| s.speed.is_some()) {
+                for (kind, limit_name) in LIMIT_NAMES.iter().enumerate().filter(|(kind, _)| *kind != VEHICLE) {
+                    // the game doesn't keep the track's limit up to date for trains without bodies
+                    if kind == TRACK && spot.bodiless {
+                        continue;
+                    }
+                    let Some(own) = trip.limit_at(spot.at, kind) else { continue };
+                    let theirs: Vec<f64> = same.iter().filter_map(|t| t.limit_at(spot.at, kind)).collect();
+                    if theirs.is_empty() {
+                        continue;
+                    }
+                    limits.compared += 1;
+                    if !theirs.iter().any(|v| (v - own).abs() < 0.5) {
+                        let what = format!("{limit_name} on segment {}: {} instead of {}", spot.at.0, kmh(own), list(theirs.iter().map(|v| kmh(*v))));
+                        limits.add(what, own - theirs[0], format!("{id}, {}, at {:.0} m", clock(spot.t), spot.at.1));
+                    }
+                }
             }
         }
-    }
-    // one train may have been held up: only what most of them do counts
-    for ((segment, n), cases) in by_stretch.into_iter().filter(|(_, c)| c.len() >= 3) {
-        speeds.compared += 1;
-        let off = median(&mut cases.iter().map(|c| c.0).collect::<Vec<_>>());
-        if off.abs() > SPEED_TOLERANCE {
-            let from = n as f64 * SPEED_STRETCH;
-            let what = format!("segment {segment}, {from:.0}-{:.0} m: {}", from + SPEED_STRETCH, if off > 0.0 { "faster" } else { "slower" });
-            for (_, case) in cases.into_iter().filter(|c| c.0.abs() > SPEED_TOLERANCE) {
-                speeds.add(what.clone(), off, case);
-            }
-        }
+        limits
     }
 
-    let players = game.trips.values().filter(|t| t.player).count();
-    if players > 0 {
-        report.notes.push(format!("{players} trips left out: a player drove them"));
+    /// One train may have been held up: only what most of them do on a stretch counts.
+    fn speeds(&self, shared: &[Shared]) -> Section {
+        let mut by_stretch: BTreeMap<(i64, i64), Vec<(f64, String)>> = BTreeMap::new();
+        for Shared { id, trip, same } in shared {
+            for spot in trip.spots.iter().filter(|s| !s.bodiless) {
+                let Some(speed) = spot.speed else { continue };
+                let theirs: Vec<f64> = same.iter().filter_map(|t| t.speed_at(spot.at)).collect();
+                if !theirs.is_empty() {
+                    let off = outside(speed, &theirs);
+                    let stretch = (spot.at.0, (spot.at.1 / SPEED_STRETCH) as i64);
+                    by_stretch.entry(stretch).or_default().push((off, format!("{id}, {}: {speed:.0} km/h, {off:+.0}", clock(spot.t))));
+                }
+            }
+        }
+        let mut speeds = Section::new("Speeds on the way (km/h)");
+        for ((segment, n), cases) in by_stretch.into_iter().filter(|(_, c)| c.len() >= 3) {
+            speeds.compared += 1;
+            let off = median(&mut cases.iter().map(|c| c.0).collect::<Vec<_>>());
+            if off.abs() > SPEED_TOLERANCE {
+                let from = n as f64 * SPEED_STRETCH;
+                let what = format!("segment {segment}, {from:.0}-{:.0} m: {}", from + SPEED_STRETCH, if off > 0.0 { "faster" } else { "slower" });
+                for (_, case) in cases.into_iter().filter(|c| c.0.abs() > SPEED_TOLERANCE) {
+                    speeds.add(what.clone(), off, case);
+                }
+            }
+        }
+        speeds
     }
-    report.sections =
-        vec![trips, chains, lengths, appears, platforms, places, standing, driving, driving_far, way_signals, aspects, speeds_shown, clearing, limits, speeds];
-    report
 }
 
 impl Report {
