@@ -53,6 +53,11 @@ MP_Texts.en = {
 	-- sitting down in a train (MP_Seats); the first two are the key's in the game's settings, "Take a Seat" is the game's
 	ui_Settings_input_MP_SitDown_title	= "Sit Down / Stand Up",
 	ui_Settings_input_MP_SitDown_desc	= "Multiplayer: takes a free seat in a train as a passenger, and gets up again.",
+	-- the mod's settings (MP_Settings), on the game's System page; the first two are the sections there
+	ui_Settings_system_General				= "General",
+	ui_Settings_system_Multiplayer			= "Multiplayer",
+	ui_Settings_system_MP_hearHorns_title	= "Other Players' Horns",
+	ui_Settings_system_MP_hearHorns_desc	= "Off: you don't hear the horns of trains other players drive. Your own still sounds, and the others hear it.",
 	MP_Seats_HintStandUp		= "%s Stand up",
 	MP_Seats_None				= "There is no free seat here.",
 	MP_Seats_Taken				= "Another player has taken this seat.",
@@ -92,6 +97,10 @@ MP_Texts.de = {
 	MP_Pause_ConfirmReconnect	= "Möchtest du dich neu mit dem Server verbinden? Die Sitzung startet neu.",
 	ui_Settings_input_MP_SitDown_title	= "Hinsetzen / Aufstehen",
 	ui_Settings_input_MP_SitDown_desc	= "Mehrspieler: setzt dich im Zug als Fahrgast auf einen freien Platz und lässt dich wieder aufstehen.",
+	ui_Settings_system_General				= "Allgemein",
+	ui_Settings_system_Multiplayer			= "Mehrspieler",
+	ui_Settings_system_MP_hearHorns_title	= "Hupen anderer Spieler",
+	ui_Settings_system_MP_hearHorns_desc	= "Aus: Du hörst die Hupen der Züge nicht, die andere Spieler fahren. Deine eigene geht weiter, auch für die anderen.",
 	MP_Seats_HintStandUp		= "%s Aufstehen",
 	MP_Seats_None				= "Hier ist kein freier Sitzplatz.",
 	MP_Seats_Taken				= "Auf diesem Platz sitzt schon ein anderer Spieler.",

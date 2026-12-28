@@ -78,6 +78,9 @@ local function defineScenarioClass()
 		if MP_Seats ~= nil then
 			MP_Seats.registerKey();
 		end;
+		if MP_Settings ~= nil then
+			MP_Settings.show();
+		end;
 		self.freePlay			= SSB_FreePlayController:new(self);
 		MP_GameMode.installSandboxMenu(self.freePlay);
 		MP_GameMode.blockCoupling();

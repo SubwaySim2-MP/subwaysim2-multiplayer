@@ -5,7 +5,8 @@
 --
 -- The mod stays inactive unless the MP launcher started the game. Inactive means: no
 -- update listeners, no debug keys, no network socket, no changes to the game; only a
--- look at MP_Launch.lua every few seconds while the main menu is shown.
+-- look at MP_Launch.lua every few seconds while the main menu is shown, and its own settings,
+-- hidden among the game's, so that saving doesn't drop them (MP_Settings).
 --
 -- Active when, at script load (the Lua VM restarts with every map, so this is decided
 -- again each time):

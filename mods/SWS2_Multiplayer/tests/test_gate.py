@@ -157,6 +157,17 @@ def lua_part():
     check(L.eval("#added") == len(en) + len(de) and L.eval('MP_Texts.get("$MP_Menu_Players")') == "<$MP_Menu_Players>",
           "installed once into the game's text system, then read from it")
 
+    print("== the mod's settings")
+    for script in ("Texts", "Settings"):
+        with open(os.path.join(LUA_DIR, f"MP_{script}.lua"), encoding="utf-8") as f:
+            L.execute("EventManager = { addModListener = function() end }\n" + f.read())
+    texts = [f"ui_Settings_system_{n}" for n in (L.eval("MP_Settings.GROUP"), L.eval("MP_Settings.GAME_GROUP"))]
+    for entry in L.eval("MP_Settings.LIST").values():
+        texts += [f"ui_Settings_system_{entry.name}_{part}" for part in ("title", "desc")]
+        check(entry.default in [v.value for v in entry["values"].values()] and L.eval(f"MP_Settings.get('{entry.name}')") == entry.default,
+              f"{entry.name}: its default is one of its values, and counts without the game's settings")
+    check(all(t in en for t in texts), f"each has its texts ({[t for t in texts if t not in en]})")
+
     print("== developers and tests")
     L = load(lj, {"MP_Dev": "{ debugKeys = true }"})
     check(L.eval("MP_Gate.active") and L.eval("MP_Config.DEBUG_KEYS") is True and has(L, "Listener"),

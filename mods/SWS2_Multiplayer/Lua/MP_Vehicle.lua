@@ -57,6 +57,8 @@
 -- Its own announcements stay silent while another player drives (MP_Announcements). When the AI drives
 -- again the lights are the AI's again.
 --
+-- Who doesn't want to hear other players' horns turns them off in the settings (MP_Settings).
+--
 -- Not sent: screens drawn by widgets (vehicle specific), sounds of control callbacks,
 -- microphone announcements.
 --
@@ -755,7 +757,7 @@ function MP_Vehicle.applyHorns(controller, train, f)
 				end;
 				state.playing, state.startedAt = playing, time;
 			end;
-			local want = playing ~= nil;
+			local want = playing ~= nil and MP_Settings.get("MP_hearHorns");
 			if want ~= hornSounds(horn, audio) then
 				audio:setHornState(want);
 				MP_Vehicle.stats.applied = MP_Vehicle.stats.applied + 1;

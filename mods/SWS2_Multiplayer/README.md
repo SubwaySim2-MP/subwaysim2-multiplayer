@@ -41,6 +41,10 @@ AI passenger takes your seat.
 Everybody sees which doors, windows and folding seats you open or close as a passenger, also
 in a train another player drives. Locked doors stay locked, and the cab belongs to its driver.
 
+Too much honking? **Other Players' Horns** in the game's settings (System, Multiplayer) turns
+the horns of trains other players drive off, for you alone. Like the key above, it is there once you are
+on a server.
+
 Texts are the game's own where it has them, in every language of the game; the
 mod's few own texts are in English and German.
 

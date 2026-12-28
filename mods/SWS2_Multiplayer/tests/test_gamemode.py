@@ -27,6 +27,7 @@ GameplayStatics = { getIsPaused = function() return false end, setIsPaused = fun
 MP_Net = { log = function(fmt, ...) end }
 MP_Gate = { addListener = function() end }
 MP_Texts = { install = function() end }
+MP_Settings = { show = function() settingsShown = true end }
 MP_World = { getOSTime = function() return 0 end, getWeather = function() end, getTimeText = function() return "" end }
 MP_Session = { state = "connected", server = { mapName = "Berlin" }, notify = function() end, setLoading = function() end }
 function MP_Session:stop(reason) self.lastStopReason = reason end
@@ -96,6 +97,7 @@ def main():
     ev, ex = L.eval, L.execute
 
     check(ev("MP_GameMode:start()") is True and ev("g_scenario.isMultiplayer") is True, "multiplayer scenario started")
+    check(ev("settingsShown") is True, "with the mod's section in the game's settings")
 
     print("== Escape opens and closes the menu")
     ex('press("Escape")')

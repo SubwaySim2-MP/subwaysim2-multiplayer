@@ -15,8 +15,12 @@ handling cannot undo the driver's lights, and after the hand-back the AI's are b
 
   pip install lupa
   python tests/test_vehicle.py
+
+The setting for other players' horns also runs on the game's own SettingsManager with
+MP_GAME_LUA = the folder of the game's Lua scripts (as test_use.py).
 """
 import os
+import re
 import sys
 
 from lupa import luajit21 as lj
@@ -245,7 +249,97 @@ MP_World = { trains = { [7] = train } }
 MP_Puppets = { puppets = { [7] = { composition = B, controller = puppet } }, isActive = function() return true end }
 '''
 
+# the part of the game's SettingsManager (Content/Lua/SettingsManager.lua) a setting of a mod goes through
+SETTINGS_MODEL = r'''
+SettingsManager = Class("SettingsManager")
+function SettingsManager:addSelect(category, name, data)
+  local list = self.settingsByCategory[category]
+  if list[name] ~= nil then return end
+  local setting = {}
+  for k, v in pairs(data) do setting[k] = v end
+  setting.name = name; list[name] = setting; self.allSettings[name] = setting
+  self:loadSetting(category, name, setting)
+end
+function SettingsManager:initializeSettings() for _, s in pairs(self.allSettings) do self:initializeSetting(s) end end
+function SettingsManager:initializeSetting(s)
+  if s.init ~= nil then s.values = s.init() end
+  s.currentValue = s.default
+end
+function SettingsManager:applySetting(s) s.set(s.currentValue) end
+function SettingsManager:loadSetting(category, name, s)
+  local saved = self.fileData[category]
+  if saved ~= nil and saved[name] ~= nil then s.currentValue = saved[name] end
+end
+function SettingsManager:getIndex(s, value) for k, v in pairs(s.values) do if v.value == value then return k end end return 1 end
+'''
+
+# My Games, and the game around the manager: a new Lua VM, the settings page, saving, loading
+SETTINGS = r'''
+debugprint = debugprint or function() end
+function startVM(noMod, isLate)
+  g_settingsManager = new(SettingsManager, { settingsByCategory = { gameplay = {}, audio = {}, video = {}, system = {} }, allSettings = {}, fileData = {}, lastSettingOrder = 0 })
+  g_settingsManager:addSelect("system", "language", { type = "select", default = "en", values = { { value = "en" } }, set = function() end })
+  if not noMod and not isLate then MP_Settings.listener.onStartGame() end
+  firstUpdate()
+  if isLate then MP_Settings.register() end
+end
+function firstUpdate()
+  g_settingsManager:initializeSettings()
+  g_settingsManager.fileData = file or {}
+  for category, list in pairs(g_settingsManager.settingsByCategory) do
+    for name, s in pairs(list) do g_settingsManager:loadSetting(category, name, s) end
+  end
+end
+function saveSettings()
+  file = {}
+  for category, list in pairs(g_settingsManager.settingsByCategory) do
+    file[category] = {}
+    for name, s in pairs(list) do file[category][name] = s.currentValue end
+  end
+end
+function hornSetting() return g_settingsManager.allSettings.MP_hearHorns end
+-- the System page as SSB_Settings lists it: sections by name, what has none after them
+function page()
+  local names, settings = {}, g_settingsManager.settingsByCategory.system
+  for name in pairs(settings) do table.insert(names, name) end
+  table.sort(names, function(a, b)
+    local s, t = settings[a], settings[b]
+    if s.group ~= nil and t.group ~= nil then
+      if s.group == t.group then return a < b end
+      return s.group < t.group
+    end
+    return s.group ~= nil and t.group == nil or s.group == t.group and a < b
+  end)
+  local out, last = {}, nil
+  for _, name in ipairs(names) do
+    local s = settings[name]
+    if s.group ~= nil and s.group ~= last then last = s.group; table.insert(out, "[" .. last .. "]") end
+    if s.relevance == nil or s.relevance({}) then table.insert(out, name) end
+  end
+  return table.concat(out, " ")
+end
+function choose(index)
+  hornSetting().currentValue = hornSetting().values[index].value
+  saveSettings()
+end
+'''
+
+GAME_LUA = os.environ.get("MP_GAME_LUA")
 fails = []
+
+
+def game_settings():
+    """The functions of the game's SettingsManager that SETTINGS_MODEL stands in for."""
+    with open(os.path.join(GAME_LUA, "SettingsManager.lua"), encoding="utf-8") as f:
+        text = f.read()
+    names = "addSelect|addSetting|initializeSettings|initializeSetting|applySetting|loadSetting|getIndex"
+    found = re.findall(rf"^SettingsManager\.(?:{names}) = function.*?^end$", text, flags=re.M | re.S)
+    assert len(found) == 7, len(found)
+    return '''SettingsManager = Class("SettingsManager"); SettingsManager.validTypes = { slider = true, select = true }
+      function getNoNil(a, b) if a == nil then return b end return a end
+      TableUtil = { deepCopy = function(t) if type(t) ~= "table" then return t end
+        local c = {} for k, v in pairs(t) do c[k] = TableUtil.deepCopy(v) end return c end }
+      ''' + "\n".join(found)
 
 
 def check(cond, text):
@@ -257,7 +351,7 @@ def check(cond, text):
 def main():
     lua = lj.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
-    for name in ("MP_Doors.lua", "MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
+    for name in ("MP_Settings.lua", "MP_Doors.lua", "MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             lua.execute(f.read())
     g = lua.globals()
@@ -558,6 +652,65 @@ def main():
       end
       logHorn(car(B, 1).components[HK_AudioComponent])''')
     horn_tests("DT4")
+    lua.execute('''for _, c in ipairs({ A, B }) do
+        car(c, 1).components[HK_AudioComponent] = new(HK_AudioComponent, { audioHorn = { { isActive = false, wasReleased = false } } })
+      end''')
+    print("== a player who doesn't want to hear other players' horns")
+    lua.execute("logHorn(car(B, 1).components[HK_AudioComponent]); hornLog = {}")
+
+    def honk(frames=6):
+        frame()     # the driver's client has to know the horn first
+        for i in range(frames + 10):
+            frame(i < frames)
+        return len(heard())
+
+    def setting_tests(kind):
+        lua.execute("file = nil")
+        lua.execute(SETTINGS)
+        lua.execute("startVM(true)")
+        check(g.hornSetting() is None and honk() == 1, f"{kind}: heard without the setting")
+        for late in ("false", "true"):
+            lua.execute(f"startVM(false, {late}); MP_Settings.register()")
+            check(lua.eval("g_settingsManager:getIndex(hornSetting(), hornSetting().currentValue)") == 2 and honk() == 1,
+                  f"{kind}: on at first: heard ({'added after the game loaded its settings' if late == 'true' else 'added before'})")
+        check(g.page() == "language", f"{kind}: singleplayer's System page is as it was ({g.page()})")
+        lua.execute("MP_Settings.show(); MP_Settings.show()")
+        check(g.page() == "[General] language [Multiplayer] MP_hearHorns", f"{kind}: a section of its own in multiplayer ({g.page()})")
+        lua.execute("choose(1)")
+        sent = len(g.sent)
+        check(honk() == 0 and len(g.sent) > sent, f"{kind}: off: silent here, the driver's client still sends it")
+        check(lua.eval("car(A, 1).components[HK_AudioComponent].audioHorn[1].wasReleased") is True, f"{kind}: the driver's own horn works as before")
+        for late in ("false", "true"):
+            lua.execute(f"startVM(false, {late})")
+            check(lua.eval("hornSetting().currentValue") is False and honk() == 0, f"{kind}: still off after a restart, and shown as off")
+        lua.execute("saveSettings(); startVM(); MP_Settings.show()")
+        check(lua.eval("hornSetting().currentValue") is False and honk() == 0, f"{kind}: also when the settings were saved in singleplayer")
+
+        # turned off and on while one sounds
+        lua.execute("choose(2)")
+        check(honk() == 1, f"{kind}: on again: heard")
+        for _ in range(5):
+            frame(True)
+        lua.execute("choose(1)")
+        frame(True)
+        check([h.on for h in g.hornLog.values()] == [True, False], f"{kind}: turned off while one sounds: silent at once")
+        lua.execute("choose(2)")
+        frame(True)
+        frame(False)
+        for _ in range(20):
+            frame()
+        check([h.on for h in g.hornLog.values()] == [True, False, True, False], f"{kind}: turned on again: heard until the release")
+        lua.execute("hornLog = {}; startVM()")
+        check(lua.eval("hornSetting().currentValue") is True and honk() == 1, f"{kind}: on is kept too")
+
+    lua.execute(SETTINGS_MODEL)
+    setting_tests("model")
+    if GAME_LUA:
+        lua.execute(game_settings())
+        setting_tests("the game's manager")
+    else:
+        print("SKIP the game's own SettingsManager: MP_GAME_LUA not set")
+    lua.execute("g_settingsManager = nil")
     lua.execute('''for _, c in ipairs({ A, B }) do
         car(c, 1).components[HK_AudioComponent] = new(HK_AudioComponent, { audioHorn = { { isActive = false, wasReleased = false } } })
       end''')
