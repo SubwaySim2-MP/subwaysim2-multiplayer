@@ -16,7 +16,8 @@
 --     Control while the local AI drives our train) and Release Train (MP_Takeover),
 --     Players and Server; texts from the game or MP_Texts; no spawning
 --     trains, no changing time and weather
---   * off: snapshots, random vehicle faults; server trains are taken over via MP_Takeover
+--   * off: snapshots, random vehicle faults, coupling and uncoupling (blockCoupling); server
+--     trains are taken over via MP_Takeover
 --   * pause menu: "Main menu" becomes "Leave server" (closes the game: the launcher
 --     starts it again for the next session), "Restart" becomes "Reconnect" (ends the
 --     scenario and joins the same server again, MP_Gate's reconnect marker)
@@ -39,6 +40,7 @@ local CLOCK_TOLERANCE		= 2.0;		-- s the game clock may differ from the server be
 local CLOCK_NUDGE			= 0.1;		-- s it is moved towards the server's per check when it differs less (nobody sees that)
 local CLOCK_FINE			= 0.05;		-- s: close enough
 local WEATHER_TRANSITION	= 5;		-- min to fade into a new weather of the server
+local COUPLING_MESSAGE_PAUSE = 5.0;		-- s between two "no coupling" messages: a DT4's key alone asks twice in 3 s
 
 --- Mods run in a sandbox: `_G` is the sandbox, the game's globals are behind its
 --- metatable. g_scenario must be set there, or the game never sees the scenario.
@@ -78,6 +80,7 @@ local function defineScenarioClass()
 		end;
 		self.freePlay			= SSB_FreePlayController:new(self);
 		MP_GameMode.installSandboxMenu(self.freePlay);
+		MP_GameMode.blockCoupling();
 
 		self:startLoading();
 		MP_GameMode.disableAISpawning(self.controlCenter);
@@ -145,6 +148,11 @@ local function defineScenarioClass()
 	-- only our own train while the game's AI drives it (MP_Takeover): doors, cab, seat
 	function Scenario:allowAITrainInteractions(trainComposition)
 		return MP_Takeover ~= nil and MP_Takeover.isDrivingComposition(trainComposition);
+	end;
+
+	-- the game only asks this below 1.5 km/h, see blockCoupling
+	function Scenario:allowCouplingOnContact()
+		return false;
 	end;
 
 	function Scenario:isFreePlay()
@@ -293,6 +301,103 @@ function MP_GameMode.registerServerTrain(composition, requiredDirection)
 	end;
 	local trainSection = CCUtils.getTrainSectionWithSignals(composition, true);
 	return g_controlCenter:createTripFromSection(trainSection, composition, nil);
+end;
+
+---------------------------------------------------------------------------------------
+-- no coupling and uncoupling: the server and the others know a train only with its fixed cars
+
+MP_GameMode.NO_COUPLING = "$MP_NoCoupling";
+
+--- Tells the player that trains can't be coupled here, not more often than they can read it.
+function MP_GameMode.refuseCoupling()
+	local now = MP_Net.now();
+	if MP_GameMode.couplingRefusedAt ~= nil and now < MP_GameMode.couplingRefusedAt + COUPLING_MESSAGE_PAUSE then
+		return;
+	end;
+	MP_GameMode.couplingRefusedAt = now;
+	g_scenario.freePlay:showMessage(MP_GameMode.NO_COUPLING);
+end;
+
+--- Blocks what a player can do to couple or uncouple, in the multiplayer scenario only (the
+--- classes stay patched for the Lua VM's life). What the game itself does with a train
+--- (TrainComposition: coupleCompositions, splitComposition, onVehiclesCoupled) stays as it is.
+function MP_GameMode.blockCoupling()
+	if RailVehicle == nil or RailVehicle.mpCouplingBlocked then
+		return;
+	end;
+	RailVehicle.mpCouplingBlocked = true;
+	local function isBlocked()
+		return MP_GameMode.isMultiplayerScenario(g_scenario);
+	end;
+
+	-- every button and key that separates a train ends here (BaseCab:detachVehicle,
+	-- RailVehicle:detach, the DT4's key, the LB6's buttons outside)
+	local requestUncouple = RailVehicle.requestUncouple;
+	RailVehicle.requestUncouple = function(vehicle, isFrontTC, ...)
+		if not isBlocked() then
+			return requestUncouple(vehicle, isFrontTC, ...);
+		end;
+		if vehicle:getNeighborVehicle(isFrontTC) ~= nil then
+			MP_GameMode.refuseCoupling();
+		end;
+		return false;
+	end;
+
+	-- only the electrical coupling: the DT4's button, key and MMI. Connecting stays.
+	local setElectricalCouplingTarget = RailVehicle.setElectricalCouplingTarget;
+	RailVehicle.setElectricalCouplingTarget = function(vehicle, isFrontTC, isConnected, ...)
+		if isConnected or not isBlocked() then
+			return setElectricalCouplingTarget(vehicle, isFrontTC, isConnected, ...);
+		end;
+		if vehicle:getNeighborVehicle(isFrontTC) ~= nil then
+			MP_GameMode.refuseCoupling();
+		end;
+	end;
+
+	-- Driving into a train. The game asks allowCouplingOnContact only below MIN_COUPLE_SPEED
+	-- and couples at any higher speed. Here it stays a push (nil: the caller's performImpact),
+	-- or a collision as in the game.
+	local onVehicleHit = RailVehicle.onVehicleHit;
+	RailVehicle.onVehicleHit = function(vehicle, isFront, hitVehicle, hitFront, speedDifference, ...)
+		if not isBlocked() then
+			return onVehicleHit(vehicle, isFront, hitVehicle, hitFront, speedDifference, ...);
+		end;
+		if speedDifference > RailVehicle.MAX_COUPLE_SPEED / 3.6 then
+			vehicle:getTrainComposition():onCollided(hitVehicle, hitFront);
+		elseif speedDifference >= RailVehicle.MIN_COUPLE_SPEED / 3.6 and vehicle:getCoupling(isFront).automaticCoupling
+			and RailVehicle.getCouplingMode(vehicle, hitVehicle) ~= ECouplingMode.None then
+			MP_GameMode.refuseCoupling();
+		end;
+		return nil;
+	end;
+
+	-- by hand between the cars: screw coupling, hoses, valves. The AL1's component (also the
+	-- LB6's) has its own onCouplingClicked for the voltage cable.
+	for _, class in pairs({ CouplingComponent or false, AL1_CouplingComponent or false }) do
+		for _, name in ipairs({ "onCouplingClicked", "onConnectorClicked" }) do
+			local onClicked = class and rawget(class, name);
+			if onClicked then
+				class[name] = function(component, isDown, ...)
+					if not isBlocked() then
+						return onClicked(component, isDown, ...);
+					end;
+					if isDown then
+						MP_GameMode.refuseCoupling();
+					end;
+				end;
+			end;
+		end;
+		local onConnectorOpened = class and rawget(class, "onConnectorOpened");
+		if onConnectorOpened then
+			class.onConnectorOpened = function(component, ...)
+				if not isBlocked() then
+					return onConnectorOpened(component, ...);
+				end;
+				component:updateValves();		-- the player has turned it already: back
+				MP_GameMode.refuseCoupling();
+			end;
+		end;
+	end;
 end;
 
 ---------------------------------------------------------------------------------------

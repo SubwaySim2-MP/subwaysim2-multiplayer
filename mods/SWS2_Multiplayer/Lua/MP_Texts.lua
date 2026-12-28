@@ -58,6 +58,8 @@ MP_Texts.en = {
 	MP_Seats_Taken				= "Another player has taken this seat.",
 	-- sandbox menu
 	MP_NotInMultiplayer			= "Not available in multiplayer: the server runs the trains and the world.",
+	-- coupling (MP_GameMode.blockCoupling)
+	MP_NoCoupling				= "Trains can't be coupled or uncoupled in multiplayer.",
 };
 
 MP_Texts.de = {
@@ -94,6 +96,7 @@ MP_Texts.de = {
 	MP_Seats_None				= "Hier ist kein freier Sitzplatz.",
 	MP_Seats_Taken				= "Auf diesem Platz sitzt schon ein anderer Spieler.",
 	MP_NotInMultiplayer			= "Im Mehrspielermodus nicht verfügbar: Der Server fährt die Züge und bestimmt die Welt.",
+	MP_NoCoupling				= "Im Mehrspielermodus können Züge nicht gekuppelt oder getrennt werden.",
 };
 
 --- Adds the texts to the game's text system (once per Lua VM).
