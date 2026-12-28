@@ -1,0 +1,182 @@
+//! The server's console: its commands, and what they show.
+
+use std::net::IpAddr;
+
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::{log, sanitize, Event, Peer, PeerAddr, Server, MAX_CHAT_LENGTH};
+use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word};
+use crate::world::{fmt_g, weather_name, weather_names, weather_preset};
+
+pub(super) const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | \
+                    kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
+
+impl Server {
+    /// The player with this id or name (case ignored), or why there is none.
+    fn find_player(&self, who: &str) -> Result<PeerAddr, String> {
+        if let Some(p) = who.parse::<u16>().ok().and_then(|id| self.peers.values().find(|p| p.id == id)) {
+            return Ok(p.addr);
+        }
+        let named: Vec<&Peer> = self.peers.values().filter(|p| p.name.to_lowercase() == who.to_lowercase()).collect();
+        match named[..] {
+            [p] => Ok(p.addr),
+            [] => Err(format!("No player '{who}': the id or the name, in quotes if it has spaces (see players)")),
+            _ => Err(format!("Several players are called '{who}': use the id (see players)")),
+        }
+    }
+
+    fn console_kick(&mut self, arg: &str) {
+        let (who, reason) = split_word(arg);
+        match self.find_player(who) {
+            Ok(addr) => {
+                let reason = if reason.is_empty() { String::new() } else { format!(": {}", sanitize(reason, MAX_CHAT_LENGTH)) };
+                self.kick(addr, &format!("You were removed from this server{reason}"));
+            }
+            Err(e) => log(e),
+        }
+    }
+
+    fn console_ban(&mut self, arg: &str) {
+        let (who, rest) = split_word(arg);
+        let (first, after) = split_word(rest);
+        let (duration, reason) = match parse_duration(first) {
+            Some(d) => (d, after),
+            None => (moderation::BAN_DEFAULT, rest),
+        };
+        let reason = sanitize(reason, MAX_CHAT_LENGTH);
+        let (ip, name) = match who.parse::<IpAddr>() {
+            Ok(ip) => (ip, "-".to_string()),
+            Err(_) => {
+                let addr = match self.find_player(who) {
+                    Ok(addr) => addr,
+                    Err(e) => return log(e),
+                };
+                let (Some(ip), Some(name)) = (self.ip_of(addr), self.peers.get(&addr).map(|p| p.name.clone())) else { return };
+                if is_local(ip) {
+                    return log(format!(
+                        "{name} comes from {ip}, the address of this network or of a proxy: a ban would keep out everybody behind it. \
+                         Use kick, or 'ban {ip}' if you mean all of them"
+                    ));
+                }
+                (ip, name)
+            }
+        };
+        self.bans.add(ip, duration, &name, &reason);
+        log(format!("Banned {} ({name}) for {}, until the server restarts at most", address_key(ip), describe_duration(duration)));
+        let text = self.bans.check(ip).unwrap_or_default();
+        let banned: Vec<PeerAddr> =
+            self.peer_addrs().into_iter().filter(|&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).collect();
+        for addr in banned {
+            self.kick(addr, &text);
+        }
+    }
+
+    pub fn status(&self) -> String {
+        let ws = if self.cfg.ws_port == 0 { "no WebSocket".to_string() } else { format!("WebSocket {}", self.cfg.ws_port) };
+        let mut lines = vec![format!(
+            "Server '{}' on UDP {}, {ws}, map '{}', {}/{} players, packets sent {}, received {}, resent {}, skipped {}, errors {}",
+            self.cfg.name,
+            self.cfg.port,
+            if self.cfg.map_name.is_empty() { "-" } else { &self.cfg.map_name },
+            self.peers.len(),
+            self.cfg.max_players,
+            self.stats.sent,
+            self.stats.received,
+            self.stats.resent,
+            self.stats.skipped,
+            self.stats.errors
+        )];
+        if let Some(w) = &self.world {
+            lines.push(w.status());
+        }
+        lines.push(format!("Avatars: {} placed", self.avatars.count()));
+        let mut peers: Vec<&Peer> = self.peers.values().collect();
+        peers.sort_by_key(|p| p.id);
+        for p in peers {
+            let pending = self.channels.get(&p.addr).map(|c| c.pending.len()).unwrap_or(0);
+            lines.push(format!(
+                "  {:3} {:20} {}  rtt {} ms, {pending} unacked{}",
+                p.id,
+                p.name,
+                self.describe(p.addr),
+                p.rtt,
+                if p.loading { ", loading" } else { "" }
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn console(&mut self, line: &str) {
+        let line = line.trim();
+        let (cmd, arg) = match line.split_once(' ') {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+        match cmd {
+            "say" if !arg.is_empty() => {
+                self.say(arg);
+                log(format!("[chat] Server: {arg}"));
+            }
+            "players" | "status" => log(self.status()),
+            "trains" if self.world.is_some() => {
+                let w = self.world.as_ref().unwrap();
+                log(format!("{}\n{}", w.status(), w.train_list()));
+            }
+            "time" if self.world.is_some() => log(self.world.as_ref().unwrap().status()),
+            "timescale" if self.world.is_some() && !arg.is_empty() => match arg.parse::<f64>() {
+                Ok(v) if v.is_finite() => {
+                    let c = self.world.as_mut().unwrap().clock_mut();
+                    c.timescale = v.clamp(0.0, 60.0);
+                    log(format!("Time scale x{}", fmt_g(c.timescale)));
+                }
+                _ => log("timescale <factor>, e.g. timescale 10"),
+            },
+            "weather" if self.world.is_some() => match weather_preset(arg).filter(|_| !arg.is_empty()) {
+                None => log(format!(
+                    "Weather {}; weather <preset>: {}",
+                    weather_name(self.world.as_ref().unwrap().weather),
+                    weather_names()
+                )),
+                Some(p) => {
+                    let out = self.world.as_mut().unwrap().set_weather(p);
+                    self.send_world(out);
+                    log(format!("Weather now {}", weather_name(p)));
+                }
+            },
+            "kick" if !arg.is_empty() => self.console_kick(arg),
+            "ban" if !arg.is_empty() => self.console_ban(arg),
+            "unban" if !arg.is_empty() => log(match arg.parse::<IpAddr>() {
+                Ok(ip) if self.bans.remove(ip) => format!("{} may join again", address_key(ip)),
+                Ok(ip) => format!("{ip} is not banned"),
+                Err(_) => "unban <address> (see bans)".to_string(),
+            }),
+            "bans" => {
+                let list = self.bans.list();
+                log(if list.is_empty() { "Nobody is banned".to_string() } else { list.join("\n") });
+            }
+            "quit" | "exit" | "stop" => self.running = false,
+            "" => {}
+            _ => log(HELP),
+        }
+    }
+}
+
+/// Console commands from stdin (a thread; ends quietly when there is no stdin, as under
+/// systemd or docker).
+pub(super) fn spawn_console(tx: UnboundedSender<Event>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if tx.send(Event::Console(line.clone())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
