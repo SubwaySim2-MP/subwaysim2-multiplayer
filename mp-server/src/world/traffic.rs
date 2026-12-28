@@ -38,11 +38,13 @@
 //!
 //! All distances in metres, speeds in m/s, times in simulated seconds or minutes.
 
+mod ahead;
 mod authority;
 mod cars;
 mod conduct;
 mod detours;
 mod layout;
+mod locks;
 mod messages;
 mod motion;
 mod move_up;
