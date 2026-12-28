@@ -13,7 +13,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{bucket, log, Event, Peer, PeerAddr, Server, WsPeer, AUTH_LOCK, AUTH_MAX_FAILURES, LIMIT_DATAGRAMS, LIMIT_JOINS, LIMIT_QUERIES};
+use super::{bucket, log, Event, Peer, PeerAddr, Server, WsPeer, LIMIT_DATAGRAMS, LIMIT_JOINS, LIMIT_QUERIES};
 use crate::moderation::{Bucket, Connections};
 use crate::web;
 use crate::world::traffic::State;
@@ -84,10 +84,8 @@ impl Server {
         let Some(ip) = self.ws.get(&id).map(|p| p.addr.ip()) else {
             return json!({"type": "auth", "ok": false, "error": "connection closed"});
         };
-        if let Some((n, last)) = self.auth_failures.get(&ip) {
-            if *n >= AUTH_MAX_FAILURES && last.elapsed() < AUTH_LOCK {
-                return json!({"type": "auth", "ok": false, "error": "too many wrong passwords: wait a minute"});
-            }
+        if self.password_lock.is_locked(ip) {
+            return json!({"type": "auth", "ok": false, "error": "too many wrong passwords: wait a minute"});
         }
         let auth = self.ws_auth.entry(id).or_default();
         let (Some(nonce), Some(proof)) = (auth.nonce.take(), request.get("proof").and_then(Value::as_str)) else {
@@ -95,17 +93,12 @@ impl Server {
         };
         if mp_proto::auth::verify(&password, &nonce, proof) {
             auth.ok = true;
-            self.auth_failures.remove(&ip);
+            self.password_lock.logged_in(ip);
             log(format!("WebSocket {id} from {ip} logged in"));
             json!({"type": "auth", "ok": true})
         } else {
-            let entry = self.auth_failures.entry(ip).or_insert((0, Instant::now()));
-            if entry.1.elapsed() >= AUTH_LOCK {
-                entry.0 = 0;
-            }
-            entry.0 += 1;
-            entry.1 = Instant::now();
-            log(format!("WebSocket {id} from {ip}: wrong password ({} in a row)", entry.0));
+            let failures = self.password_lock.failed(ip);
+            log(format!("WebSocket {id} from {ip}: wrong password ({failures} in a row)"));
             json!({"type": "auth", "ok": false, "error": "wrong password"})
         }
     }

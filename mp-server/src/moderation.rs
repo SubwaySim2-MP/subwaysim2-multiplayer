@@ -19,6 +19,10 @@ pub const STRIKES: usize = 3;
 pub const STRIKE_TIME: Duration = Duration::from_secs(30 * 60);
 pub const STRIKE_PAUSE: Duration = Duration::from_secs(10 * 60);
 
+/// Wrong passwords from one address until it has to wait AUTH_LOCK.
+const AUTH_MAX_FAILURES: u32 = 5;
+const AUTH_LOCK: Duration = Duration::from_secs(60);
+
 /// What a host can change in the config file about players who disturb others (the rest is in
 /// `Traffic`). The limits that keep the server itself alive are fixed.
 #[derive(Debug, Clone)]
@@ -217,6 +221,39 @@ impl Strikes {
     }
 }
 
+/// Who has to wait after too many wrong passwords, by `address_key`.
+#[derive(Default)]
+pub struct PasswordLock {
+    /// how many in a row, and when the last one was
+    failures: HashMap<IpAddr, (u32, Instant)>,
+}
+
+impl PasswordLock {
+    pub fn is_locked(&self, ip: IpAddr) -> bool {
+        self.is_locked_at(ip, Instant::now())
+    }
+
+    fn is_locked_at(&self, ip: IpAddr, now: Instant) -> bool {
+        self.failures.get(&address_key(ip)).is_some_and(|&(n, last)| n >= AUTH_MAX_FAILURES && now.saturating_duration_since(last) < AUTH_LOCK)
+    }
+
+    /// A wrong password: how many in a row that makes.
+    pub fn failed(&mut self, ip: IpAddr) -> u32 {
+        self.failed_at(ip, Instant::now())
+    }
+
+    fn failed_at(&mut self, ip: IpAddr, now: Instant) -> u32 {
+        self.failures.retain(|_, &mut (_, last)| now.saturating_duration_since(last) < AUTH_LOCK);
+        let (n, last) = self.failures.entry(address_key(ip)).or_insert((0, now));
+        (*n, *last) = (*n + 1, now);
+        *n
+    }
+
+    pub fn logged_in(&mut self, ip: IpAddr) {
+        self.failures.remove(&address_key(ip));
+    }
+}
+
 /// Open connections by address.
 #[derive(Clone, Default)]
 pub struct Connections {
@@ -332,6 +369,25 @@ mod tests {
         for mut off in [Strikes::new(0, STRIKE_PAUSE), Strikes::new(3, Duration::ZERO)] {
             assert!((0..9).all(|_| !off.add_at("a", at(0))) && off.paused_at("a", at(0)).is_none(), "switched off");
         }
+    }
+
+    #[test]
+    fn wrong_passwords_lock_the_network() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut l = PasswordLock::default();
+        for i in 1..=5 {
+            assert!(!l.is_locked_at(ip("2001:db8:1:2::1"), at(0)));
+            assert_eq!(l.failed_at(ip(&format!("2001:db8:1:2::{i}")), at(0)), i as u32, "another address of the same home");
+        }
+        assert!(l.is_locked_at(ip("2001:db8:1:2:ffff::9"), at(59)));
+        assert!(!l.is_locked_at(ip("2001:db8:1:3::1"), at(1)), "another network");
+        assert!(!l.is_locked_at(ip("2001:db8:1:2::1"), at(60)), "over");
+        assert_eq!(l.failed_at(ip("203.0.113.7"), at(61)), 1);
+        assert_eq!(l.failures.len(), 1, "old ones are forgotten");
+        assert_eq!((l.failed_at(ip("203.0.113.8"), at(61)), l.failed_at(ip("::ffff:203.0.113.7"), at(62))), (1, 2), "IPv4: each address");
+        l.logged_in(ip("203.0.113.7"));
+        assert_eq!(l.failed_at(ip("203.0.113.7"), at(63)), 1, "counts from the start again");
     }
 
     #[test]

@@ -52,7 +52,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::MapCheck;
-use crate::moderation::{Bans, Bucket, Rules, Strikes};
+use crate::moderation::{Bans, Bucket, PasswordLock, Rules, Strikes};
 use crate::world::World;
 
 use console::{spawn_console, HELP};
@@ -71,9 +71,6 @@ pub const TIMEOUT: f64 = 10.0;
 pub use mp_proto::LOADING_TIMEOUT; // a client loading the map sends nothing for a while
 pub const MAX_NAME_LENGTH: usize = 32;
 pub const MAX_CHAT_LENGTH: usize = 200;
-/// wrong passwords from one address before it has to wait AUTH_LOCK
-pub const AUTH_MAX_FAILURES: u32 = 5;
-pub const AUTH_LOCK: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_millis(50);
 /// waiting messages with which a connection is given up
 const WS_LOST: usize = 20_000;
@@ -218,8 +215,7 @@ pub struct Server {
     udp: Arc<UdpSocket>,
     ws: HashMap<u64, WsPeer>,
     ws_auth: HashMap<u64, WsAuth>,
-    /// wrong passwords by address: (count, last)
-    auth_failures: HashMap<IpAddr, (u32, Instant)>,
+    password_lock: PasswordLock,
     bans: Bans,
     strikes: Strikes,
     /// UDP senders turned away (password; logged once each)
@@ -377,7 +373,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         udp,
         ws: HashMap::new(),
         ws_auth: HashMap::new(),
-        auth_failures: HashMap::new(),
+        password_lock: PasswordLock::default(),
         bans: Bans::default(),
         strikes,
         udp_refused: HashSet::new(),

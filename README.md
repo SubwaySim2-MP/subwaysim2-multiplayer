@@ -97,9 +97,10 @@ server then refuses to ban a player, `kick` still works.
   marks such servers); the plain relay takes `--password` or `MP_PASSWORD`. The password
   never goes over the wire: the server sends a random challenge and the client answers
   with an HMAC of it (`mp-proto/src/auth.rs`), before any game traffic.
-  Five wrong passwords lock an address out for a minute. Over UDP only the game on the
-  server's own PC joins without logging in; other PCs on the LAN use the launcher, which
-  finds such a server by its address (it does not answer the LAN search).
+  Five wrong passwords lock an address out for a minute (of IPv6 its whole /64 network).
+  Over UDP only the game on the server's own PC joins without logging in; other PCs on the
+  LAN use the launcher, which finds such a server by its address (it does not answer the
+  LAN search).
 - **Live map:** `web_map = true` (or `--web-map`), see below.
 - **Mod version:** a game with another protocol version, or with a mod older than the
   server needs (`MIN_MOD_VERSION` in `mp-proto/src/version.rs`), can't join; the game's main
