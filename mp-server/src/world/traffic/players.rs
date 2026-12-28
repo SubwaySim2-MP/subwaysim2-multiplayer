@@ -1,6 +1,6 @@
 //! Player trains: taking over and handing back, position reports, moving back.
 
-use super::train::{Doors, Report, State, Train};
+use super::train::{Doors, Player, Report, State, Train};
 use super::{RemoveReason, Traffic, PLAYER_BACK, PLAYER_BACK_MAX, WAIT_NEAR, WAIT_SPEED};
 use crate::mapdata::SegId;
 use crate::world::selfblock::Occupancy;
@@ -34,16 +34,7 @@ impl Traffic {
             (false, "the train must stand at a stop".to_string())
         } else {
             train.driver = Some(player_id);
-            train.report = None;
-            train.report_new = false;
-            train.player_still = 0.0;
-            train.start_idle();
-            train.turning = (train.cab_rear_leads != train.rear_leads).then_some(0.0);
-            (train.stray, train.stray_for) = (0.0, None);
-            train.furthest = train.odo;
-            (train.room_odo, train.room_back) = (f64::INFINITY, PLAYER_BACK);
-            train.passed_end = None;
-            train.player_doors = train.doors == Doors::Open;
+            train.player = Player::new(train.odo, train.doors == Doors::Open, train.cab_rear_leads != train.rear_leads);
             self.stats.taken_over += 1;
             self.log.push(format!("{}: train {} ({}) taken over by player {}", self.clock, train.id, train.describe(), player_id));
             (true, String::new())
@@ -60,8 +51,8 @@ impl Traffic {
             return false;
         }
         train.driver = None;
-        train.report = None;
-        train.turning = None;
+        train.player.report = None;
+        train.player.turning = None;
         self.stats.handed_back += 1;
         self.log.push(format!("{}: train {} ({}) handed back to the AI", self.clock, train.id, train.describe()));
         if train.parked {
@@ -93,8 +84,8 @@ impl Traffic {
         if train.driver != Some(player_id) {
             return false;
         }
-        train.report = Some(Report { segment, distance, speed: speed.max(0.0), doors });
-        train.report_new = true;
+        train.player.report = Some(Report { segment, distance, speed: speed.max(0.0), doors });
+        train.player.report_new = true;
         // the end the player drives from: the track looks the way the train does, or the other way
         let on_way = |seg: SegId| train.route.contains(&seg) || train.trail.contains(&seg);
         if on_way(segment) {
@@ -110,9 +101,9 @@ impl Traffic {
     pub fn is_near_route(&self, train_id: u16, segment: SegId, distance: f64) -> bool {
         self.trains.get(&train_id).is_some_and(|t| match self.route_distance(t, segment, distance) {
             // the train ahead may have moved on since the last tick
-            Some(ds) if ds > 0.0 => t.odo + ds <= t.room_odo + PLAYER_BACK,
+            Some(ds) if ds > 0.0 => t.odo + ds <= t.player.room_odo + PLAYER_BACK,
             Some(_) if self.distance_behind(t, segment, distance).is_none() => true,
-            _ => self.distance_behind(t, segment, distance).is_some_and(|d| d <= t.room_back.max(PLAYER_BACK)),
+            _ => self.distance_behind(t, segment, distance).is_some_and(|d| d <= t.player.room_back.max(PLAYER_BACK)),
         })
     }
 
@@ -121,7 +112,7 @@ impl Traffic {
     /// PLAYER_BACK_MAX in all, not each time.
     pub(super) fn look_around(&mut self, train: &mut Train) {
         if !self.keep_apart {
-            (train.room_odo, train.room_back) = (f64::INFINITY, PLAYER_BACK_MAX.max(train.short));
+            (train.player.room_odo, train.player.room_back) = (f64::INFINITY, PLAYER_BACK_MAX.max(train.short));
             return;
         }
         self.physical_occupancy(train);
@@ -142,7 +133,7 @@ impl Traffic {
             ahead = near.fold(ahead, f64::min);
             s += self.router.length(seg);
         }
-        let mut back = (PLAYER_BACK_MAX - (train.furthest - train.odo)).max(train.short); // (up to its stop point in any case)
+        let mut back = (PLAYER_BACK_MAX - (train.player.furthest - train.odo)).max(train.short); // (up to its stop point in any case)
         let mut s = 0.0; // m behind the front
         for (seg, lo, hi) in self.router.tail_of(train.front, &train.trail, train.length + back) {
             for (olo, ohi) in others(seg).filter(|o| o.0 < hi && o.1 > lo) {
@@ -154,8 +145,8 @@ impl Traffic {
             s += hi - lo;
         }
         self.physical = Some(physical);
-        train.room_odo = train.odo + (ahead - BODY_GAP).max(0.0);
-        train.room_back = back;
+        train.player.room_odo = train.odo + (ahead - BODY_GAP).max(0.0);
+        train.player.room_back = back;
     }
 
     /// Distance along the train's route from its front to (segment, distance), or None.
@@ -211,7 +202,7 @@ impl Traffic {
         if d < PLAYER_BACK_SIGNAL {
             return false;
         }
-        if train.passed_end.is_some_and(|end| end > train.odo - d) {
+        if train.player.passed_end.is_some_and(|end| end > train.odo - d) {
             return true;
         }
         let (mut at, mut hi, mut left) = (train.trail.len(), train.front.1, d);
@@ -247,7 +238,7 @@ impl Traffic {
         if let Some(t) = train.target.as_mut() {
             *t += moved;
         }
-        let passed = train.passed_end.take().filter(|&end| end > train.odo);
+        let passed = train.player.passed_end.take().filter(|&end| end > train.odo);
         let end = passed.into_iter().chain(self.first_signal_within(train, moved).map(|s| train.odo + s)).reduce(f64::min);
         if let Some(end) = end {
             // before the signal again: whatever it got from there on is void, and is given (and
@@ -272,12 +263,12 @@ impl Traffic {
     pub(super) fn update_player_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {
         let real = if self.clock.timescale > 0.0 { dt / self.clock.timescale } else { 0.0 };
         let mut off = false;
-        if train.report_new {
-            let r = train.report.unwrap();
+        if train.player.report_new {
+            let r = train.player.report.unwrap();
             self.look_around(train);
             let behind = self.distance_behind(train, r.segment, r.distance).or_else(|| self.distance_moved_up(train, r.segment, r.distance));
             let ahead = self.route_distance(train, r.segment, r.distance);
-            let room = train.room_odo - train.odo;
+            let room = train.player.room_odo - train.odo;
             off = match ahead {
                 Some(ds) => ds > room + BODY_INSIDE,
                 None => behind.is_none(),
@@ -285,7 +276,7 @@ impl Traffic {
             match ahead {
                 _ if r.speed <= PLAYER_BACK_SPEED
                     && behind.is_some_and(|d| {
-                        d <= train.room_back && ((PLAYER_BACK..=PLAYER_BACK_MAX).contains(&d) || d < PLAYER_BACK && self.back_before_signal(train, d))
+                        d <= train.player.room_back && ((PLAYER_BACK..=PLAYER_BACK_MAX).contains(&d) || d < PLAYER_BACK && self.back_before_signal(train, d))
                     }) =>
                 {
                     self.move_back(train, behind.unwrap());
@@ -302,15 +293,15 @@ impl Traffic {
                     let ds = ds.min(self.route_length(train)).min(room);
                     if ds > 0.01 {
                         self.advance(train, ds);
-                        train.furthest = train.furthest.max(train.odo);
+                        train.player.furthest = train.player.furthest.max(train.odo);
                     }
                 }
                 _ => {}
             }
             // for the others it stands where it was once it is somewhere else
-            train.speed = if train.stray_for.is_some() && off { 0.0 } else { r.speed };
-            if r.doors != train.player_doors {
-                train.player_doors = r.doors;
+            train.speed = if train.player.stray_for.is_some() && off { 0.0 } else { r.speed };
+            if r.doors != train.player.doors {
+                train.player.doors = r.doors;
                 train.doors = if r.doors { Doors::Open } else { Doors::Closed };
                 if r.doors {
                     self.notify_stop(train);
@@ -319,10 +310,10 @@ impl Traffic {
                 }
             }
         }
-        let speed = train.report.map_or(train.speed, |r| r.speed);
+        let speed = train.player.report.map_or(train.speed, |r| r.speed);
         self.watch_stray(train, off, speed * real, real);
-        train.report_new = false;
-        train.player_still = if speed < 0.05 { train.player_still + dt } else { 0.0 };
+        train.player.report_new = false;
+        train.player.still = if speed < 0.05 { train.player.still + dt } else { 0.0 };
         self.release_behind(train);
         self.watch_idle(train, dt, now);
 
@@ -337,20 +328,20 @@ impl Traffic {
                     train.describe(),
                     -s_eoa
                 ));
-                train.passed_end = Some(train.eoa);
+                train.player.passed_end = Some(train.eoa);
                 train.eoa = train.odo; // count once; authority goes on from here
             }
             self.plan_ahead(train);
             if self.extend_authority(train, occupancy) || train.eoa - train.odo >= WAIT_NEAR || train.speed >= WAIT_SPEED {
                 train.blocked_since = None;
-            } else if train.passed_end.is_none() {
+            } else if train.player.passed_end.is_none() {
                 self.maybe_replan(train, now, occupancy); // the game changes its player's way too
             }
             if train.odo > train.stop_odo + PLAYER_LEFT {
                 (train.short, train.exit_behind) = (0.0, None); // (gone, with its route or without)
             }
             let to_stop = train.target.unwrap_or(f64::INFINITY);
-            if train.player_still >= PLAYER_STOP_STILL && train.exit_behind.is_none() && self.is_at_stop(train) {
+            if train.player.still >= PLAYER_STOP_STILL && train.exit_behind.is_none() && self.is_at_stop(train) {
                 self.arrive(train, now);
             } else if to_stop < -PLAYER_PASSED && train.speed > 0.5 && train.has_way_on() {
                 // drove through without stopping: on to the stop after it
@@ -454,7 +445,7 @@ mod tests {
                         break;
                     }
                 }
-                touched += usize::from(t.room_odo - t.odo < 1.0);
+                touched += usize::from(t.player.room_odo - t.odo < 1.0);
                 tr.player_report(id, p, at.0, at.1, 15.0, false);
             }
             step(&mut tr);
@@ -582,7 +573,7 @@ mod tests {
                 assert!((t.odo - (signal - 5.0)).abs() < 0.01, "train {id}: {} m before the signal", signal - t.odo);
                 assert_eq!(t.front.0, place.0);
                 assert!((t.front.1 - place.1).abs() < 0.01 && t.route[0] == t.front.0 && *t.trail.last().unwrap() == t.front.0);
-                assert!(t.passed_end.is_none());
+                assert!(t.player.passed_end.is_none());
                 let stop_now = t.target.map(|x| t.odo + x);
                 assert!(stop.zip(stop_now).is_some_and(|(a, b)| (a - b).abs() < 0.01), "train {id}: its stop is where it was");
                 let length: f64 = tr.router.tail_of(t.front, &t.trail, t.length).iter().map(|p| p.2 - p.1).sum();

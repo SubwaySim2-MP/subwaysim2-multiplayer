@@ -30,19 +30,19 @@ impl Traffic {
     /// was, and its routes would block the line for good.
     pub(super) fn watch_stray(&mut self, train: &mut Train, off: bool, metres: f64, real: f64) {
         let limit = self.wrong_way_take_back;
-        if limit <= 0.0 || train.report_new && !off {
-            (train.stray, train.stray_for) = (0.0, None);
+        if limit <= 0.0 || train.player.report_new && !off {
+            (train.player.stray, train.player.stray_for) = (0.0, None);
             return;
         }
-        if let Some(s) = train.stray_for {
-            train.stray_for = Some(s + real);
+        if let Some(s) = train.player.stray_for {
+            train.player.stray_for = Some(s + real);
             if s < limit && s + real >= limit {
                 self.offences.push((train.driver.unwrap_or(0), train.id, Offence::Lost));
             }
         } else if off {
-            train.stray += metres;
-            if train.stray >= STRAY_DISTANCE {
-                train.stray_for = Some(0.0);
+            train.player.stray += metres;
+            if train.player.stray >= STRAY_DISTANCE {
+                train.player.stray_for = Some(0.0);
                 self.offences.push((train.driver.unwrap_or(0), train.id, Offence::Astray));
             }
         }
@@ -88,49 +88,49 @@ impl Traffic {
     pub(super) fn watch_idle(&mut self, train: &mut Train, dt: f64, now: f64) {
         let (limit, timescale) = (self.idle_takeover, self.clock.timescale);
         if limit <= 0.0 || timescale <= 0.0 {
-            train.start_idle();
+            train.player.start_idle(train.odo);
             return;
         }
         let real = dt / timescale;
         let walk = train.length / WALK_SPEED;
-        if let Some(s) = train.turning {
+        if let Some(s) = train.player.turning {
             if train.cab_rear_leads == train.rear_leads {
-                train.turning = None;
-                train.start_idle();
+                train.player.turning = None;
+                train.player.start_idle(train.odo);
             } else if s < TURN_TIME + walk {
-                train.turning = Some(s + real);
-                train.start_idle();
+                train.player.turning = Some(s + real);
+                train.player.start_idle(train.odo);
                 return;
             }
         }
-        if !self.may_go(train, now) || train.odo >= train.idle_odo + IDLE_PROGRESS {
-            train.start_idle();
+        if !self.may_go(train, now) || train.odo >= train.player.idle_odo + IDLE_PROGRESS {
+            train.player.start_idle(train.odo);
             return;
         }
-        train.idle_odo = train.idle_odo.min(train.odo); // put back
-        let moved = train.odo - std::mem::replace(&mut train.idle_seen, train.odo);
+        train.player.idle_odo = train.player.idle_odo.min(train.odo); // put back
+        let moved = train.odo - std::mem::replace(&mut train.player.idle_seen, train.odo);
         if moved >= IDLE_SPEED * real {
             return; // on its way: neither longer nor from the start again
         }
         let driver = train.driver.unwrap_or(0);
-        if let Some(s) = train.relieved {
+        if let Some(s) = train.player.relieved {
             // the AI changes ends too, if it has to
             let grace = self.idle_take_back + if train.cab_rear_leads != train.rear_leads { walk + TURN_DEACTIVATE + TURN_ACTIVATE } else { 0.0 };
-            train.relieved = Some(s + real);
+            train.player.relieved = Some(s + real);
             if self.idle_take_back > 0.0 && s < grace && s + real >= grace {
                 self.offences.push((driver, train.id, Offence::Stalled));
             }
             return;
         }
-        let before = train.idle;
-        train.idle += real;
+        let before = train.player.idle;
+        train.player.idle += real;
         let warn_at = limit - IDLE_WARNING.min(limit / 2.0);
-        let left = if train.idle >= limit {
-            train.relieved = Some(0.0);
+        let left = if train.player.idle >= limit {
+            train.player.relieved = Some(0.0);
             self.stats.player_idle += 1;
             self.offences.push((driver, train.id, Offence::Idle));
             0.0
-        } else if before < warn_at && train.idle >= warn_at {
+        } else if before < warn_at && train.player.idle >= warn_at {
             limit - warn_at
         } else {
             return;

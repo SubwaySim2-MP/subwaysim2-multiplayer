@@ -2,7 +2,7 @@
 //! direction.
 
 use super::train::Train;
-use super::{Traffic, END_TO_BOGIE, KMH, PLAYER_BACK, PLAYER_BACK_MAX, SIGNAL_MARGIN, STOPS_SHORT};
+use super::{Traffic, END_TO_BOGIE, KMH, PLAYER_BACK_MAX, SIGNAL_MARGIN, STOPS_SHORT};
 use crate::mapdata::SegId;
 
 pub(super) const BRAKE: f64 = 0.8; // m/s2, service braking used for planning
@@ -392,10 +392,7 @@ impl Traffic {
         train.route = vec![rev];
         train.target = Some(0.0);
         train.stop_odo = train.odo;
-        train.furthest = train.odo;
-        train.room_odo = f64::INFINITY;
-        train.room_back = PLAYER_BACK;
-        train.turning = train.driver.map(|_| 0.0); // the player has to walk to the other cab
+        train.player.train_turned(train.odo, train.driver.is_some());
         train.next_leg = None;
         train.ahead.clear();
         train.ahead_end = false;

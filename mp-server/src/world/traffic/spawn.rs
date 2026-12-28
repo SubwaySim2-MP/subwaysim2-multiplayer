@@ -9,7 +9,7 @@ use rand::{Rng, SeedableRng};
 
 use super::authority::conflicts;
 use super::planning::StopSpec;
-use super::train::{Doors, Held, Leg, State, StopKey, Train};
+use super::train::{Doors, Held, Leg, Player, State, StopKey, Train};
 use super::{RemoveReason, Traffic};
 use crate::gamedata::Timetable;
 use crate::mapdata::SegId;
@@ -199,21 +199,7 @@ impl Traffic {
             held: vec![],
             recent_signals: vec![],
             driver: None,
-            report: None,
-            report_new: false,
-            player_still: 0.0,
-            idle: 0.0,
-            idle_odo: 0.0,
-            idle_seen: 0.0,
-            relieved: None,
-            turning: None,
-            stray: 0.0,
-            stray_for: None,
-            furthest: 0.0,
-            room_odo: f64::INFINITY,
-            room_back: 0.0,
-            passed_end: None,
-            player_doors: false,
+            player: Player::new(0.0, false, false),
             parked: false,
             twin: false,
             next_leg: None,

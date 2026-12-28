@@ -7,7 +7,7 @@ use rand::rngs::StdRng;
 
 use super::cars::CarDraw;
 use super::motion::LimitChange;
-use super::round_half_even;
+use super::{round_half_even, PLAYER_BACK};
 use crate::gamedata::{Stop, Timetable};
 use crate::mapdata::SegId;
 use crate::world::crossings::Lock;
@@ -136,6 +136,75 @@ pub struct Report {
     pub doors: bool,
 }
 
+/// What the server keeps of the player who drives a train. It starts anew with every take-over.
+/// Handed back, `furthest` and `passed_end` still count where the AI's train has to move up.
+#[derive(Debug, Clone)]
+pub(super) struct Player {
+    pub(super) report: Option<Report>,
+    pub(super) report_new: bool,
+    /// s it has been standing
+    pub(super) still: f64,
+    pub(super) doors: bool,
+    /// s (real time) it has been standing with a player although it may go
+    pub(super) idle: f64,
+    /// odo from which it has to get on (IDLE_PROGRESS), and the odo at the last look
+    pub(super) idle_odo: f64,
+    pub(super) idle_seen: f64,
+    /// s (real time) since its driver's game was told to let the AI drive
+    pub(super) relieved: Option<f64>,
+    /// s (real time) a player has been changing ends, until the driver is in the other cab
+    pub(super) turning: Option<f64>,
+    /// m a player has driven where the train has no way, and s (real time) since the warning
+    pub(super) stray: f64,
+    pub(super) stray_for: Option<f64>,
+    /// the furthest it got with this driver in this direction (odo): moving back counts from there
+    pub(super) furthest: f64,
+    /// how far a player's train may move: the odo of the next train ahead, and m backwards
+    pub(super) room_odo: f64,
+    pub(super) room_back: f64,
+    /// the signal at the end of its authority, once a player has passed it (odo)
+    pub(super) passed_end: Option<f64>,
+}
+
+impl Player {
+    /// A player takes over a train at `odo`. `other_cab`: the driver has to change ends first.
+    pub(super) fn new(odo: f64, doors: bool, other_cab: bool) -> Self {
+        Self {
+            report: None,
+            report_new: false,
+            still: 0.0,
+            doors,
+            idle: 0.0,
+            idle_odo: odo,
+            idle_seen: odo,
+            relieved: None,
+            turning: other_cab.then_some(0.0),
+            stray: 0.0,
+            stray_for: None,
+            furthest: odo,
+            room_odo: f64::INFINITY,
+            room_back: PLAYER_BACK,
+            passed_end: None,
+        }
+    }
+
+    /// The train goes the other way from here. With a player, that one has to walk to the other cab.
+    pub(super) fn train_turned(&mut self, odo: f64, driven: bool) {
+        self.furthest = odo;
+        self.room_odo = f64::INFINITY;
+        self.room_back = PLAYER_BACK;
+        self.turning = driven.then_some(0.0);
+    }
+
+    /// Its driver has as long as at first to get on.
+    pub(super) fn start_idle(&mut self, odo: f64) {
+        self.idle = 0.0;
+        self.idle_odo = odo;
+        self.idle_seen = odo;
+        self.relieved = None;
+    }
+}
+
 pub struct Train {
     pub id: u16,
     pub chain: Vec<Arc<Timetable>>,
@@ -225,29 +294,7 @@ pub struct Train {
     /// names of the signals of its last routes, the newest last (interlocking routes' `from`)
     pub(super) recent_signals: Vec<String>,
     pub driver: Option<u16>,
-    pub(super) report: Option<Report>,
-    pub(super) report_new: bool,
-    pub(super) player_still: f64,
-    /// s (real time) it has been standing with a player although it may go
-    pub(super) idle: f64,
-    /// odo from which it has to get on (IDLE_PROGRESS), and the odo at the last look
-    pub(super) idle_odo: f64,
-    pub(super) idle_seen: f64,
-    /// s (real time) since its driver's game was told to let the AI drive
-    pub(super) relieved: Option<f64>,
-    /// s (real time) a player has been changing ends, until the driver is in the other cab
-    pub(super) turning: Option<f64>,
-    /// m a player has driven where the train has no way, and s (real time) since the warning
-    pub(super) stray: f64,
-    pub(super) stray_for: Option<f64>,
-    /// the furthest it got with this driver in this direction (odo): moving back counts from there
-    pub(super) furthest: f64,
-    /// how far a player's train may move: the odo of the next train ahead, and m backwards
-    pub(super) room_odo: f64,
-    pub(super) room_back: f64,
-    pub(super) player_doors: bool,
-    /// the signal at the end of its authority, once a player has passed it (odo)
-    pub(super) passed_end: Option<f64>,
+    pub(super) player: Player,
     pub parked: bool,
     /// could not appear because the same trip is on the way already
     pub(super) twin: bool,
@@ -431,14 +478,6 @@ impl Train {
 
     /// Background traffic: the game keeps the trip out of its menus, but the train runs and
     /// is seen as any other. Players can't take it over.
-    /// Its driver has as long as at first to get on.
-    pub(super) fn start_idle(&mut self) {
-        self.idle = 0.0;
-        self.idle_odo = self.odo;
-        self.idle_seen = self.odo;
-        self.relieved = None;
-    }
-
     pub fn is_hidden(&self) -> bool {
         self.trip().is_none_or(|t| t.hidden)
     }

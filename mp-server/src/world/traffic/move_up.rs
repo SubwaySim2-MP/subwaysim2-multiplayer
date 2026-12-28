@@ -142,7 +142,7 @@ impl Traffic {
         let keep_apart = std::mem::replace(&mut self.keep_apart, true);
         self.look_around(train);
         self.keep_apart = keep_apart;
-        let metres = train.short.min(train.room_back);
+        let metres = train.short.min(train.player.room_back);
         if metres < train.odo - exit + EXIT_CLEAR {
             // another train stands there: as soon as it is gone
             train.waiting_for = Some(PAST_EXIT);
@@ -417,7 +417,7 @@ mod tests {
         let mut t = s.tr.trains.remove(&other).unwrap();
         (t.front, t.trail, t.route, t.length) = ((s.at.0, s.at.1 + 8.0), vec![s.at.0], vec![s.at.0], 6.0);
         (t.state, t.driver, t.parked) = (State::Dwell, Some(99), true);
-        (t.report, t.report_new) = (None, false);
+        (t.player.report, t.player.report_new) = (None, false);
         s.tr.cancel_all_routes(&mut t);
         t.held.clear();
         t.reserved.clear();
