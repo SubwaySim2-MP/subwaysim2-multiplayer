@@ -1,7 +1,7 @@
 ---@type ContentManager_Mod
 return {
 	title			= "SWS2_Multiplayer",
-	version			= "0.9.26",
+	version			= "0.9.27",
 	description		= "Multiplayer: join a server and take over AI trains; traffic, time, weather and the players themselves are shared",
 	author			= "UBahnSimBerlin",
 	targetGame		= "SubwaySim2",
@@ -12,6 +12,7 @@ return {
 		"MP_Texts.lua",
 		"MP_Settings.lua",
 		"MP_Protocol.lua",
+		"MP_Dlc.lua",
 		"MP_Net.lua",
 		"MP_Doors.lua",
 		"MP_World.lua",

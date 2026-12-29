@@ -5,6 +5,7 @@ AnnouncementSpeakers._playNext c661dd70b0df2d57
 AnnouncementSpeakers._stopChannel b2d966cf63603fdc
 AnnouncementSpeakers.playOnTrain c6e1469767361777
 AudioManager.setHornState 8496634e421cd2a7
+BaseCab.setCurrentUser fa35342aacfa6536
 BaseCab.updateCharacterVisibility a21cbeed3059a141
 ControlCenter._spawnTrainForTimetableAsync 735c292d858c520e
 ControlCenter.fastForwardUntilFunc 717dffb065fe1f36

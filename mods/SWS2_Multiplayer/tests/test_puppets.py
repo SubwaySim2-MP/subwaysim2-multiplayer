@@ -650,7 +650,7 @@ def main():
     global L
     L = lj.LuaRuntime(unpack_returned_tuples=True)
     L.execute(STUBS)
-    for script in ("MP_Texts.lua", "MP_Doors.lua", "MP_Identity.lua", "MP_Puppets.lua", "MP_Vehicle.lua", "MP_Use.lua"):
+    for script in ("MP_Texts.lua", "MP_Dlc.lua", "MP_Doors.lua", "MP_Identity.lua", "MP_Puppets.lua", "MP_Vehicle.lua", "MP_Use.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
     load_patches(L)
@@ -1677,6 +1677,50 @@ def main():
     L.execute("MP_World.trains[7] = nil")
     run(0.5)
     check(L.eval("MP_Puppets.puppets[7]") is None, "gone with the server's train")
+
+    print("== a DLC this player doesn't have")
+    L.execute('''missingDlcs = { SubwaySim_Berlin_G1E = true, SubwaySim_Berlin_U4 = true }
+      Platform = { isPluginLoaded = function(name) return not missingDlcs[name] end }
+      g_contentManager = { getDataTable = function(self, kind, prefix, name)
+        if name:find("G1E") then return { contentName = name, dlcName = "SubwaySim_Berlin_G1E" } end
+        return { contentName = name }
+      end }
+      MP_Dlc.freeTrain = function(id, composition, base)
+        MP_World.trains[id] = { id = id, line = "U4", composition = composition, baseComposition = base, load = 0, doors = "open",
+          tripKey = "none", tripDay = 20803, stopIndex = 2, segment = 1, distance = 200, speed = 0, updatedAt = clock }
+      end
+      spawnedAs = function(id) return MP_Puppets.puppets[id].composition.name end
+      plainPrompt = function(id)
+        local c = MP_Puppets.puppets[id].composition
+        local seat = { currentUser = "player", getVehicle = function() return { getTrainComposition = function() return c end } end }
+        function seat:setCurrentUser(u) self.currentUser = u end
+        freePlay.question = nil
+        MP_Takeover:prompt(freePlay, seat)
+        return seat.currentUser
+      end
+      MP_Dlc.freeTrain(7, "mods.Repaints.G1E_Red_2x", "Berlin_G1E_2x_NP")
+      MP_Dlc.freeTrain(8, "mods.Repaints.A3L92_Red_2x", "Berlin_A3L92_2x")''')
+    run(0.5)
+    check(L.eval("spawnedAs(7)") == "Berlin_G1E_2x_NP", "a repaint of its train: the game's stand-in instead")
+    check(L.eval("spawnedAs(8)") == "mods.Repaints.A3L92_Red_2x", "other repaints as the server picked them")
+    L.execute('''u4 = setmetatable({ id = "u4", dlcName = "SubwaySim_Berlin_U4" }, TT)
+      plain = setmetatable({ id = "plain" }, TT)
+      MP_Puppets.puppets[8].composition.timetable = u4''')
+    check(L.eval("MP_Takeover.canTakeOver(8)") is False and L.eval("MP_Puppets.puppets[8].controller:allowUserInteractions()") is True,
+          "a trip on its line: not to be taken over, but the cab can be entered")
+    check(L.eval("plainPrompt(8)") is None and L.eval("lastMessage()") == 'To drive this train you need the DLC "Berlin U4".'
+          and L.eval("freePlay.question") is None, "there the player is told which DLC, and gets up")
+    L.execute("MP_Puppets.puppets[8].composition.timetable = plain")
+    check(L.eval("MP_Takeover.canTakeOver(8)") is True and L.eval("plainPrompt(8)") == "player" and L.eval("freePlay.question") is not None,
+          "a trip elsewhere: asked as always")
+    L.execute('''MP_Puppets.puppets[8].composition.vehicles[2].dataTable = { contentName = "Berlin_G1E_A_NP", dlcName = "SubwaySim_Berlin_G1E" }''')
+    check(L.eval("MP_Takeover.canTakeOver(8)") is False, "one car of its trains is enough")
+    L.execute("plain.followup = u4")
+    check(L.eval("MP_Takeover.nextService(plain)") is None, "the next service needs it: the train goes back to the server")
+    L.execute("missingDlcs = {}")
+    check(L.eval("MP_Takeover.canTakeOver(8)") is True and L.eval("MP_Takeover.nextService(plain) == u4"), "with the DLCs nothing changes")
+    L.execute("MP_World.trains[7], MP_World.trains[8], Platform, g_contentManager = nil, nil, nil, nil")
+    run(0.5)
 
     print("== a train without a composition is not spawned")
     L.execute('MP_World.trains[6] = { id = 6, composition = "", hidden = false, segment = 1, distance = 10, speed = 0, updatedAt = clock }')

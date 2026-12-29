@@ -107,12 +107,24 @@ function MP_Takeover.isBackground(trainId)
 	return train ~= nil and train.hidden == true;
 end;
 
+--- The DLC this game would need for the player to drive the train, or nil (MP_Dlc).
+function MP_Takeover.missingDlc(trainId)
+	local puppet = MP_Puppets.puppets[trainId];
+	return puppet ~= nil and MP_Dlc.ofTrain(puppet.composition) or nil;
+end;
+
 --- A server train can be taken over while it stands at a stop with open doors and
 --- nobody drives it. (The server checks again.)
-function MP_Takeover.canTakeOver(trainId)
+function MP_Takeover.isFree(trainId)
 	local train = MP_World.trains[trainId];
 	return train ~= nil and not MP_Takeover.isBackground(trainId) and train.driverId == nil and train.doors == "open"
 		and MP_Takeover.driving == nil and MP_Takeover.pending == nil;
+end;
+
+--- Can this player take it over? Without its DLC they may still go into its cab: there they are
+--- told why not (prompt, Patches/BaseCab).
+function MP_Takeover.canTakeOver(trainId)
+	return MP_Takeover.isFree(trainId) and MP_Takeover.missingDlc(trainId) == nil;
 end;
 
 --- The train this client drives, or nil.
@@ -201,6 +213,12 @@ function MP_Takeover:prompt(freePlay, cab)
 
 	if train == nil or composition.timetable == nil then
 		freePlay:showMessage(train == nil and "$SSB_FreePlay_TargetTrainUnavailable" or "$SSB_FreePlay_AITrainNoService");
+		leaveSeat();
+		return;
+	end;
+	local missing = MP_Takeover.missingDlc(trainId);
+	if missing ~= nil then
+		freePlay:showMessage(T("$MP_Takeover_NeedsDlc", MP_Dlc.title(missing)));
 		leaveSeat();
 		return;
 	end;
@@ -625,10 +643,11 @@ end;
 -- the next service
 
 --- The service the train goes on with after this one, or nil. The server moves the train on
---- to the same one by itself (it plans by the same follow-ups). Being parked is no service.
+--- to the same one by itself (it plans by the same follow-ups). Being parked is no service,
+--- and one that needs a DLC this game doesn't have is left to the server.
 function MP_Takeover.nextService(timetable)
 	local nextTimetable = timetable ~= nil and timetable:getUniqueFollowupTimetable() or nil;
-	if nextTimetable == nil or nextTimetable:isParking() then
+	if nextTimetable == nil or nextTimetable:isParking() or MP_Dlc.ofTimetable(nextTimetable) ~= nil then
 		return nil;
 	end;
 	return nextTimetable;

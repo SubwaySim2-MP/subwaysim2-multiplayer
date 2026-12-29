@@ -35,7 +35,7 @@ def client():
     L = lj.LuaRuntime(unpack_returned_tuples=True)
     L.execute(base.STUBS)
     # the real store and clock instead of the stubs
-    for script in ("MP_Texts", "MP_Config", "MP_Protocol", "MP_Doors", "MP_World", "MP_Session", "MP_Identity", "MP_Puppets", "MP_Vehicle"):
+    for script in ("MP_Texts", "MP_Dlc", "MP_Config", "MP_Protocol", "MP_Doors", "MP_World", "MP_Session", "MP_Identity", "MP_Puppets", "MP_Vehicle"):
         with open(os.path.join(base.LUA_DIR, script + ".lua"), encoding="utf-8") as f:
             L.execute(f.read())
     load_patches(L)

@@ -45,7 +45,7 @@ PATCHED = {
     "Interaction": "InteractableManager.onInteraction",
     "InputHints": "InteractableManager.updateInteractableInfo InteractableManager.onInteraction",
     "PlayerCharacter": "PlayerCharacter.updateInput PlayerCharacter.setCurrentUser PlayerCharacter.teleportTo",
-    "BaseCab": "BaseCab.updateCharacterVisibility",
+    "BaseCab": "BaseCab.updateCharacterVisibility BaseCab.setCurrentUser",
 }
 
 fails = []
@@ -199,6 +199,39 @@ def game(update):
               + (f"; gone: {', '.join(gone)}" if gone else "") + (f"; changed: {', '.join(changed)}" if changed else ""))
 
 
+# ----------------------------------------------------------------------------
+# a cab of a train with stand-ins of a missing DLC
+
+def cab_entry():
+    print("== sitting down in a train with stand-ins of a missing DLC")
+    L = lj.LuaRuntime(unpack_returned_tuples=True)
+    L.execute(r"""
+messages, multiplayer = {}, true
+MP_GameMode = { isMultiplayerScenario = function() return multiplayer end }
+MP_Takeover = { internal = {} }
+g_scenario = { freePlay = { showMessage = function(_, text) messages[#messages + 1] = text end } }
+Platform = { isPluginLoaded = function(name) return name ~= "SubwaySim_Berlin_A3E" end }
+BaseCab = { setCurrentUser = function(self, user, noEvent) self.currentUser, self.noEvent = user, noEvent end }
+function cabOf(dlcName)
+    local cars = { { dataTable = {} }, { dataTable = { dlcName = dlcName } } }
+    local train = { foreachVehicle = function(_, func) for _, car in ipairs(cars) do func(car) end end }
+    return setmetatable({ getVehicle = function() return { getTrainComposition = function() return train end } end }, { __index = BaseCab })
+end
+""")
+    for script in ("MP_Texts.lua", "MP_Dlc.lua", os.path.join("Patches", "BaseCab.lua")):
+        with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
+            L.execute(f.read())
+    L.execute("cab = cabOf('SubwaySim_Berlin_A3E'); cab:setCurrentUser('me')")
+    check(L.eval("cab.currentUser") is None and L.eval("messages[1]") == 'To drive this train you need the DLC "Berlin A3E".',
+          "the player stays outside and is told which DLC it needs")
+    L.execute("cab.currentUser = 'me'; cab:setCurrentUser(nil, true)")
+    check(L.eval("cab.currentUser") is None and L.eval("cab.noEvent") is True, "getting up always works")
+    L.execute("cab = cabOf('SubwaySim_Berlin_G1E'); cab:setCurrentUser('me')")
+    check(L.eval("cab.currentUser") == "me" and L.eval("#messages") == 1, "a train of a DLC they have: as always")
+    L.execute("multiplayer = false; cab = cabOf('SubwaySim_Berlin_A3E'); cab:setCurrentUser('me')")
+    check(L.eval("cab.currentUser") == "me", "in singleplayer the game's own code runs")
+
+
 def main():
     listed = {name[len("Patches/"):-len(".lua")] for name in patch_scripts()}
     files = {name[:-len(".lua")] for name in os.listdir(os.path.join(LUA_DIR, "Patches"))}
@@ -206,6 +239,7 @@ def main():
           "every patch file is in mod.lua and in this test's list")
     workaround()
     hints()
+    cab_entry()
     if GAME_LUA:
         game("--update" in sys.argv)
     else:

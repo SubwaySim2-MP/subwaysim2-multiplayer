@@ -1483,9 +1483,10 @@ function MP_PuppetController:mirrorDoors(state, dt)
 	return false;
 end;
 
---- Cab doors, cab and train interactions: only where the train may be taken over.
+--- Cab doors, cab and train interactions: only where the train may be taken over, or could be
+--- with the DLC it needs.
 function MP_PuppetController:allowUserInteractions()
-	return MP_Takeover ~= nil and MP_Takeover.canTakeOver(self.trainId);
+	return MP_Takeover ~= nil and MP_Takeover.isFree(self.trainId);
 end;
 
 --- Called by the composition when a timetable is assigned (TrainComposition:onTimetableStarted).
@@ -1545,11 +1546,15 @@ function MP_Puppets:spawn(train)
 		return false;
 	end;
 
-	local ok, composition = MP_Identity.create(train, MP_Puppets.create, g_controlCenter, train, train.composition);
+	local name, base = train.composition, train.baseComposition;
+	-- a repaint may take its models from the DLC its train belongs to: without that, the game's stand-in
+	if base ~= nil and base ~= name and MP_Dlc.ofContent(base) ~= nil then
+		name = base;
+	end;
+	local ok, composition = MP_Identity.create(train, MP_Puppets.create, g_controlCenter, train, name);
 	-- a repaint the server picked but this game does not have: the composition the
 	-- timetable asked for
-	local base = train.baseComposition;
-	if (not ok or composition == nil) and base ~= nil and base ~= "" and base ~= train.composition then
+	if (not ok or composition == nil) and base ~= nil and base ~= "" and base ~= name then
 		if not self.warned[train.composition] then
 			self.warned[train.composition] = true;
 			log("Repaint %s not available (%s): using %s", train.composition, tostring(ok and "not found" or composition), base);

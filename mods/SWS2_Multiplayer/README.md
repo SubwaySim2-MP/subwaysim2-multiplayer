@@ -28,6 +28,11 @@ Train** gives it back to the server. Pass a red signal and the screen goes dark 
 moment: your train is back in front of it. In the pause menu, **Leave Server** closes the game
 and **Reconnect** joins the same server again.
 
+You can join without the DLCs the server's trains are from. You then see the game's own stand-ins for those
+trains: they run where everybody else sees them, but you can't board or drive them. Trips on the U4 can only
+be driven with its DLC. All other trains are yours to take over; in a cab you can't use, the game says which
+DLC is missing.
+
 Other players appear as their career driver character (the one picked in the game's
 career profile) with their name above them, within 500 m of you. In a train they ride
 along in their car; in a cab they are the driver you see through the window.

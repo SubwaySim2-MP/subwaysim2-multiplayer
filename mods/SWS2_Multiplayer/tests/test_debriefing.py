@@ -294,7 +294,7 @@ def main():
     L = lj.LuaRuntime(unpack_returned_tuples=True)
     L.execute(base.STUBS)
     L.execute("MP_Msg.PLAYER_DOORS, MP_Msg.PLAYER_VEHICLE = 55, 56")
-    for script in ("MP_Texts", "MP_Doors", "MP_Identity", "MP_Puppets", "MP_Vehicle", "MP_Takeover", "MP_Debriefing"):
+    for script in ("MP_Texts", "MP_Dlc", "MP_Doors", "MP_Identity", "MP_Puppets", "MP_Vehicle", "MP_Takeover", "MP_Debriefing"):
         with open(os.path.join(base.LUA_DIR, script + ".lua"), encoding="utf-8") as f:
             L.execute(f.read())
     load_patches(L)
