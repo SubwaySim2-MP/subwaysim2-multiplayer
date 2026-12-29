@@ -281,6 +281,8 @@ impl Traffic {
                     }
                     let ds = ds.min(self.route_length(train)).min(room);
                     if ds > 0.01 {
+                        // the limits follow the signs as for any train: the AI may take over
+                        self.pass_signs(train, 0.0, ds);
                         self.advance(train, ds);
                         train.player.furthest = train.player.furthest.max(train.odo);
                     }
@@ -490,6 +492,56 @@ mod tests {
             }
         }
         assert!(inside, "keep_apart = false changes nothing");
+    }
+
+    /// The speed signs a player's train passes count for it. Else the AI that takes it over
+    /// keeps a limit the train left long ago: the 15 of the dead end at Warschauer Straße.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn a_players_train_follows_the_speed_signs() {
+        let Some(mut tr) = berlin(14.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        };
+        let slow = |t: &Train| t.sign_limit.is_some_and(|v| v < 16.0 * super::super::KMH);
+        let mut found = None;
+        for _ in 0..(20 * 120) {
+            step(&mut tr);
+            let there = |t: &&Train| {
+                t.state == State::Dwell && !t.is_hidden() && !t.turn_pending && slow(t) && t.stop().is_some_and(|s| s.station == "WA")
+            };
+            found = tr.trains.values().find(there).map(|t| t.id);
+            if found.is_some() {
+                break;
+            }
+        }
+        let id = found.expect("a train at Warschauer Straße that came in past a 15 sign");
+        assert!(tr.take_over(id, 1).0);
+        let from = tr.trains[&id].odo;
+        for _ in 0..2400 {
+            let t = &tr.trains[&id];
+            if t.odo - from > 600.0 {
+                break;
+            }
+            // 6 m on along its way
+            let (mut left, mut at) = (t.front.1 + 6.0, t.front);
+            for &seg in &t.route {
+                at = (seg, left.min(tr.router.length(seg)));
+                left -= tr.router.length(seg);
+                if left <= 0.0 {
+                    break;
+                }
+            }
+            tr.player_report(id, 1, at.0, at.1, 12.0, false);
+            step(&mut tr);
+        }
+        let train = &tr.trains[&id];
+        assert!(train.odo - from > 600.0, "driven {:.0} m", train.odo - from);
+        assert!(!slow(train), "still under {:?} m/s", train.sign_limit);
     }
 
     /// A player who passed a red signal is put back before it by the client: the server's
