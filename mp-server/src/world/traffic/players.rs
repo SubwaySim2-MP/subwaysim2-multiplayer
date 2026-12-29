@@ -298,6 +298,11 @@ impl Traffic {
                     self.notify_stop(train);
                 } else {
                     self.notify_depart(train);
+                    // closed after its time had come: it counts as on its way already, and the
+                    // stop it heads for is not the one it leaves
+                    if train.state == State::Running {
+                        self.notify_stop(train);
+                    }
                 }
             }
         }
@@ -492,6 +497,57 @@ mod tests {
             }
         }
         assert!(inside, "keep_apart = false changes nothing");
+    }
+
+    /// A player who closes the doors after the train counts as gone, its time having come, is
+    /// still at that stop: the clients must not take the next one as departed from, or its
+    /// boards drop the train.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn doors_closed_late_leave_the_next_stop_ahead() {
+        let Some(mut tr) = berlin(14.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        let step = |tr: &mut Traffic| {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        };
+        for _ in 0..1200 {
+            step(&mut tr);
+        }
+        let id = tr
+            .trains
+            .values()
+            .find(|t| {
+                t.state == State::Dwell && !t.parked && !t.is_hidden() && !t.turn_pending && t.has_way_on() && t.stop_index > 0
+                    && t.stop_index + 2 < t.trip().unwrap().real.len()
+            })
+            .expect("a train at a stop on its way")
+            .id;
+        assert!(tr.take_over(id, 1).0);
+        let at = tr.trains[&id].front;
+        tr.player_report(id, 1, at.0, at.1, 0.0, true);
+        step(&mut tr);
+        let now = tr.clock.minutes;
+        let train = tr.trains.get_mut(&id).unwrap();
+        (train.depart_at, train.ready_at) = (now, now);
+        tr.events.clear();
+        step(&mut tr);
+        assert_eq!(tr.trains[&id].state, State::Running, "it counts as gone with its doors open");
+        tr.player_report(id, 1, at.0, at.1, 0.0, false);
+        step(&mut tr);
+        // as the clients keep it: TRAIN_STOP names the stop, TRAIN_DEPART says it has left that one
+        let (mut stop, mut departed) = (None, false);
+        for (kind, d) in tr.events.iter().filter(|e| e.1.int("trainId") == id as i64) {
+            match *kind {
+                msg::TRAIN_STOP => (stop, departed) = (Some(d.int("stopIndex")), false),
+                msg::TRAIN_DEPART => departed = true,
+                _ => {}
+            }
+        }
+        assert_eq!(stop, Some(tr.stop_message(&tr.trains[&id]).int("stopIndex")));
+        assert!(!departed, "the stop it is on its way to counts as departed");
     }
 
     /// The speed signs a player's train passes count for it. Else the AI that takes it over
