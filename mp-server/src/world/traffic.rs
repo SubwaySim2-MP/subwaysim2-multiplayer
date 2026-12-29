@@ -43,6 +43,7 @@ mod authority;
 mod cars;
 mod conduct;
 mod detours;
+mod forecast;
 mod layout;
 mod locks;
 mod messages;
@@ -77,6 +78,7 @@ use train::Held;
 
 pub use cars::CarDraw;
 pub use conduct::Offence;
+pub use forecast::Late;
 pub use layout::Layout;
 pub use planning::NO_WAY;
 pub use stats::Stats;
@@ -167,6 +169,10 @@ pub struct Traffic {
     locks: HashMap<SegId, Vec<(f64, f64, u16, bool)>>,
     switches: Switches,
     physical: Option<Occupancy>,
+    /// how long the runs between stops take, as the server's trains made them (forecast.rs)
+    runs: forecast::Runs,
+    /// minute of the last look at the delays (forecast.rs)
+    delays_at: f64,
     /// the trains under way when the world started have appeared
     started: bool,
     pub off_map_stations: Vec<String>,
@@ -217,6 +223,8 @@ impl Traffic {
             locks: HashMap::new(),
             switches: Switches::new(map.clone()),
             physical: None,
+            runs: Default::default(),
+            delays_at: f64::MIN,
             started: false,
             off_map_stations: off_map,
             map,
@@ -248,6 +256,7 @@ impl Traffic {
                 self.trains.insert(id, train);
             }
         }
+        self.tell_delays();
     }
 
     fn update_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {

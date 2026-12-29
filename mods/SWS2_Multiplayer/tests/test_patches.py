@@ -46,6 +46,10 @@ PATCHED = {
     "InputHints": "InteractableManager.updateInteractableInfo InteractableManager.onInteraction",
     "PlayerCharacter": "PlayerCharacter.updateInput PlayerCharacter.setCurrentUser PlayerCharacter.teleportTo",
     "BaseCab": "BaseCab.updateCharacterVisibility BaseCab.setCurrentUser",
+    "Boards": "Timetable.getTimeUntilDeparture PlatformAnnouncements._evaluate "
+              "Berlin_PlatformInfoScreen.buildDepartureEntries Berlin_PlatformInfoScreen.isDelayedDeparture "
+              "Berlin_PlatformInfoScreen.renderEntries HHA_PlatformInfoScreen.update "
+              "HHA_PlatformInfoScreen.showPassengerService HHA_PlatformInfoScreen.setDisplayData",
 }
 
 fails = []

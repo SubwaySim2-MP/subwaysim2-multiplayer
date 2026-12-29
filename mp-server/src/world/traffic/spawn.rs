@@ -216,6 +216,8 @@ impl Traffic {
             turn_pending: false,
             departure_offsets: vec![],
             waiting_for: None,
+            left: None,
+            told_late: Vec::new(),
         }
     }
 

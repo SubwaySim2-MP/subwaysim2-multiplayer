@@ -524,6 +524,9 @@ function MP_GameMode:updateNoPause(dt)
 		self.startedFor, self.loadingFor = nil, nil;
 		return;
 	end;
+	if MP_GameMode.installBoards ~= nil then			-- Patches/Boards
+		MP_GameMode.installBoards();
+	end;
 
 	local server = MP_Session.server;
 	if self.startedFor == server then

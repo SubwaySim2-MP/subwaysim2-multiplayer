@@ -62,6 +62,7 @@ impl Traffic {
         });
         if train.state != State::Dwell {
             train.passed_stop = left.map(|stop| (stop, train.odo));
+            train.left = left.map(|stop| (stop, self.clock.minutes));
         }
     }
 
@@ -199,7 +200,7 @@ impl Traffic {
 
     /// min a train stands at least at a stop with doors, also where they stay shut
     /// (TrainAIController.updateWaitForDeparture: boardingTime).
-    fn min_dwell(stop: &Stop) -> f64 {
+    pub(super) fn min_dwell(stop: &Stop) -> f64 {
         if stop.open_doors && stop.stop_at_station { MIN_DWELL / 60.0 } else { 0.0 }
     }
 
@@ -332,6 +333,11 @@ impl Traffic {
         train.state = State::Dwell;
         train.speed = 0.0;
         train.stopped_since = Some(now);
+        if let Some((from, at)) = train.left.take() {
+            if train.driver.is_none() {
+                self.learn_run(train, from, train.stop_key(), now - at);
+            }
+        }
         let stop = train.stop().unwrap().clone();
         if train.driver.is_some() {
             self.notify_stop(train); // the player opens the doors himself

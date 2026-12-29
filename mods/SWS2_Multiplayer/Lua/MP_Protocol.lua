@@ -46,6 +46,7 @@ MP_Msg = {
 	ROUTE_CANCEL	= 36,	-- server -> clients: that route is no longer wanted (path changed)
 	TRAIN_VEHICLE	= 37,	-- server -> clients: lights, cabs, announcements of a player's train, as far as seen
 	TRAIN_PLATFORM	= 38,	-- server -> clients: a train uses another platform at a stop ahead than its timetable has
+	TRAIN_DELAY		= 39,	-- server -> clients: how late a train departs from the stops ahead, for the departure boards
 	TAKEOVER_REQUEST = 50,	-- client -> server: I want to drive this train
 	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
 	HANDBACK		= 52,	-- client -> server: the AI may drive it again
@@ -102,6 +103,8 @@ MP_Protocol.SCHEMA = {
 								{"shownAspect", "str"}, {"shownSpeed", "u16"} },
 	[MP_Msg.ROUTE_CANCEL]	= { {"trainId", "u16"}, {"signal", "str"} },
 	[MP_Msg.TRAIN_PLATFORM]	= { {"trainId", "u16"}, {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"platform", "str"} },
+	-- the whole list each time; from stopIndex of a trip on (up to its next entry), late in seconds
+	[MP_Msg.TRAIN_DELAY]		= { {"trainId", "u16"}, {"delays", "list", { {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"late", "u16"} } } },
 	[MP_Msg.TAKEOVER_REQUEST]	= { {"trainId", "u16"} },
 	[MP_Msg.TAKEOVER_REPLY]	= { {"trainId", "u16"}, {"ok", "u8"}, {"reason", "str"} },
 	[MP_Msg.HANDBACK]		= { {"trainId", "u16"} },

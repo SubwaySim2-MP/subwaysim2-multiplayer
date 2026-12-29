@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rand::rngs::StdRng;
 
 use super::cars::CarDraw;
+use super::forecast::Late;
 use super::motion::LimitChange;
 use super::PLAYER_BACK;
 use crate::gamedata::{Stop, Timetable};
@@ -324,9 +325,18 @@ pub struct Train {
     pub(super) departure_offsets: Vec<(usize, f64)>,
     /// why the next route is not set (the game's reason)
     pub waiting_for: Option<&'static str>,
+    /// the stop it last left, and at which minute
+    pub(super) left: Option<(StopKey, f64)>,
+    /// the delays the clients have been told of (forecast.rs)
+    pub(super) told_late: Vec<Late>,
 }
 
 impl Train {
+    /// Have the clients been told that it runs late?
+    pub fn is_late(&self) -> bool {
+        !self.told_late.is_empty()
+    }
+
     /// At a stop with open doors.
     pub fn stands_open(&self) -> bool {
         self.state == State::Dwell && self.doors == Doors::Open

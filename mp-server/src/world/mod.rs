@@ -336,6 +336,9 @@ impl World {
             for d in self.traffic.platform_messages(train) {
                 out.push(Out::reliable(msg::TRAIN_PLATFORM, d));
             }
+            if train.is_late() {
+                out.push(Out::reliable(msg::TRAIN_DELAY, self.traffic.delay_message(train)));
+            }
             if let Some(driver) = train.driver {
                 out.push(Out::reliable(msg::TRAIN_CONTROL, Data::new().with("trainId", train.id).with("playerId", driver)));
             }

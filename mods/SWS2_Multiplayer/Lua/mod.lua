@@ -1,7 +1,7 @@
 ---@type ContentManager_Mod
 return {
 	title			= "SWS2_Multiplayer",
-	version			= "0.9.29",
+	version			= "0.9.30",
 	description		= "Multiplayer: join a server and take over AI trains; traffic, time, weather and the players themselves are shared",
 	author			= "UBahnSimBerlin",
 	targetGame		= "SubwaySim2",
@@ -33,6 +33,7 @@ return {
 		"MP_Activity.lua",
 		-- everything that changes game (or map mod) code, after the modules it belongs to
 		"Patches/ControlCenter.lua",
+		"Patches/Boards.lua",
 		"Patches/Signals.lua",
 		"Patches/FreePlayController.lua",
 		"Patches/Coupling.lua",

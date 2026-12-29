@@ -26,6 +26,8 @@ function MP_World:reset()
 	self.clock		= nil;		-- { day, minute, timescale, weather, receivedAt }
 	self.trains		= {};		-- trainId -> { id, line, service, composition, length, hidden, load, doors, segment, distance, speed, accel, updatedAt, validAt }
 								-- doors: "closed", "open" (stopped, doors released) or "closing"; load: percent of the seats
+								-- delays: how late it departs from the stops ahead (TRAIN_DELAY), for the departure boards
+	self.delayIndex	= nil;
 	self.trainCount	= 0;
 	self.routes		= {};		-- "trainId:signal" -> { trainId, signal, route, target, receivedAt }: signal routes set by the server
 	self.routeCount	= 0;
@@ -327,6 +329,14 @@ function MP_World:onReliableMessage(msgType, data)
 		end;
 		return true;
 
+	elseif msgType == MP_Msg.TRAIN_DELAY then
+		local train = self.trains[data.trainId];
+		if train ~= nil then
+			train.delays	= data.delays;
+			self.delayIndex	= nil;
+		end;
+		return true;
+
 	elseif msgType == MP_Msg.ROUTE_CANCEL then
 		self:removeRoute(routeKey(data.trainId, data.signal));
 		return true;
@@ -400,7 +410,7 @@ local function isSameStation(a, b)
 end;
 
 --- Does any part of the server train's game train stand at a platform of the station?
-local function isInStation(train, station)
+function MP_World:isInStation(train, station)
 	local puppet = MP_Puppets.puppets ~= nil and MP_Puppets.puppets[train.id] or nil;
 	if puppet == nil or station == nil then
 		return false;
@@ -431,7 +441,7 @@ function MP_World:hasDeparted(timetable, stopIndex)
 	-- doors shut, or a player's train the server has sent to the next stop already
 	if stopIndex >= train.stopIndex - 1 then
 		local stop = timetable:getStop(stopIndex);
-		return stop == nil or not isInStation(train, stop.station);
+		return stop == nil or not self:isInStation(train, stop.station);
 	end;
 	return true;
 end;
@@ -513,13 +523,104 @@ local function shownTime(info)
 	return info.timeUntilDeparture;
 end;
 
---- ControlCenter:getNextDepartures with the server trains at the platforms first.
+-- Departure boards: a late train departs at its timetable's time plus the delay the server
+-- sends (TRAIN_DELAY). Only boards and announcements see that: while they work out their
+-- times (onBoards), timetables give the expected departure (Patches/Boards). Driving tasks,
+-- HUD, AI and the timetables themselves keep the planned one.
+
+MP_World.LATE_MARK		= 2;	-- min from which the boards say that a train is late
+local DELAY_INDEX_TIME	= 1;	-- s the timetables of the delayed trips are kept
+
+local function leaveBoards(ok, ...)
+	MP_World.forecasting = MP_World.forecasting - 1;
+	if not ok then
+		error((...), 0);
+	end;
+	return ...;
+end;
+
+--- fn(...) as a departure board sees the world.
+function MP_World:onBoards(fn, ...)
+	MP_World.forecasting = (MP_World.forecasting or 0) + 1;
+	return leaveBoards(pcall(fn, ...));
+end;
+
+--- Minutes the departure from a stop of a timetable (index in its stop list) is expected to
+--- be late. 0 also while its train is in that station: from then on the boards work as the
+--- game does it, with the planned time.
+function MP_World:lateness(timetable, stopIndex)
+	if timetable == nil or stopIndex == nil or MP_Puppets == nil then
+		return 0;
+	end;
+	local time = MP_Net.now();
+	if self.delayIndex == nil or time > self.delayIndexAt + DELAY_INDEX_TIME then
+		self.delayIndex, self.delayIndexAt = {}, time;
+		for _, train in pairs(self.trains) do
+			for _, entry in ipairs(train.delays or {}) do
+				local found = MP_Puppets:findTimetable(entry.tripKey, entry.tripDay);
+				if found ~= nil then
+					local trip = self.delayIndex[found];
+					if trip == nil then
+						trip = { train = train, tripKey = entry.tripKey, tripDay = entry.tripDay };
+						self.delayIndex[found] = trip;
+					end;
+					table.insert(trip, entry);		-- in the order of the stops, as sent
+				end;
+			end;
+		end;
+	end;
+	local trip = self.delayIndex[timetable];
+	if trip == nil then
+		return 0;
+	end;
+	local seconds = 0;
+	for _, entry in ipairs(trip) do
+		if entry.stopIndex <= stopIndex then
+			seconds = entry.late;
+		end;
+	end;
+	local train = trip.train;
+	if seconds > 0 and train.tripKey == trip.tripKey and train.tripDay == trip.tripDay then
+		local stop = timetable:getStop(stopIndex);
+		if stop ~= nil and self:isInStation(train, stop.station) then
+			return 0;
+		end;
+	end;
+	return seconds / 60;
+end;
+
+--- Is a late train of this station and platform (nil, "" or "0": any) expected, at least
+--- this many minutes late? For the delay announcements.
+function MP_World:hasLateDeparture(station, platform, minutes)
+	local any = platform == nil or platform == "" or platform == "0" or platform:find("[,;]") ~= nil;
+	for _, info in ipairs(station:getNextDepartures(true)) do
+		if (info.delay or 0) >= minutes and (any or tostring(info.platform) == platform)
+				and g_controlCenter:findTrainCompositionByTimetable(info.timetable) ~= nil then
+			return true;
+		end;
+	end;
+	return false;
+end;
+
+--- ControlCenter:getNextDepartures with the server trains at the platforms first, late trains
+--- at their expected time and `delay` (min) on them.
 ---@param getPlanned function the game's list
 function MP_World:nextDepartures(station, getPlanned)
+	return self:onBoards(self.listDepartures, self, station, getPlanned);
+end;
+
+function MP_World:listDepartures(station, getPlanned)
 	local ok, result, listed = pcall(self.trainsAtPlatforms, self, station);
 	local planned = getPlanned();		-- after the platforms are written into the timetables
+	local function markLate(list)
+		for _, info in ipairs(list) do
+			local late = self:lateness(info.timetable, info.stopIndex);
+			info.delay = late > 0 and late or nil;
+		end;
+		return list;
+	end;
 	if not ok then
-		return planned;
+		return markLate(planned);
 	end;
 	local order = {};
 	for _, info in ipairs(planned) do
@@ -539,7 +640,7 @@ function MP_World:nextDepartures(station, getPlanned)
 		end;
 		return false;
 	end);
-	return result;
+	return markLate(result);
 end;
 
 function MP_World:getStatusText()

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 26;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -39,6 +39,7 @@ pub mod msg {
     pub const ROUTE_CANCEL: u8 = 36;
     pub const TRAIN_VEHICLE: u8 = 37;
     pub const TRAIN_PLATFORM: u8 = 38;
+    pub const TRAIN_DELAY: u8 = 39;
     pub const WORLD_CLOCK: u8 = 40;
     pub const TRAIN_STATES: u8 = 41;
     pub const TRAIN_DOORS: u8 = 42;
@@ -82,6 +83,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::ROUTE_CANCEL, "ROUTE_CANCEL"),
     (msg::TRAIN_VEHICLE, "TRAIN_VEHICLE"),
     (msg::TRAIN_PLATFORM, "TRAIN_PLATFORM"),
+    (msg::TRAIN_DELAY, "TRAIN_DELAY"),
     (msg::WORLD_CLOCK, "WORLD_CLOCK"),
     (msg::TRAIN_STATES, "TRAIN_STATES"),
     (msg::TRAIN_DOORS, "TRAIN_DOORS"),
@@ -196,6 +198,9 @@ const AVATAR_ITEM: &[Field] = &[
     ("lyaw", Fix),
 ];
 
+/// v26: from this stop of a trip on the train departs this many seconds late
+const LATE: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("late", U16)];
+
 /// The schema of a message type, None for unknown types (and the RELIABLE wrapper).
 pub fn schema(t: u8) -> Option<&'static [Field]> {
     Some(match t {
@@ -277,6 +282,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         ],
         msg::ROUTE_CANCEL => &[("trainId", U16), ("signal", Str)],
         msg::TRAIN_PLATFORM => &[("trainId", U16), ("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("platform", Str)],
+        msg::TRAIN_DELAY => &[("trainId", U16), ("delays", List(LATE))],
         msg::TAKEOVER_REQUEST => &[("trainId", U16)],
         msg::TAKEOVER_REPLY => &[("trainId", U16), ("ok", U8), ("reason", Str)],
         msg::HANDBACK => &[("trainId", U16)],
