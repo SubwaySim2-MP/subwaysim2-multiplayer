@@ -120,6 +120,11 @@ impl Relay {
         to
     }
 
+    /// Does this player's game show a train another player drives (INTEREST)?
+    pub fn sees(&self, player_id: u16, train_id: u16) -> bool {
+        self.interest.get(&player_id).is_some_and(|seen| seen.contains_key(&train_id))
+    }
+
     /// PLAYER_DOORS from `player_id` (`driver`: who drives that train): passed on to
     /// everyone as TRAIN_DOORS, reliably when a door changed. Older states (by `seq`) and
     /// reports from anyone else are dropped.

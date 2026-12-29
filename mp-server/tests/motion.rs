@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use mp_proto::{msg, Data, Val};
 use mp_server::gamedata::GameData;
 use mp_server::mapdata::MapData;
+use mp_server::world::states::{Viewer, FAR_TICKS, NEAR as NEAR_METRES};
 use mp_server::world::traffic::State;
 use mp_server::world::{Out, World, TICK};
 use mp_server::{dates, maps};
@@ -153,4 +154,64 @@ fn ai_trains_tell_their_acceleration() {
     }
     println!("{n} states of moving trains, {good} foretold the next speed, {braking} braking");
     assert!(n > 1000 && braking > 50 && good as f64 > 0.95 * n as f64);
+}
+
+/// Each player gets the trains near it at every tick, the others once a second, and all of
+/// them at once when a train appears, starts or stops.
+#[test]
+#[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+fn far_trains_come_once_a_second() {
+    let Some((mut w, mut now, _)) = world() else {
+        println!("SKIP: no Berlin data");
+        return;
+    };
+    let tick = Duration::from_secs_f64(TICK);
+    let place = |w: &World, id: u16| {
+        let front = w.traffic.trains[&id].front;
+        w.traffic.map.position(front.0, front.1).unwrap()
+    };
+    // one stands where a train is, one has no place
+    let id = *w.traffic.trains.keys().next().unwrap();
+    let players = [Viewer { id: 1, at: Some(place(&w, id)) }, Viewer { id: 2, at: None }];
+    let mut ticks_since: std::collections::HashMap<u16, u64> = Default::default();
+    let mut stood: std::collections::HashMap<u16, bool> = Default::default();
+    let (mut entries, mut trains, mut far, mut news) = (0, 0, 0, 0);
+    for n in 0..1500 {
+        now += tick;
+        let out = w.update_for(now, &players).unwrap();
+        let mut got: [std::collections::HashMap<u16, f64>; 2] = Default::default();
+        for o in out.iter().filter(|o| o.t == msg::TRAIN_STATES) {
+            let to = o.to.as_ref().expect("to one player");
+            assert!(!o.reliable && to.len() == 1);
+            got[to[0] as usize - 1].extend(o.data.list("trains").iter().map(|t| (t.int("id") as u16, t.num("speed"))));
+        }
+        let [here, everywhere] = got;
+        assert_eq!(everywhere.len(), w.traffic.trains.len(), "a player whose place isn't known gets every train");
+        for (&id, &speed) in &everywhere {
+            let stands = speed < 0.05;
+            let p = place(&w, id);
+            let distance = (p[0] - players[0].at.unwrap()[0]).hypot(p[1] - players[0].at.unwrap()[1]);
+            let changed = stood.insert(id, stands) != Some(stands);
+            if n > 0 && (distance < NEAR_METRES - 50.0 || changed) {
+                assert!(here.contains_key(&id), "train {id}, {distance:.0} m away, changed {changed}");
+            }
+            news += u32::from(changed);
+            far += u32::from(distance > NEAR_METRES);
+            let since = ticks_since.entry(id).or_default();
+            *since = if here.contains_key(&id) { 0 } else { *since + 1 };
+            assert!(*since < FAR_TICKS, "train {id}: nothing for {since} ticks");
+        }
+        ticks_since.retain(|id, _| everywhere.contains_key(id));
+        stood.retain(|id, _| everywhere.contains_key(id));
+        entries += here.len();
+        trains += everywhere.len();
+    }
+    println!("{entries} of {trains} positions, {far} of trains far away, {news} news");
+    assert!(far > 20_000 && news > 100 && entries < trains * 2 / 5);
+
+    // a faster world: everything to everybody
+    w.traffic.clock.timescale = 4.0;
+    let out = w.update_for(now + tick, &players).unwrap();
+    let all: usize = out.iter().filter(|o| o.t == msg::TRAIN_STATES && o.to.is_none()).map(|o| o.data.list("trains").len()).sum();
+    assert_eq!(all, w.traffic.trains.len());
 }

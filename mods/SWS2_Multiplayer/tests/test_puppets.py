@@ -406,6 +406,8 @@ end
 -- the server's tram `id` runs along `path` from `at` m, from a stand; a state every 0.2 s, here
 -- `late` s after it was true. Returns the puppet, the largest gap and the lowest speed it had
 -- while the server's went on.
+-- Far from the player (`farAway`): a state once a second and when the train starts or stops, and the
+-- game moves it only every 40th frame (ControlCenter._updateInternal: one train without bodies per frame).
 function ride(id, path, at, late, seconds, delay, puppet, each)
   local total = 0
   for _, s in ipairs(path) do total = total + lengths[math.abs(s)] end
@@ -417,12 +419,15 @@ function ride(id, path, at, late, seconds, delay, puppet, each)
   end
   local way, speed, from, sent, under = at, 0, clock, {}, false
   local worst, slowest, nextState = 0, 99, clock
+  local frames, stood = 0, true
   puppet = puppet or tram(id, place(at))
   while clock < from + seconds do
     if clock >= from + (delay or 0) then speed = math.min(speed + 0.7 / 60, 5.5) end
     if way + speed / 60 > total - 5 then speed = 0 end
-    if clock >= nextState then
-      nextState = nextState + 0.2
+    local news = farAway and stood ~= (speed < 0.05)
+    stood = speed < 0.05
+    if clock >= nextState or news then
+      if clock >= nextState then nextState = nextState + (farAway and 1 or 0.2) end
       local s, d = place(way)
       table.insert(sent, { segment = s, distance = d, speed = speed, accel = (speed > 0 and speed < 5.5) and 0.7 or 0, validAt = clock })
     end
@@ -434,7 +439,10 @@ function ride(id, path, at, late, seconds, delay, puppet, each)
     end
     way = way + speed / 60
     clock = clock + 1 / 60
-    if MP_World.trains[id] ~= nil then puppet:step(1 / 60) end
+    frames = frames + 1
+    if MP_World.trains[id] ~= nil then
+      if not farAway then puppet:step(1 / 60) elseif frames % 40 == 0 then puppet:step(40 / 60) end
+    end
     if each ~= nil then each(1 / 60) end
     if puppet.derailed ~= nil or puppet.aiController.needsRespawn then
       return puppet, puppet.derailed or puppet.aiController.respawnReason, 0, 0
@@ -900,6 +908,13 @@ def main():
             L.execute(f"newDay({switches}); it, wrong, worst, slowest = ride(5, {path}, {first}, {late}, 14)")
             check(g.wrong is None and g.movedUnder is None and g.worst < 3.0 and g.slowest > 1.0,
                   f"{text}, states {late * 1000:.0f} ms late: " + (str(g.wrong) if g.wrong else f"at most {g.worst:.1f} m behind, never slower than {g.slowest:.1f} m/s"))
+    for text, path, switches in ways:
+        for late in (0.05, 0.25):
+            first = 28.0 if path.startswith("{ -1160") else 34.1
+            L.execute(f"newDay({switches}); farAway = true; it, wrong, worst, slowest = ride(5, {path}, {first}, {late}, 30); farAway = false")
+            L.execute("local t = MP_World.trains[5]; local s, d = it:getTrainFront(); local ok, m = RailwaySystem.getDistanceBetweenSegments(s, d, t.segment, t.distance); left = (s == t.segment and math.abs(t.distance - d)) or (ok and m) or 999")
+            check(g.wrong is None and g.movedUnder is None and g.worst < 7.0 and g.left < 2.0,
+                  f"far away, {text}, states {late * 1000:.0f} ms late: " + (str(g.wrong) if g.wrong else f"at most {g.worst:.1f} m behind, there in the end ({g.left:.2f} m)"))
     L.execute("""newDay(1158, 1164)
       MP_World.trains[9] = { id = 9, doors = "closed", load = 0, segment = 1164, distance = 10, speed = 0, updatedAt = clock, validAt = clock }
       other = tram(9, 1164, 10); gone = 0

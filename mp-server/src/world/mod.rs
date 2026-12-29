@@ -12,6 +12,7 @@ pub mod routing;
 pub mod selfblock;
 pub mod signalcheck;
 pub mod signalspeed;
+pub mod states;
 pub mod traffic;
 pub mod uses;
 
@@ -25,6 +26,7 @@ use crate::gamedata::GameData;
 use crate::mapdata::MapData;
 use clock::WorldClock;
 use relay::Relay;
+use states::{Told, TrainState, Viewer};
 use traffic::{Doors, Offence, State, Traffic};
 use uses::Uses;
 
@@ -115,8 +117,9 @@ pub struct World {
     /// the player trains' newest reports: more exact than the simulation, which takes them
     /// over at its next tick
     motions: HashMap<u16, Motion>,
-    /// every train's speed at the last states message (for the acceleration)
-    speeds: HashMap<u16, f64>,
+    /// every train at the last tick
+    told: HashMap<u16, Told>,
+    ticks: u64,
 }
 
 impl World {
@@ -143,7 +146,8 @@ impl World {
             uses: Uses::default(),
             next_doors: None,
             motions: HashMap::new(),
-            speeds: HashMap::new(),
+            told: HashMap::new(),
+            ticks: 0,
         }
     }
 
@@ -349,8 +353,17 @@ impl World {
     // -- loop ------------------------------------------------------------------------------
 
     /// Call often; simulates at TICK intervals. Returns the messages to send, None if it
-    /// did not tick.
+    /// did not tick. Everybody gets every train's position.
     pub fn update(&mut self, now: Instant) -> Option<Vec<Out>> {
+        self.step(now, None)
+    }
+
+    /// The same, but these players get the positions of trains far from them less often.
+    pub fn update_for(&mut self, now: Instant, players: &[Viewer]) -> Option<Vec<Out>> {
+        self.step(now, Some(players))
+    }
+
+    fn step(&mut self, now: Instant, players: Option<&[Viewer]>) -> Option<Vec<Out>> {
         let Some(last) = self.last else {
             self.last = Some(now);
             return None;
@@ -367,7 +380,7 @@ impl World {
             sim -= dt;
         }
         let mut out = self.drain_events();
-        out.extend(self.states(now, real));
+        out.extend(self.states(now, real, players));
         if self.next_clock.is_none_or(|t| now >= t) {
             self.next_clock = Some(now + std::time::Duration::from_secs_f64(CLOCK_INTERVAL));
             out.push(Out::unreliable(msg::WORLD_CLOCK, self.clock_message()));
@@ -379,14 +392,14 @@ impl World {
         Some(out)
     }
 
-    /// Every train's position. `real`: seconds since the last ones.
-    fn states(&mut self, now: Instant, real: f64) -> Vec<Out> {
+    /// The trains' positions, to each of `players` what it needs of them (None: all of them to
+    /// everybody). `real`: seconds since the last ones.
+    fn states(&mut self, now: Instant, real: f64, players: Option<&[Viewer]>) -> Vec<Out> {
         let now_ms = self.server_ms(now);
-        let mut speeds = HashMap::new();
-        let mut states: Vec<Data> = Vec::new();
+        let mut told = HashMap::new();
+        let mut states: Vec<TrainState> = Vec::new();
         for (id, segment, distance, speed, rear_leads) in self.traffic.snapshot() {
-            let before = self.speeds.get(&id).copied().unwrap_or(speed);
-            speeds.insert(id, speed);
+            let before = self.told.get(&id).map_or(speed, |t| t.speed);
             // a player's train: where its driver last said it was, not where the simulation is
             let motion = self.motions.get(&id).filter(|m| now_ms - m.time <= REPORT_LATE_MAX).copied().unwrap_or(Motion {
                 time: now_ms,
@@ -399,28 +412,39 @@ impl World {
                     0.0
                 },
             });
-            states.push(
-                Data::new()
-                    .with("id", id)
-                    .with("segment", motion.segment)
-                    .with("distance", motion.distance)
-                    .with("speed", motion.speed)
-                    .with("rearLeads", rear_leads as i64)
-                    .with("accel", motion.accel)
-                    .with("age", (now_ms - motion.time).max(0)),
-            );
+            let now_told = Told::new(speed, motion.speed, rear_leads);
+            let data = Data::new()
+                .with("id", id)
+                .with("segment", motion.segment)
+                .with("distance", motion.distance)
+                .with("speed", motion.speed)
+                .with("rearLeads", rear_leads as i64)
+                .with("accel", motion.accel)
+                .with("age", (now_ms - motion.time).max(0));
+            let at = self.traffic.map.position(motion.segment, motion.distance);
+            states.push(TrainState { id, at, news: now_told.is_news(self.told.get(&id)), data });
+            told.insert(id, now_told);
         }
-        self.speeds = speeds;
+        self.told = told;
+        self.ticks += 1;
         let server_time = now_ms & 0xFFFF_FFFF;
-        let mut out = Vec::new();
-        let chunks: Vec<&[Data]> = if states.is_empty() { vec![&[]] } else { states.chunks(STATES_PER_MESSAGE).collect() };
-        for chunk in chunks {
-            out.push(Out::unreliable(
-                msg::TRAIN_STATES,
-                Data::new().with("serverTime", server_time).with("trains", Val::List(chunk.to_vec())),
-            ));
+        let messages = |entries: Vec<Data>, to: Option<Vec<u16>>| -> Vec<Out> {
+            let message = |chunk: &[Data]| Out {
+                t: msg::TRAIN_STATES,
+                data: Data::new().with("serverTime", server_time).with("trains", Val::List(chunk.to_vec())),
+                reliable: false,
+                to: to.clone(),
+            };
+            entries.chunks(STATES_PER_MESSAGE).map(message).collect()
+        };
+        // in a world that runs faster, trains get too far within a second
+        match players.filter(|_| self.traffic.clock.timescale <= 1.0) {
+            Some(players) => players
+                .iter()
+                .flat_map(|&p| messages(states::for_viewer(&states, p, self.ticks, |id| self.relay.sees(p.id, id)), Some(vec![p.id])))
+                .collect(),
+            None => messages(states.into_iter().map(|s| s.data).collect(), None),
         }
-        out
     }
 
     pub fn status(&self) -> String {

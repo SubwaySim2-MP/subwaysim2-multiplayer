@@ -57,11 +57,15 @@ def client():
       function motion(time, d, v, a)
         MP_Session:onMessage(1, MP_Msg.TRAIN_MOTION, { trainId = 5, time = time, segment = 1, distance = d, speed = v, accel = a })
       end
-      function frame(dt)
+      -- puppetDt: 0 in a frame the game leaves the train out (one without bodies)
+      function frame(dt, puppetDt)
         MP_Session:update(dt)
         MP_Puppets:updateNoPause(dt)
         local p = puppet()
-        if p ~= nil then p:step(dt); return p.x, p.currentSpeed end
+        if p ~= nil then
+          if puppetDt > 0 then p:step(puppetDt) end
+          return p.x, p.currentSpeed
+        end
       end''')
     return L
 
@@ -82,8 +86,11 @@ def wanted_accel(t, v):
     return -1.25 if v > 0 else 0.0
 
 
-def run(delay, jitter, loss, seconds=130, near=True, seed=1):
-    """(errors in m of every frame after the first 5 s, the puppet's accelerations)"""
+def run(delay, jitter, loss, seconds=130, near=True, seed=1, far=False):
+    """(errors in m of every frame after the first 5 s, the puppet's accelerations)
+
+    far: the server sends the train once a second and when it starts or stops (world/states.rs),
+    and the game moves it every 40th frame only."""
     rng = random.Random(seed)
     L = client()
     g = L.globals()
@@ -103,6 +110,7 @@ def run(delay, jitter, loss, seconds=130, near=True, seed=1):
     last_report, last_v, sent_a = -1.0, 0.0, 0.0
     motion = None
     next_state = 0.2
+    stood, frames = True, 0
     errors, accels, speeds = [], [], []
     driver_clock = 0.004     # s the driver is wrong about the server's clock
     t = 0.0
@@ -131,12 +139,16 @@ def run(delay, jitter, loss, seconds=130, near=True, seed=1):
             else:
                 g.clock = t + offset
                 g[what](*args)
-        if t >= next_state and motion is not None:
-            next_state += 0.2
+        news = far and motion is not None and (motion[2] < 0.05) != stood
+        if motion is not None and (t >= next_state or news):
+            stood = motion[2] < 0.05
+            if t >= next_state:
+                next_state += 1.0 if far else 0.2
             now = int(t * 1000)
             post(t, "states", now, motion[1], motion[2], motion[3], now - motion[0])
         g.clock = t + offset
-        shown = g.frame(DT)
+        frames += 1
+        shown = g.frame(DT, DT if not far else 40 * DT if frames % 40 == 0 else 0)
         for p in L.eval("(function() local o = pingsOut; pingsOut = {}; return o end)()").values():
             post(t, "ping", p.seq, p.clientTime)
         if shown is not None and t > 5:
@@ -206,6 +218,11 @@ def main():
         check(p95 < typical and top < worst and respawned == 0, f"{name}: within {typical} m, never off by more than {worst} m")
         check(rough <= 2.0, f"{name}: runs smoothly")
         check(abs(clock_error) < 1000 * jitter + 12, f"{name}: the server's clock is known")
+    print("== a player's train far away: a state a second, and the game moves it every 40th frame")
+    errors, _, respawned, _ = run(0.025, 0.010, 0.01, near=False, far=True)
+    e = sorted(abs(x) for x in errors)
+    print(f"   mean {sum(e) / len(e):.1f} m, worst {e[-1]:.1f} m")
+    check(respawned == 0 and e[-1] < 25, "it follows, without being set down anew")
     if fails:
         print(f"\nRESULT: {len(fails)} FAILED: {fails}")
         sys.exit(1)

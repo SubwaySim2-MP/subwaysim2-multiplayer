@@ -54,6 +54,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::MapCheck;
 use crate::moderation::{Bans, Bucket, PasswordLock, RefusedSenders, Rules, Strikes};
+use crate::world::states::Viewer;
 use crate::world::World;
 
 use console::{spawn_console, HELP};
@@ -275,7 +276,9 @@ impl Server {
     fn tick(&mut self) {
         let now = Instant::now();
         if let Some(w) = self.world.as_mut() {
-            if let Some(out) = w.update(now) {
+            let place = |id: u16| self.avatars.place(id).map(|p| [p.at[0], p.at[1]]);
+            let players: Vec<Viewer> = self.peers.values().map(|p| Viewer { id: p.id, at: place(p.id) }).collect();
+            if let Some(out) = w.update_for(now, &players) {
                 self.world_log();
                 self.send_world(out);
             }
