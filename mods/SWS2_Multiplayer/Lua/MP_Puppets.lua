@@ -64,7 +64,7 @@ local PATH_INTERVAL		= 0.2;		-- s between path lookups per train
 local HOP_LIMIT			= 24;		-- segments to search for the server's position
 local MAX_FOLLOW		= 800;		-- m: further ahead, respawn at the server's position
 local MAX_BEHIND		= 50;		-- m the server's train may be behind ours (we drove past it)
-local PUT_BACK			= 3.0;		-- m the train of a player stands behind ours: it was put back
+local PUT_BACK			= 3.0;		-- m a standing train of the server's is behind ours: it was put back
 local REAR_ROOM			= 2.5;		-- m its rear stays before a signal behind it
 local PUT_BACK_MIN		= 2.0;		-- m a train is put back at least: the signal it passed is ahead of it again
 local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap, clearly behind
@@ -506,10 +506,11 @@ function MP_Puppets.putBack(composition, direction, metres)
 	return true;
 end;
 
---- Another player's train was put back before a red signal (MP_Takeover): so is ours.
+--- A standing train of the server's is behind ours: another player's was put back before a
+--- signal (MP_Takeover), or the server moved one a player left past its exit signal. So is ours.
 ---@return boolean done
 function MP_PuppetController:followBack(state)
-	if state.driverId == nil or (state.speed or 0) > 0.1 or self.gap > -PUT_BACK then
+	if (state.speed or 0) > 0.1 or self.gap > -PUT_BACK then
 		return false;
 	end;
 	if not MP_Puppets.putBack(self.trainComposition, self.direction, -self.gap) then

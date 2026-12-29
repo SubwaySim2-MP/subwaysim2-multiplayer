@@ -1,7 +1,7 @@
 //! Trains that stopped short of their stop point or past their exit signal, as players
 //! leave them.
 
-use super::train::{Doors, State, Train};
+use super::train::Train;
 use super::{RemoveReason, Traffic, END_TO_BOGIE, PAST_EXIT, PLAYER_STOP_TOLERANCE, STUCK_LIMIT};
 use crate::mapdata::SegId;
 use crate::world::routing::Piece;
@@ -11,8 +11,7 @@ const PLAYER_AT_POINT: f64 = 3.0; // m: this close to its stop point it has arri
 const AT_PLATFORM: f64 = 0.6; // share of a train at the platform for its player to have made the stop (TaskStopAtPlatform.isAtPlatform)
 const AT_PLATFORM_TURNING: f64 = 0.98; // the same where it changes ends: all of it (1, of which Station.isAtPlatform takes 0.98)
 const EXIT_CLEAR: f64 = 0.5; // m a train moved up stands before its exit signal at least
-const MOVE_UP_SPEED: f64 = 2.0; // m/s the clients take at least to show a train move up to its stop point
-const MOVE_UP_EXTRA: f64 = 8.0; // s more until it stands there for everybody
+const BEFORE_EXIT: f64 = 5.0; // m before its exit signal a train is moved to (MP_Takeover: RED_DISTANCE)
 
 impl Traffic {
     /// Does the rear of the train still stand past a signal of the other direction, at most d
@@ -113,37 +112,17 @@ impl Traffic {
     }
 
     /// A train of the server's that a player left past the signal it leaves by (it stopped short,
-    /// `exit_behind`) moves up to its stop point, with its doors closed. Here it does so at once.
-    /// The clients see it from the cab it came in with until it is there, so that their trains roll
-    /// up; then the driver changes ends. True: it does nothing else meanwhile.
+    /// `exit_behind`) is moved back before it at once, as a player's game does with their own train
+    /// (MP_Takeover:watchExit). True: it does nothing else this time.
     pub(super) fn move_up(&mut self, train: &mut Train, now: f64, occupancy: &mut Occupancy) -> bool {
-        if let Some(until) = train.moving_up {
-            if now < until {
-                return true;
-            }
-            train.moving_up = None;
-            Self::change_cab(train, now);
-            if std::mem::take(&mut train.reopens) && train.state == State::Dwell {
-                self.open_doors(train, false);
-            }
-            return false;
-        }
         let Some(exit) = train.exit_behind else { return false };
         train.speed = 0.0;
-        match train.doors {
-            Doors::Open => {
-                train.reopens = true;
-                self.close_doors(train, now);
-                return true;
-            }
-            Doors::Closing if now < train.closing_until => return true,
-            _ => train.doors = Doors::Closed,
-        }
+        let past = train.odo - exit;
         let keep_apart = std::mem::replace(&mut self.keep_apart, true);
         self.look_around(train);
         self.keep_apart = keep_apart;
-        let metres = train.short.min(train.player.room_back);
-        if metres < train.odo - exit + EXIT_CLEAR {
+        let metres = (past + BEFORE_EXIT).min(train.short).min(train.player.room_back);
+        if metres < past + EXIT_CLEAR {
             // another train stands there: as soon as it is gone
             train.waiting_for = Some(PAST_EXIT);
             let since = *train.signal_wait.get_or_insert(now);
@@ -161,8 +140,6 @@ impl Traffic {
             occupancy.entry(seg).or_default().push((lo, hi, train.id));
         }
         self.physical = None;
-        train.cab_rear_leads = !train.rear_leads;
-        train.moving_up = Some(now + (metres / MOVE_UP_SPEED + MOVE_UP_EXTRA) / 60.0);
         true
     }
 
@@ -192,6 +169,7 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::train::{Doors, State};
     use std::collections::{HashMap, HashSet};
     use mp_proto::msg;
     use super::super::testing::city;
@@ -355,7 +333,6 @@ mod tests {
                 return;
             };
             let what = format!("{short} m short, left after {stands} s, other cab {other_cab}");
-            let arrived = s.at;
             s.stand(7, stands);
             if other_cab {
                 s.change_ends();
@@ -364,19 +341,14 @@ mod tests {
             assert_eq!(s.train().state, State::Dwell, "{what}");
             assert!(s.set.is_empty(), "{what}: no way out from where it stands");
             assert!(s.tr.hand_back(s.id, Some(7)));
-            let mut shown = vec![];
-            for _ in 0..120 {
-                s.step();
-                let (_, seg, d, _, rear) = s.tr.snapshot().into_iter().find(|x| x.0 == s.id).unwrap();
-                if s.train().moving_up.is_some() {
-                    shown.push((seg, d, rear));
-                    assert_ne!(s.train().doors, Doors::Open, "{what}");
-                    assert!(!s.tr.take_over(s.id, 8).0, "{what}: not while it moves");
-                }
-            }
-            // for the clients it moves up the way it came, by what it stopped short
-            assert!(shown.len() >= (short / MOVE_UP_SPEED) as usize * 2, "{what}: {}", shown.len());
-            assert!(shown.iter().all(|x| x.0 == arrived.0 && (x.1 - arrived.1 - short).abs() < 0.2), "{what}: {arrived:?} {:?}", shown[0]);
+            let odo = s.train().odo;
+            s.step();
+            s.step();
+            // at once, to a few metres before the signal and not past its stop point
+            let t = s.train();
+            assert!(t.exit_behind.is_none(), "{what}");
+            let moved = odo - t.odo;
+            assert!(moved > EXIT_CLEAR && moved <= short + 0.1, "{what}: {moved}");
             assert_eq!(s.tr.stats.moved_up, 1);
             assert!(s.taken_over(8, 60), "{what}");
             assert_eq!(s.drive_out(8), RIGHT_TRACK, "{what}");

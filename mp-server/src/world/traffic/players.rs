@@ -30,7 +30,7 @@ impl Traffic {
         let mut train = self.trains.remove(&train_id).unwrap();
         let result = if train.is_hidden() {
             (false, "only the AI drives this train".to_string())
-        } else if train.state != State::Dwell || train.moving_up.is_some() || train.exit_behind.is_some() {
+        } else if train.state != State::Dwell || train.exit_behind.is_some() {
             (false, "the train must stand at a stop".to_string())
         } else {
             train.driver = Some(player_id);
@@ -63,7 +63,7 @@ impl Traffic {
             self.arrive(&mut train, now); // stopped at the platform: dwell there
         } else if train.state == State::Dwell {
             train.turn_pending = !train.drives_on() && self.needs_turn(&train);
-            if !train.turn_pending && train.cab_rear_leads != train.rear_leads && train.exit_behind.is_none() {
+            if !train.turn_pending && train.cab_rear_leads != train.rear_leads {
                 Self::change_cab(&mut train, self.clock.minutes); // the player had not changed ends yet
             }
         }

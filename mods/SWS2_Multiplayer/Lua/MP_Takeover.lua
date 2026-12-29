@@ -602,11 +602,14 @@ function MP_Takeover:watchExit(dt)
 			stood.short = shortOfStop(composition, direction, timetable:getStop(stopIndex));
 			stood.turns = stood.short ~= nil and turnsAt(timetable, stopIndex);
 		end;
-		if stood.turns and not stood.told and now() - stood.since >= EXIT_HINT_AFTER and stood.short <= EXIT_RANGE
-				and passedExit(composition, -direction, stood.short - EXIT_GAP) ~= nil then
-			stood.told = true;
-			driving.freePlay:showMessage(T("$MP_Takeover_TooShort", math.ceil(stood.short)));
-			log("Train %d stands %.1f m before its stop point, past the signal it leaves by", driving.trainId, stood.short);
+		if stood.turns and not stood.told and now() - stood.since >= EXIT_HINT_AFTER and stood.short <= EXIT_RANGE then
+			local past = passedExit(composition, -direction, stood.short - EXIT_GAP);
+			if past ~= nil then
+				stood.told = true;
+				driving.freePlay:showMessage(T("$MP_Takeover_TooShort", math.ceil(past + EXIT_GAP)));
+				log("Train %d stands %.1f m before its stop point, its end %.1f m before the signal it leaves by", driving.trainId,
+					stood.short, past);
+			end;
 		end;
 		return;
 	end;

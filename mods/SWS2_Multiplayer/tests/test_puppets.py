@@ -1326,7 +1326,7 @@ def main():
         L.execute(f"stopPoint = puppet().x + {short}; exits = {{ {others}puppet().x - puppet().length + {past} }}; turns = {turns}; sent, fades, freePlay.messages = {{}}, {{}}, {{}}")
         return x
 
-    HINT = "You stopped too early: your train isn't past the signal it leaves by. Drive 12 m further, up to the stop point."
+    HINT = "You stopped too early: the end of your train hasn't passed the departure signal yet. Drive 4 m further before you change ends."
     messages = lambda: list(L.eval("freePlay.messages").values())
     x = stop_short(12, 3)
     play(2, 0.0)
@@ -1339,7 +1339,7 @@ def main():
     check(L.eval("math.min(checked[1], checked[2])") == x and abs(L.eval("math.max(checked[1], checked[2])") - x - 8) < 0.1 and L.eval("checked[3]") is True, "the track there was looked at")
     play(2, 0.0)
     last = reports()[-1]
-    check(L.eval("table.concat(fades, ',')") == "1,0" and "It was moved up" in messages()[-1] and len(messages()) == 2, "in the dark, and the player is told")
+    check(L.eval("table.concat(fades, ',')") == "1,0" and "You changed ends too early" in messages()[-1] and len(messages()) == 2, "in the dark, and the player is told")
     check(last.segment == 2 and abs(last.distance - (2000 - (x + 8 - 60))) < 0.1, "reported from the other end")
     play(3, 0.0)
     check(L.eval("#fades") == 2 and abs(g.puppet().x - x - 8) < 0.1, "once")
@@ -1424,44 +1424,22 @@ def main():
     server["x"], server["v"] = g.puppet().x, 0.0
     run(3)
 
-    print("== another player's train is put back")
-    spawned = g.MP_Puppets.stats.respawned
+    print("== a train is put back")
+    spawned, put = g.MP_Puppets.stats.respawned, g.MP_Puppets.stats.putBack or 0
     server["x"] -= 12
     run(1)
-    check(abs(g.puppet().x - server["x"]) > 10, "a train of the server's: our puppet waits")
+    check(abs(g.puppet().x - server["x"]) < 0.1 and g.MP_Puppets.stats.putBack == put + 1 and g.MP_Puppets.stats.respawned == spawned,
+          "a train of the server's, moved back before its exit signal: ours too, no respawn")
+    server["x"] -= 12
     L.execute("MP_World.trains[5].driverId = 9")
     run(1)
-    check(abs(g.puppet().x - server["x"]) < 0.1 and g.MP_Puppets.stats.putBack == 1 and g.MP_Puppets.stats.respawned == spawned,
-          "a player's: put back too, no respawn")
+    check(abs(g.puppet().x - server["x"]) < 0.1 and g.MP_Puppets.stats.putBack == put + 2 and g.MP_Puppets.stats.respawned == spawned,
+          "a player's: put back too")
     run(8, accel_to=8.0)
     check(abs(g.puppet().x - server["x"]) < 3, "and follows it again")
     run(12, accel_to=0.0)
     L.execute("MP_World.trains[5].driverId = nil")
     another_players_train(g, server, run)
-
-    print("== a train given back moves up to its stop point: the server shows it from the cab it came in with")
-    L.execute("MP_World.trains[5].doors = 'open'; MP_World.trains[5].atStop = 9")
-    run(3)
-    for short, turned in ((12, False), (12, True), (28, False)):
-        spawned, x = g.MP_Puppets.stats.respawned, server["x"]
-        if turned:              # its player had changed ends
-            server["o"], server["x"] = -1, x - 60
-            run(3)
-            server["o"] = 1
-        server["x"] = x + short
-        L.execute("MP_World.trains[5].doors = 'closing'")
-        run(4)
-        L.execute("MP_World.trains[5].doors = 'closed'")
-        run(short / 2 + 8 - 4)     # MOVE_UP_SPEED, MOVE_UP_EXTRA
-        check(abs(g.puppet().x - server["x"]) < 0.1 and g.MP_Puppets.stats.respawned == spawned, f"{short} m, turned before {turned}: it rolled up")
-        server["o"], server["x"] = -1, server["x"] - 60
-        L.execute("MP_World.trains[5].doors = 'open'")
-        run(3)
-        check(abs(g.puppet().x - x - short) < 0.1 and L.eval("puppet().aiController.direction") == -1, "then its driver changes ends")
-        server["o"], server["x"] = 1, x + short
-        run(3)
-    L.execute("MP_World.trains[5].doors = 'closed'; MP_World.trains[5].atStop = nil")
-    run(3)
 
     print("== the game refuses the service")
     L.execute('''startService = freePlay.startService

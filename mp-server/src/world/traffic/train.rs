@@ -317,10 +317,6 @@ pub struct Train {
     /// signal it leaves by, if it stands past that one
     pub(super) short: f64,
     pub(super) exit_behind: Option<f64>,
-    /// minute until which the clients show it move up to its stop point, and whether its doors
-    /// open again then
-    pub(super) moving_up: Option<f64>,
-    pub(super) reopens: bool,
     /// minute from which the departure route may be set (-inf: at once)
     pub(super) preclear_at: Option<f64>,
     pub turn_pending: bool,

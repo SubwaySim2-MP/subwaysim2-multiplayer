@@ -213,8 +213,6 @@ impl Traffic {
             stop_odo: 0.0,
             short: 0.0,
             exit_behind: None,
-            moving_up: None,
-            reopens: false,
             turn_pending: false,
             departure_offsets: vec![],
             waiting_for: None,
