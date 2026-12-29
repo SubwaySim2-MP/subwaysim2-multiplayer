@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MPX_GameData.lua
 --
 -- The timetable part of the server export: stations, timetables, day plans, train

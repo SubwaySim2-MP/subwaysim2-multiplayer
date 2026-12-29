@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Debug.lua
 --
 -- Debug keys for testing (all F-keys are taken by the game). Off unless developer mode is

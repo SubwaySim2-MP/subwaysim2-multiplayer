@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MPX_Json.lua
 --
 -- JSON encoding for the server export. Two flavours:

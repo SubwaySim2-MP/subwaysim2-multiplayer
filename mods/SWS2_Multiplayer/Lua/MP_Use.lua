@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Use.lua
 --
 -- What a player does with a train they don't drive: opening and closing passenger doors,

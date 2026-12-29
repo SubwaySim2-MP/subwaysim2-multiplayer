@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Config.lua
 --
 -- Settings of the multiplayer mod.

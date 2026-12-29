@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Vehicle.lua
 --
 -- What else of a train a player drives everybody else sees: lights, horn,

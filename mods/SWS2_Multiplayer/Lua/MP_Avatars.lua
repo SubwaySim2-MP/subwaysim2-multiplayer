@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Avatars.lua
 --
 -- Every player sees the other players as characters in the world.

@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_World.lua
 --
 -- Client copy of the server's world: world clock and the AI trains the

@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Seats.lua
 --
 -- Sitting down in a train as a passenger, which the game itself has only for its AI

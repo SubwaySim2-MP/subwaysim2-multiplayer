@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Net.lua
 --
 -- Transport on top of the game's native UDP module `Network` (shipping game only):

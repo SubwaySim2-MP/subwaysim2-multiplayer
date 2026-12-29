@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MPX_MapExport.lua
 --
 -- The track part of the server export. The server cannot compute track

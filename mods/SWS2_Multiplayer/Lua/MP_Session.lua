@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Session.lua
 --
 -- Client session with the dedicated server (mp-server): discovery, join

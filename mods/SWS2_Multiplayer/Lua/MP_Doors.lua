@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Doors.lua
 --
 -- The doors of a train a player drives, as everybody else sees them.

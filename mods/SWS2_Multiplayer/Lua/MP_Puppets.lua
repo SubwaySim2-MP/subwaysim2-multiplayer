@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Puppets.lua
 --
 -- Shows the server's AI trains in the multiplayer game mode.

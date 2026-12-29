@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MPX_Job.lua
 --
 -- Runs one long job (the export) as a coroutine, a few milliseconds per frame, so

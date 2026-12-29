@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_MapCheck.lua
 --
 -- Is the map mod of this game the one the server's data was exported from?

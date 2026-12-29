@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Announcements.lua
 --
 -- Announcements of a train a player drives: everybody near it hears what the driver's train

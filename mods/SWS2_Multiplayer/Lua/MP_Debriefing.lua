@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Debriefing.lua
 --
 -- The end of a service the player drives on a server train: the game's summary of the drive

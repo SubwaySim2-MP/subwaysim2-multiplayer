@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Takeover.lua
 --
 -- Taking over a server train, as in SimRail.

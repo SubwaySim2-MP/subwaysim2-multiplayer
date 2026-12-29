@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_Gate.lua
 --
 -- The mod stays inactive unless the MP launcher started the game. Inactive means: no

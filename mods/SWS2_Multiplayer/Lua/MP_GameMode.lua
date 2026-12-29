@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_GameMode.lua
 --
 -- The multiplayer game mode: a scenario class derived from the game's sandbox

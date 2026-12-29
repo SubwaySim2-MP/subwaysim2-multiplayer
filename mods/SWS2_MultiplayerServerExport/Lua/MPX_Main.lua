@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MPX_Main.lua
 --
 -- Server data export for the SWS2_Multiplayer dedicated server.

@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MP_MenuDialog.lua
 --
 -- Main menu dialog while the client connects: from the first search until the map

@@ -1,6 +1,6 @@
 --
 --
--- U-Bahn Sim Berlin
+-- SubwaySim 2 Multiplayer
 -- Module MPX_Recorder.lua
 --
 -- Records what the AI trains of a singleplayer Sandbox game do, to compare it with the
