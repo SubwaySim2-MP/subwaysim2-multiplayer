@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{log, Event, PeerAddr, Pending, Server, RELIABLE_WINDOW, RESEND_INTERVAL, RESEND_MAX, RESEND_MIN, WS_BACKLOG};
+use super::{log, Event, PeerAddr, Pending, Server, RELIABLE_WINDOW, RESEND_INTERVAL, RESEND_MAX, RESEND_MIN, SILENT_AFTER, WS_BACKLOG};
 use crate::world::Out;
 
 /// Seconds until a reliable message is sent again after `tries` resends, for a ping in ms
@@ -19,6 +19,14 @@ use crate::world::Out;
 pub(super) fn resend_after(rtt: i64, tries: u32) -> f64 {
     let first = if rtt <= 0 { RESEND_INTERVAL } else { (rtt as f64 * 0.002 + 0.05).clamp(RESEND_MIN, RESEND_MAX) };
     (first * f64::from(1u32 << tries.min(8))).min(RESEND_MAX)
+}
+
+/// Is there no point in sending a message again, last sent at `sent`? Nothing was heard of the
+/// player since: a game that loads the map stands still and can't acknowledge anything, with
+/// hundreds of messages waiting for it. One that runs sends at least a ping a second, so the
+/// first resends don't wait for a sign of it. (The oldest message still goes out now and then.)
+pub(super) fn is_silent(loading: bool, tries: u32, last_recv: Instant, sent: Instant) -> bool {
+    (loading || tries >= SILENT_AFTER) && last_recv <= sent
 }
 
 /// Positions that the next message of the kind replaces anyway.
@@ -267,5 +275,19 @@ mod tests {
         assert!((resend_after(100, 1) - 0.5).abs() < 1e-9 && resend_after(100, 2) == RESEND_MAX, "ever more rarely");
         assert_eq!(resend_after(5, 200), RESEND_MAX);
         assert_eq!(resend_after(60_000, 0), RESEND_MAX);
+    }
+
+    #[test]
+    fn only_silent_players_wait_for_resends() {
+        let sent = Instant::now();
+        let (before, after) = (sent, sent + Duration::from_millis(1));
+        assert!(!is_silent(false, 0, before, sent), "a lost message is sent again at once, whatever was heard");
+        assert!(!is_silent(false, SILENT_AFTER - 1, before, sent));
+        assert!(is_silent(false, SILENT_AFTER, before, sent), "not a word for seconds");
+        assert!(!is_silent(false, SILENT_AFTER, after, sent), "it is there: the message was lost");
+        assert!(is_silent(true, 0, before, sent), "the map loads");
+        assert!(!is_silent(true, 9, after, sent), "it has loaded: everything at once");
+        // until then a player who is there has pinged
+        assert!((0..SILENT_AFTER).map(|n| resend_after(100, n)).sum::<f64>() > 1.5);
     }
 }

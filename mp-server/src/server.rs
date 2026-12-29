@@ -58,13 +58,15 @@ use crate::world::World;
 
 use console::{spawn_console, HELP};
 use meter::Meter;
-use net::{recv_udp, resend_after};
+use net::{is_silent, recv_udp, resend_after};
 use websocket::accept_ws;
 
 /// until an unacknowledged message is sent again: before the ping is known, and the limits
 pub const RESEND_INTERVAL: f64 = 0.25;
 pub const RESEND_MIN: f64 = 0.1;
 pub const RESEND_MAX: f64 = 1.0;
+/// resends to a player nothing is heard of, then only the oldest message is sent again
+pub const SILENT_AFTER: u32 = 3;
 /// WebSocket messages waiting for a slow connection: with more, positions are left out until
 /// it has caught up (they would arrive late, the next ones are better)
 pub const WS_BACKLOG: usize = 64;
@@ -303,8 +305,14 @@ impl Server {
         self.check_afk(now);
         let mut resend: Vec<(PeerAddr, Vec<u8>)> = Vec::new();
         for (addr, ch) in self.channels.iter_mut() {
-            let rtt = self.peers.get(addr).map_or(0, |p| p.rtt);
+            let peer = self.peers.get(addr);
+            let rtt = peer.map_or(0, |p| p.rtt);
+            let oldest = ch.pending.keys().copied().max_by_key(|seq| ch.next_send.wrapping_sub(*seq));
             for (seq, m) in ch.pending.iter_mut() {
+                let silent = peer.is_some_and(|p| is_silent(p.loading, m.tries, p.last_recv, m.sent));
+                if silent && Some(*seq) != oldest {
+                    continue; // due as soon as it is heard again
+                }
                 if now.saturating_duration_since(m.sent).as_secs_f64() >= resend_after(rtt, m.tries) {
                     m.sent = now;
                     m.tries += 1;
