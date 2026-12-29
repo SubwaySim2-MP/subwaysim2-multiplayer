@@ -34,6 +34,7 @@
 mod conduct;
 mod console;
 mod messages;
+mod meter;
 mod net;
 mod websocket;
 
@@ -56,6 +57,7 @@ use crate::moderation::{Bans, Bucket, PasswordLock, RefusedSenders, Rules, Strik
 use crate::world::World;
 
 use console::{spawn_console, HELP};
+use meter::Meter;
 use net::{recv_udp, resend_after};
 use websocket::accept_ws;
 
@@ -230,6 +232,7 @@ pub struct Server {
     channels: HashMap<PeerAddr, Channel>,
     next_player_id: u16,
     stats: Stats,
+    meter: Meter,
     pub world: Option<World>,
     /// the players' avatars (v13)
     avatars: Avatars,
@@ -313,6 +316,7 @@ impl Server {
         }
         for (addr, d) in resend {
             self.stats.resent += 1;
+            self.meter.resent();
             self.send_raw(addr, &d);
         }
     }
@@ -386,6 +390,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         channels: HashMap::new(),
         next_player_id: 1,
         stats: Stats::default(),
+        meter: Meter::new(),
         world,
         avatars: Avatars::default(),
         avatars_flushed: Instant::now(),
@@ -408,13 +413,19 @@ async fn run(server: &mut Server, mut rx: UnboundedReceiver<Event>) {
         tokio::select! {
             ev = rx.recv() => {
                 let Some(ev) = ev else { break };
+                let start = Instant::now();
                 handle(server, ev);
                 // everything that is there, then tick
                 while let Ok(ev) = rx.try_recv() {
                     handle(server, ev);
                 }
+                server.meter.worked(start.elapsed());
             }
-            _ = interval.tick() => server.tick(),
+            _ = interval.tick() => {
+                let start = Instant::now();
+                server.tick();
+                server.meter.ticked(start.elapsed());
+            }
         }
     }
 }

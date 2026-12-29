@@ -4,11 +4,12 @@ use std::net::IpAddr;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::meter::Meter;
 use super::{log, sanitize, Event, Peer, PeerAddr, Server, MAX_CHAT_LENGTH};
 use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word};
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset};
 
-pub(super) const HELP: &str = "Commands: say <text> | players | status | trains | time | timescale <x> | weather <preset> | \
+pub(super) const HELP: &str = "Commands: say <text> | players | status | net | trains | time | timescale <x> | weather <preset> | \
                     kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
 
 impl Server {
@@ -118,6 +119,10 @@ impl Server {
                 log(format!("[chat] Server: {arg}"));
             }
             "players" | "status" => log(self.status()),
+            "net" => {
+                log(self.meter.report(self.peers.len()));
+                self.meter = Meter::new();
+            }
             "trains" if self.world.is_some() => {
                 let w = self.world.as_ref().unwrap();
                 log(format!("{}\n{}", w.status(), w.train_list()));

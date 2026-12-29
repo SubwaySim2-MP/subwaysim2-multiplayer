@@ -38,7 +38,14 @@ impl Server {
             },
         };
         match result {
-            Ok(()) => self.stats.sent += 1,
+            Ok(()) => {
+                self.stats.sent += 1;
+                let queued = match addr {
+                    PeerAddr::Udp(_) => 0,
+                    PeerAddr::Ws(id) => self.ws.get(&id).map_or(0, |p| p.queued.load(Ordering::Relaxed)),
+                };
+                self.meter.sent(datagram, queued);
+            }
             Err(e) => {
                 self.stats.errors += 1;
                 if self.stats.errors <= 20 {
@@ -197,6 +204,7 @@ impl Server {
             }
         };
         self.stats.received += 1;
+        self.meter.received(datagram);
         if let Some(peer) = self.peers.get_mut(&addr) {
             peer.last_recv = Instant::now();
         }

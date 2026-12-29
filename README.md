@@ -76,7 +76,8 @@ Options: `--config <file>`, `--port` (UDP, default 47820), `--ws-port` (TCP for 
 default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD`,
 `--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`, `--web-map`,
 `--map-file`, `--data-file`.
-Console commands: `say <text>`, `players`, `status`, `trains`, `time`,
+Console commands: `say <text>`, `players`, `status`, `net` (messages and bytes per type since the last
+`net`), `trains`, `time`,
 `timescale <x>`, `weather <preset>`, `kick <player> [reason]`,
 `ban <player or address> [30m, 2h, 7d] [reason]`, `unban <address>`, `bans`, `quit`.
 Ctrl+C (or SIGTERM) stops it.
@@ -246,6 +247,12 @@ counts.
   other random numbers, and only what none of them does counts; "by chance" is how much one
   more run differs from them. `-v` lists every case. `--with <other recording>` compares two
   games instead.
+- `mp-trains --map Berlin`: how many trains there are for players in every hour of a day. More
+  players than that can join, but not all of them can drive.
+- `python tests/loadtest.py [--map Berlin] [--players 16,32,48] [--parallel]` (Python with `pip
+  install lupa psutil`, after `cargo build --release`): what that many players cost a server.
+  Starts its own server on this PC and fake players (`mp-load`).
+- `python tests/clientcost.py` (lupa): what the mod's Lua costs a game per message, train and avatar.
 - `python tests/test_server.py [-v] [--release]` (Python with `pip install lupa`, after
   `cargo build`; needs Berlin's data): the mod's Lua client against `mp-server`, directly
   and through `mp-relay`, and `mp-launcher` without its window. `CARGO_TARGET_DIR` points

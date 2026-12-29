@@ -19,6 +19,14 @@ path = "src/bin/mp-sim.rs"
 name = "mp-compare"
 path = "src/bin/mp-compare.rs"
 
+[[bin]]
+name = "mp-load"
+path = "src/bin/mp-load.rs"
+
+[[bin]]
+name = "mp-trains"
+path = "src/bin/mp-trains.rs"
+
 [lints.rust]
 # set in CI, which has no map files: the tests that need them are shown as ignored
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(no_map_data)"] }

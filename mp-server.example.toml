@@ -16,7 +16,8 @@ map = "Berlin"
 # the LAN have to use the launcher too.
 password = ""
 
-# 1 to 255.
+# 1 to 255. The server takes 32 and more easily, but there are only so many trains to drive:
+# mp-trains --map <map> counts them (Berlin up to 27, Hamburg 20).
 max_players = 16
 
 # Players from one address on the internet (a household), so that nobody can take all the
