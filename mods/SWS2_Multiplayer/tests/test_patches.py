@@ -43,6 +43,7 @@ PATCHED = {
                      "AnnouncementSpeakers.playOnTrain AnnouncementSpeakers._playNext AnnouncementSpeakers._stopChannel",
     "RailVehicle": "AnalogGauge.updateGauge AudioManager.setHornState",
     "Interaction": "InteractableManager.onInteraction",
+    "InputHints": "InteractableManager.updateInteractableInfo InteractableManager.onInteraction",
     "PlayerCharacter": "PlayerCharacter.updateInput PlayerCharacter.setCurrentUser PlayerCharacter.teleportTo",
     "BaseCab": "BaseCab.updateCharacterVisibility",
 }
@@ -108,6 +109,55 @@ def workaround():
 
 
 # ----------------------------------------------------------------------------
+# hints of levers and switches
+
+HINTS = r"""
+logs, shown = {}, {}
+MP_Net = { log = function(text, ...) logs[#logs + 1] = string.format(text, ...) end }
+MP_GameMode = { internal = {}, isMultiplayerScenario = function(s) return s ~= nil and s.isMultiplayer end }
+local function thing(name) return { getName = function() return name end } end
+lever, other, door = thing("lever"), thing("other"), thing("door")
+playerCab = nil
+g_scenario = { isMultiplayer = true, getLocalPlayerCab = function() return playerCab end }
+g_interactableManager = {
+	getInteractable = function(self, mesh) return mesh == 1 and door or nil end,
+	onInteraction = function() end,
+	updateInteractableInfo = function(self, interactable) shown[#shown + 1] = interactable end,
+}
+function hint(interactable)
+	local before = #shown
+	g_interactableManager:updateInteractableInfo(interactable, true, "")
+	return #shown > before
+end
+"""
+
+
+def hints():
+    print("== hints of levers and switches")
+    with open(os.path.join(LUA_DIR, "Patches", "InputHints.lua"), encoding="utf-8") as f:
+        source = f.read()
+    L = lj.LuaRuntime(unpack_returned_tuples=True)
+    L.execute(HINTS)
+    L.execute(source)
+    L.execute("MP_GameMode.installHintFilter(); MP_GameMode.installHintFilter()")
+    check(L.eval("hint(lever)") is False and L.eval("#logs") == 1, "riding: a lever elsewhere shows nothing, and is logged")
+    L.execute("hint(lever); hint(other)")
+    check(L.eval("#logs") == 2, "each thing is logged once")
+    L.execute("g_interactableManager:onInteraction(1, 'b', true, false)")
+    check(L.eval("hint(door)") is True, "what the player looks at shows")
+    L.execute("g_interactableManager:onInteraction(nil, nil, false, true)")
+    check(L.eval("hint(door)") is True, "also between two looks")
+    L.execute("g_interactableManager:onInteraction(nil, nil, true, false)")
+    check(L.eval("hint(door)") is False, "not after looking away")
+    L.execute("playerCab = { interactables = { lever = lever } }")
+    check(L.eval("hint(lever)") is True and L.eval("hint(other)") is False, "in a cab: its own things, not others")
+    L.execute("g_interactableManager.interactable = other")
+    check(L.eval("hint(other)") is True, "what the player holds shows")
+    L.execute("g_scenario.isMultiplayer = false; g_interactableManager.interactable = nil")
+    check(L.eval("hint(other)") is True, "singleplayer as the game")
+
+
+# ----------------------------------------------------------------------------
 # the game's code behind the patches
 
 def game_code():
@@ -155,6 +205,7 @@ def main():
     check(files == listed | {"UBahnSimBerlin_Gesamt"} and listed == set(PATCHED),
           "every patch file is in mod.lua and in this test's list")
     workaround()
+    hints()
     if GAME_LUA:
         game("--update" in sys.argv)
     else:

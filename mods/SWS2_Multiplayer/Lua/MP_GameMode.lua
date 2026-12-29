@@ -513,6 +513,9 @@ end;
 function MP_GameMode:updateNoPause(dt)
 	MP_GameMode.checkQuit();
 	MP_GameMode.installNoPause();
+	if MP_GameMode.installHintFilter ~= nil then		-- Patches/InputHints
+		MP_GameMode.installHintFilter();
+	end;
 	if MP_GameMode.originalSetIsPaused ~= nil then
 		MP_GameMode.keepRunning();
 	end;
