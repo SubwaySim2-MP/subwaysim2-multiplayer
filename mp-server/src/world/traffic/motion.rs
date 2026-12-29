@@ -6,7 +6,7 @@ use super::{Traffic, END_TO_BOGIE, KMH, PLAYER_BACK_MAX, SIGNAL_MARGIN, STOPS_SH
 use crate::mapdata::SegId;
 
 pub(super) const BRAKE: f64 = 0.8; // m/s2, service braking used for planning
-const CREEP: f64 = 1.0; // m/s: final approach speed to a stop point
+const CREEP: f64 = 0.2; // m/s: the last centimetres to a stop point (braking all the way, as the game's AI)
 pub(super) const PASS_REACHED: f64 = 15.0; // m before a stop point a passing train counts as there (TrainAIController._driveRaw)
 const SWITCH_BEFORE: f64 = 5.0; // m before the end of the segment a train stops to set the switch behind it (TrainAIController._driveToLocation)
 const SWITCH_BEFORE_TRAILING: f64 = 25.0; // m: the same where only the way back is set wrong

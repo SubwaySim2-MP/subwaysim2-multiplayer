@@ -71,6 +71,7 @@ local GAIN				= 0.5;		-- 1/s: speed correction per metre of gap, clearly behind
 local GAIN_NEAR			= 1.2;		-- 1/s: near the server's train
 local CREEP				= 0.2;		-- m/s: the last centimetres to a standing train
 local AT_REST			= 0.02;		-- m: there
+local FINAL_APPROACH	= 0.25;		-- m/s: up to here the server's train may stop at once (motion.rs CREEP, 0.2)
 local SWITCH_AHEAD		= 25.0;		-- m before a switch it is set (TrainAIController sets it from 25 or 5 m)
 local SWITCH_GAP		= 0.1;		-- m before a switch a train is held
 local SWITCH_KEPT		= 0.5;		-- s a train on its way to a switch keeps it from others
@@ -367,6 +368,11 @@ function MP_PuppetController.moved(state)
 	local speed = math.max(state.speed or 0, 0);
 	local accel = state.accel or 0;
 	local time = math.max(now() - (state.validAt or state.updatedAt or now()), 0);
+	-- an AI train on its last metres to a stop (the server's CREEP) stands from one tick to the
+	-- next: nothing is assumed beyond where it was, a puppet taken past can't back up
+	if state.driverId == nil and speed <= FINAL_APPROACH and accel <= 0 then
+		return 0, speed;
+	end;
 	if speed <= 0 or accel == 0 then
 		return speed * time, speed;
 	end;
@@ -876,7 +882,9 @@ function MP_PuppetController:drive(dt)
 	self:setAcceleration((speed - self.lastSpeed) / maxDt, dt);
 	self.lastSpeed			= speed;
 	composition:setCurrentSpeed(self.direction * speed);
-	local most				= math.max(target, 0) + (standing and 0 or LEAD * serverSpeed);
+	-- not ahead of the report on the server's last metres either (MP_PuppetController.moved)
+	local final			= not byPlayer and serverSpeed <= FINAL_APPROACH and (state.accel or 0) <= 0;
+	local most				= math.max(target, 0) + ((standing or final) and 0 or LEAD * serverSpeed);
 	most = math.min(most, held or unknown or most);
 	composition:limitDeltaWay(self.direction * most);
 	self.lastStep			= math.min(speed * dt, most);

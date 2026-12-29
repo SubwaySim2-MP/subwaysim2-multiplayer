@@ -726,6 +726,16 @@ def main():
     check(server["v"] == 0 and abs(c.x - server["x"]) < 0.5 and c.currentSpeed == 0, "stops at the server's stop point")
     check(accel["min"] >= -1.31, f"braked smoothly ({-accel['min']:.2f} m/s2 at most)")
 
+    print("== the server's last centimetres: 0.2 m/s, then it stands at once")
+    worst = 0.0
+    for extra in (0.0, 0.05, 0.1, 0.15):      # wherever between two reports it stops
+        server["v"] = 0.2
+        run(6 + extra)
+        server["v"] = 0.0
+        run(4)
+        worst = max(worst, g.puppet().x - server["x"])
+    check(worst < 0.03, f"the puppet does not come to rest past it ({worst:+.2f} m)")
+
     print("== doors at the stop")
     check(L.eval("puppet().vehicles[1].passengerCount") == 40, "load at spawn: 50 % of 80 seats")
     L.execute('MP_World.trains[5].doors = "open"; MP_World.trains[5].load = 25; MP_World.trains[5].stopIndex = 2; MP_World.trains[5].atStop = 2')
