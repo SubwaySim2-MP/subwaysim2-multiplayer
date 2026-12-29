@@ -17,6 +17,7 @@ from lupa import luajit21 as lj
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_puppets as base  # noqa: E402
+from codec import load_patches
 
 GAME = r'''
 Task = {}
@@ -296,6 +297,7 @@ def main():
     for script in ("MP_Texts", "MP_Doors", "MP_Identity", "MP_Puppets", "MP_Vehicle", "MP_Takeover", "MP_Debriefing"):
         with open(os.path.join(base.LUA_DIR, script + ".lua"), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute("MP_Texts.install()")
     L.execute(GAME)
     ev, ex = L.eval, L.execute

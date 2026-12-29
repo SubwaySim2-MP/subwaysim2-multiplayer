@@ -18,6 +18,7 @@ import re
 import sys
 
 from lupa import luajit21 as lj
+from codec import load_patches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
@@ -191,6 +192,7 @@ def aspects():
     for script in ("MP_Config.lua", "MP_Protocol.lua", "MP_World.lua", "MP_Signals.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     aspect, blocks = lambda: L.eval("(il:getAspectForSection(own))"), lambda: L.eval("S:getAutoBlockFreeBlocks(nil)")
     check(aspect() == "Hp4" and blocks() == 0, "the game alone: held by its own lock, Hp4 and no free block")
     L.execute("MP_Signals.installOwnLocks(cc); MP_Signals.installOwnBlocks(S); MP_Signals.installOwnLocks(cc); MP_Signals.installOwnBlocks(S)")
@@ -238,6 +240,7 @@ def main():
     for script in ("MP_Config.lua", "MP_Protocol.lua", "MP_World.lua", "MP_Signals.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute("MP_World:reset()")
     ev, ex = L.eval, L.execute
     stat = lambda name: ev(f"MP_Signals.stats.{name}")
@@ -361,6 +364,7 @@ def main():
     for name in ("MP_Net.lua", "MP_World.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             game.execute(f.read())
+    load_patches(game)
     game.execute("""MP_Net.log("%s", "before joining"); MP_World.clock = { day = 20000, minute = 1439.5, receivedAt = 0, timescale = 1 }
                     MP_Net.log("train %d", 5); clock = 35.5; MP_Net.log("next day")""")
     check(list(game.eval("lines").values()) == ["[MP] before joining", "[MP] 23:59:30 train 5", "[MP] 00:00:05 next day"], str(list(game.eval("lines").values())))

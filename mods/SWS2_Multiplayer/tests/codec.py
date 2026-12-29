@@ -8,12 +8,26 @@ Byte format:
 """
 import math
 import os
+import re
 import struct
 
 from lupa import luajit21 as lj
 
 LUA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Lua")
 MAX_BODY = 0x3FFF
+
+
+def patch_scripts():
+    """The files of Lua/Patches in mod.lua's order. (The one for a map mod needs its own test.)"""
+    with open(os.path.join(LUA_DIR, "mod.lua"), encoding="utf-8") as f:
+        return [name for name in re.findall(r'"(Patches/[^"]+\.lua)"', f.read()) if "UBahnSimBerlin" not in name]
+
+
+def load_patches(L):
+    """To be run after the modules a test loads: each section needs its module."""
+    for name in patch_scripts():
+        with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
+            L.execute(f.read())
 
 
 class WireError(Exception):

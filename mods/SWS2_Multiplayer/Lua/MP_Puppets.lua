@@ -1502,20 +1502,6 @@ end;
 ---------------------------------------------------------------------------------------
 -- puppets
 
-local function overrideHandlers(composition, controller)
-	-- the server decides where its trains go: no local despawning
-	composition.onPassedStopSignal = function()
-	end;
-	composition.onIllegalTurnaroundDetected = function()
-	end;
-	composition.onCollided = function()
-	end;
-	composition.onDerailed = function()
-		controller.needsRespawn = true;
-		controller.respawnReason = "it derailed here";
-	end;
-end;
-
 --- Creates the game train with its leading end at the server's front, the same way round as
 --- the game would (ControlCenter:_spawn_spawnTrainCompositionInternal): its front always looks
 --- in platform direction 1, so in a train that appeared in direction 2 the rear leads.
@@ -1577,7 +1563,7 @@ function MP_Puppets:spawn(train)
 	composition:setIsAIControlled(true, true);
 	composition.mpTrainId = train.id;
 	MP_Identity.apply(train, composition);
-	overrideHandlers(composition, controller);
+	MP_Puppets.overrideHandlers(composition, controller);
 
 	self.puppets[train.id] = { id = train.id, composition = composition, controller = controller };
 	controller:applyLoad(train.load);		-- still without bodies: only numbers
@@ -1619,7 +1605,7 @@ function MP_Puppets:adopt(trainId)
 	if composition.aiController ~= controller then	-- was still AI-controlled
 		composition.aiController = controller;
 	end;
-	overrideHandlers(composition, controller);
+	MP_Puppets.overrideHandlers(composition, controller);
 	puppet.controller = controller;
 	puppet.driven = false;
 end;
@@ -1752,3 +1738,6 @@ function MP_Puppets:getStatusText()
 end;
 
 MP_Gate.addListener(MP_Puppets);
+
+--- for Patches/
+MP_Puppets.internal = {};

@@ -277,18 +277,6 @@ function MP_Takeover:startDriving(pending)
 	end;
 end;
 
---- The ControlCenter doesn't get the train's timetables: its local trip has no route sections
---- of ours, and with orders it would plan routes and turnarounds from where the player took the
---- train over (TaskAssignTimetable at each new service). The server sets the routes.
-local function keepFromControlCenter(composition)
-	composition.assignTimetable = nil;		-- the class's
-	local assignTimetable = composition.assignTimetable;
-	composition.assignTimetable = function(c, timetable, isClone, firstStopIndex)
-		c.timetable = nil;			-- nothing to take back there either
-		return assignTimetable(c, timetable, isClone, firstStopIndex, true);
-	end;
-end;
-
 --- The player drives our train: the sandbox's own take-over, from the stop stopIndex.
 ---@return boolean started (if not, nothing drives the train)
 function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
@@ -299,7 +287,7 @@ function MP_Takeover:startPlayer(freePlay, timetable, stopIndex)
 	composition:setIsAIControlled(false);
 	driving.ai = nil;
 	self:watchRedSignals(composition);
-	keepFromControlCenter(composition);
+	MP_Takeover.keepFromControlCenter(composition);
 	MP_Debriefing.keepLogin(freePlay.scenario.tasks);		-- WORKAROUND, see there
 	local ok, started, reason = pcall(freePlay.startService, freePlay, composition, timetable, stopIndex, nil, false);
 	if not ok or not started then
@@ -318,65 +306,6 @@ end;
 
 ---------------------------------------------------------------------------------------
 -- local AI
-
---- The server runs it, whatever traffic density is set here.
-local function alwaysRuns(timetable)
-	timetable.shouldRunForCurrentDensity = function()
-		return true;
-	end;
-end;
-
---- The game's AI may not remove a train the server owns: traffic density doesn't apply,
---- and at the end of its timetable the next service follows, or the server gets it back.
-function MP_Takeover:guard(ai, timetable)
-	local composition = ai.trainComposition;
-	alwaysRuns(timetable);
-
-	local update = ai.update;
-	ai.update = function(controller, dt)
-		if MP_Takeover.isDrivingComposition(composition) and MP_Takeover.driving.serviceEnded then
-			return;		-- updateNoPause decides what comes next
-		end;
-		composition.mpNoDestroy = true;
-		-- at stops with leaveCab the game's AI waits until the player has got off
-		-- (TrainAIController.updateWaitForDeparture): one who is away would block the line
-		rawset(composition, "isPlayerInside", function() return false; end);
-		local ok, err = pcall(update, controller, dt);
-		rawset(composition, "isPlayerInside", nil);
-		composition.mpNoDestroy = nil;
-		if not ok then
-			error(err, 0);
-		end;
-	end;
-	ai.onTimetableCompleted = function()
-		MP_Takeover:onLocalServiceEnded(composition);
-	end;
-
-	if not composition.mpDestroyGuard then
-		composition.mpDestroyGuard = true;
-		local destroy = composition.destroy;
-		composition.destroy = function(c, ...)
-			if c.mpNoDestroy then
-				if not c.mpDestroyWarned then
-					c.mpDestroyWarned = true;
-					log("The game's AI wanted to remove train %s: kept, the server owns it", tostring(c.mpTrainId));
-				end;
-				return;
-			end;
-			return destroy(c, ...);
-		end;
-	end;
-end;
-
-function MP_Takeover.unguard(composition)
-	if composition ~= nil then
-		rawset(composition, "assignTimetable", nil);		-- keepFromControlCenter
-	end;
-	if composition ~= nil and composition.mpDestroyGuard then
-		rawset(composition, "destroy", nil);		-- the class's again
-		composition.mpDestroyGuard, composition.mpNoDestroy, composition.mpDestroyWarned = nil, nil, nil;
-	end;
-end;
 
 --- The game's AI drives our train: a TrainAIController with the train's timetable.
 ---@param atStop boolean standing at the stop stopIndex (departs from there), else on its way to it
@@ -462,21 +391,6 @@ end;
 
 ---------------------------------------------------------------------------------------
 -- red signals
-
---- Ours besides the game's own handler (statistics, the message; it would end a scenario).
-function MP_Takeover:watchRedSignals(composition)
-	composition.onPassedStopSignal = nil;		-- the class's
-	local onPassedStopSignal = composition.onPassedStopSignal;
-	composition.onPassedStopSignal = function(c, signal, ...)
-		if onPassedStopSignal ~= nil then
-			onPassedStopSignal(c, signal, ...);
-		end;
-		if SettingsManager ~= nil and SettingsManager.getIsRedSignalAllowed ~= nil and SettingsManager.getIsRedSignalAllowed() then
-			return;		-- the game's developer setting
-		end;
-		self:onPassedRed(c, signal);
-	end;
-end;
 
 local function fade(value, duration)
 	pcall(function()
@@ -730,7 +644,7 @@ function MP_Takeover:continueWithAI()
 	if timetable == nil then
 		return false;
 	end;
-	alwaysRuns(timetable);
+	MP_Takeover.alwaysRuns(timetable);
 	composition.timetable = nil;		-- no "unassigned" warning: the ControlCenter never knew it
 	composition:assignTimetable(timetable, timetable.isAssignable == true, 1, true);
 	MP_Debriefing.startRecord(driving.freePlay ~= nil and driving.freePlay.scenario or nil);
@@ -1185,3 +1099,8 @@ function MP_Takeover:getStatusText()
 end;
 
 MP_Gate.addListener(MP_Takeover);
+
+--- for Patches/
+MP_Takeover.internal = {
+	log = log,
+};

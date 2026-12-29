@@ -13,6 +13,7 @@ import re
 import sys
 
 from lupa import luajit21 as lj
+from codec import load_patches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
@@ -173,6 +174,7 @@ def game(code, seed):
     L.execute(SPAWN)
     with open(os.path.join(LUA_DIR, "MP_Identity.lua"), encoding="utf-8") as f:
         L.execute(f.read())
+    load_patches(L)
     L.execute(f"math.randomseed({seed}); for _ = 1, 10 do math.random() end")
     return L
 

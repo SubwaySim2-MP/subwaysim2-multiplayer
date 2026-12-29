@@ -16,6 +16,7 @@ import sys
 from lupa import luajit21 as lj
 
 from test_gamemode import LUA_DIR, STUBS
+from codec import load_patches
 
 GAME_LUA = os.environ.get("MP_GAME_LUA", "")
 PLUGINS = os.path.join(GAME_LUA, "..", "..", "Plugins", "SubwaySim_Content")
@@ -280,6 +281,7 @@ def ways(label, chunks):
     ev, ex = L.eval, L.execute
     for chunk in [STUBS, WORLD, *chunks, HELPERS, read(LUA_DIR, "MP_Config.lua"), read(LUA_DIR, "MP_GameMode.lua")]:
         ex(chunk)
+    load_patches(L)
 
     ex("untouched = { split = TrainComposition.splitComposition, couple = TrainComposition.coupleCompositions, "
        "coupled = TrainComposition.onVehiclesCoupled, update = TrainComposition.updateCouplings }")

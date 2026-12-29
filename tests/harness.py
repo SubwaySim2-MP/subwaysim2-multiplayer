@@ -6,6 +6,7 @@ to the given port), and the Rust binaries as child processes.
   pip install lupa
 """
 import os
+import re
 import random
 import socket
 import subprocess
@@ -204,6 +205,12 @@ class NativeNetwork:
             lua.globals().deliver(conn)
 
 
+def mod_patches():
+    """The files of Lua/Patches, as mod.lua loads them after the modules."""
+    with open(os.path.join(LUA_DIR, "mod.lua"), encoding="utf-8") as f:
+        return re.findall(r'"(Patches/[^"]+\.lua)"', f.read())
+
+
 class Client:
     def __init__(self, name, port=None, gate=False, before=None):
         """gate: the mod decides itself whether it is active (MP_Gate.lua), as in the game;
@@ -216,7 +223,7 @@ class Client:
             self.L.execute(*before)
         if not gate:
             self.L.execute("MP_Gate = { forced = true }")
-        for script in SCRIPTS:
+        for script in SCRIPTS + mod_patches():
             with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
                 self.L.execute(f.read())
         self.L.execute(f'MP_Config.PLAYER_NAME = "{name}"')

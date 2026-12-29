@@ -19,6 +19,7 @@ from lupa import luajit21 as lj
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_puppets as base  # noqa: E402
+from codec import load_patches
 
 fails = []
 DT = 1 / 60
@@ -37,6 +38,7 @@ def client():
     for script in ("MP_Texts", "MP_Config", "MP_Protocol", "MP_Doors", "MP_World", "MP_Session", "MP_Identity", "MP_Puppets", "MP_Vehicle"):
         with open(os.path.join(base.LUA_DIR, script + ".lua"), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute('''MP_Texts.install(); MP_World:reset()
       MP_Net.setPing = function() end
       TRACK = 100000
@@ -172,6 +174,7 @@ def names():
     for script in ("MP_Takeover", "MP_GameMode"):
         with open(os.path.join(base.LUA_DIR, script + ".lua"), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute('''
       MP_Session.players = { { id = 3, name = "Ann", rtt = 20 }, { id = 9, name = "Bob", rtt = 30 } }
       MP_Session.server.serverName = "Test"

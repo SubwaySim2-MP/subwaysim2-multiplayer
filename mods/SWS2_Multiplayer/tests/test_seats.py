@@ -14,7 +14,7 @@ import sys
 from lupa import luajit21 as lj
 
 import codec as P
-from codec import LUA_DIR
+from codec import LUA_DIR, load_patches
 from test_avatars import STUBS
 
 SEAT_STUBS = r'''
@@ -228,6 +228,7 @@ def client(side):
     for name in ("MP_Texts.lua", "MP_Protocol.lua", "MP_Avatars.lua", "MP_Seats.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             lua.execute(f.read())
+    load_patches(lua)
     lua.execute("MP_Seats.registerKey()")
     return lua
 

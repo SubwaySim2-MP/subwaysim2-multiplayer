@@ -9,6 +9,7 @@ departure, routing time, dwell) is mp-server/tests/traffic.rs.
 """
 import os
 import sys
+from codec import load_patches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
@@ -78,6 +79,7 @@ def lua_part():
     for script in ("MP_Config.lua", "MP_Protocol.lua", "MP_World.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute("MP_World:reset()")
     ev, ex = L.eval, L.execute
     ex('send("TRAIN_SPAWN", { trainId = 1, line = "U1", service = "", composition = "x", length = 80, hidden = 0, '

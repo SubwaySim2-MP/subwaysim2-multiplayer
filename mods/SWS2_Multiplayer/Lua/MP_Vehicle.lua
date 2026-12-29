@@ -159,27 +159,6 @@ local function hornSounds(horn, audio)
 	return horn.isActive == true and not horn.wasReleased;
 end;
 
---- Notes every press and release of a car's horn from now on: the vehicle's scripts call
---- setHornState of its component. Looking at the horn once a frame would miss a press that
---- starts and ends in between.
-local function hookHorn(audio)
-	local state = rawget(audio, "mpHorn");
-	if state == nil then
-		state = { edges = {}, pressed = false };
-		local original = audio.setHornState;
-		rawset(audio, "mpHorn", state);
-		rawset(audio, "setHornState", function(component, isActive, ...)
-			local pressed = isActive == true;
-			if state.owner ~= nil and state.owner == MP_Takeover.driving and pressed ~= state.pressed then
-				state.pressed = pressed;
-				table.insert(state.edges, { pressed = pressed, at = now() });
-			end;
-			return original(component, isActive, ...);
-		end);
-	end;
-	return state;
-end;
-
 local function hasBody(vehicle)
 	return not vehicle.isVirtual and vehicle.vehicleBody ~= nil;
 end;
@@ -208,23 +187,6 @@ end;
 
 ---------------------------------------------------------------------------------------
 -- gauges: a mirrored value wins over the puppet's own
-
-local function patchGauges()
-	if AnalogGauge == nil or AnalogGauge.mpOriginalUpdate ~= nil then
-		return;
-	end;
-	local original = AnalogGauge.updateGauge;
-	AnalogGauge.mpOriginalUpdate = original;
-	AnalogGauge.updateGauge = function(self, targetValue, dt, debug)
-		local mirrored = self.mpMirror;
-		if mirrored == nil then
-			return original(self, targetValue, dt, debug);
-		end;
-		self.mpUpdatedAt = MP_Net.now();
-		self._valueLast = timeLerp(self._valueLast or 0, mirrored, self._delay or 0.5, dt or 0);
-		AnimInstance.setBoneTransform(self.animInstance, self.boneName, Transform.lerp(self.poseMin, self.poseMax, self._valueLast));
-	end;
-end;
 
 local function snapGauge(gauge, value)
 	gauge._valueLast = value;
@@ -608,7 +570,7 @@ function MP_Vehicle.watchHorn(driving, send)
 	for i, car in ipairs(MP_Vehicle.cars(driving.composition, 1)) do
 		local horn, audio = hornOf(car.vehicle);
 		if horn ~= nil then
-			local state = hookHorn(audio);
+			local state = MP_Vehicle.hookHorn(audio);
 			if state.owner ~= driving then
 				state.owner, state.edges, state.pressedAt = driving, {}, nil;
 				state.pressed = hornSounds(horn, audio);
@@ -1002,6 +964,11 @@ function MP_Vehicle.getStatusText()
 		s.sent, s.entriesSent, s.events, s.received, s.applied, s.played, s.interest, s.restored, s.lacking or 0);
 end;
 
-pcall(patchGauges);
 
 MP_Gate.addListener(MP_Vehicle);
+
+--- for Patches/
+MP_Vehicle.internal = {
+	now = now,
+	component = component,
+};

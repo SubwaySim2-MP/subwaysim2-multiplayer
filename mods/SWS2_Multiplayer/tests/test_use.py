@@ -28,7 +28,7 @@ import sys
 from lupa import luajit21 as lj
 
 import codec as P
-from codec import LUA_DIR
+from codec import LUA_DIR, load_patches
 
 GAME_LUA = os.environ.get("MP_GAME_LUA", "")
 
@@ -433,6 +433,7 @@ class Game:
         for name in ("MP_Protocol.lua", "MP_Doors.lua", "MP_World.lua", "MP_Vehicle.lua", "MP_Use.lua"):
             with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
                 self.lua.execute(f.read())
+        load_patches(self.lua)
         self.lua.execute(TRAIN)
         self.lua.execute(f"MP_Session.server.playerId = {player_id}; MP_World.trains = {{ [7] = {{ id = 7, speed = 0, doors = 'closed' }} }}; drive(false)")
 

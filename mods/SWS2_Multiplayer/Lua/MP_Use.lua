@@ -562,42 +562,6 @@ local function follow(watch, dt)
 	return false;
 end;
 
---- Sees what the player clicks on before the game does (once per manager), also touch screens:
---- those the game leaves to the engine (InteractableManager.updateInteractables).
-function MP_Use.wrapInteraction()
-	if MP_Use.hitWidget == nil and WidgetInteractionComponent ~= nil and WidgetInteractionComponent.hitWidget ~= nil then
-		MP_Use.hitWidget = WidgetInteractionComponent.hitWidget;
-		WidgetInteractionComponent.hitWidget = function(...)
-			local ok, mayTouch = pcall(MP_Use.mayTouch);
-			if not ok then
-				MP_Use.fail(mayTouch);
-			elseif not mayTouch then
-				MP_Use.stats.blocked = MP_Use.stats.blocked + 1;
-				return;
-			end;
-			return MP_Use.hitWidget(...);
-		end;
-	end;
-	local manager = g_interactableManager;
-	if manager == nil or manager.mpUseWrapped then
-		return;
-	end;
-	manager.mpUseWrapped = true;
-	local onInteraction = manager.onInteraction;
-	manager.onInteraction = function(self, meshId, boneName, isHovered, isFocused, ...)
-		local interactable = meshId ~= nil and self:getInteractable(meshId, boneName) or nil;
-		if interactable ~= nil then
-			local ok, notTheirs = pcall(MP_Use.onLook, interactable, isFocused == true);
-			if not ok then
-				MP_Use.fail(notTheirs);
-			elseif notTheirs then
-				meshId, boneName = nil, nil;		-- as if there were nothing
-			end;
-		end;
-		return onInteraction(self, meshId, boneName, isHovered, isFocused, ...);
-	end;
-end;
-
 ---------------------------------------------------------------------------------------
 -- what others did
 
@@ -774,3 +738,6 @@ function MP_Use.getStatusText()
 end;
 
 MP_Gate.addListener(MP_Use);
+
+--- for Patches/
+MP_Use.internal = {};

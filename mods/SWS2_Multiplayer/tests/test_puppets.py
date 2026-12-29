@@ -12,6 +12,7 @@ import os
 import sys
 
 from lupa import luajit21 as lj
+from codec import load_patches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
@@ -652,6 +653,7 @@ def main():
     for script in ("MP_Texts.lua", "MP_Doors.lua", "MP_Identity.lua", "MP_Puppets.lua", "MP_Vehicle.lua", "MP_Use.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute("MP_Texts.install()")
     g = L.globals()
     dt, state_every = 1 / 60, 12        # 60 fps, server states at 5 Hz
@@ -984,6 +986,7 @@ def main():
     for script in ("MP_Takeover.lua", "MP_Debriefing.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     send()
     run(0.5)
     L.execute('MP_World.trains[5].doors = "closed"; MP_World.trains[5].service = "U2 07:21 MB->Zo"')

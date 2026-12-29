@@ -26,7 +26,7 @@ import sys
 from lupa import luajit21 as lj
 
 import codec as P
-from codec import LUA_DIR
+from codec import LUA_DIR, load_patches
 
 STUBS = r'''
 clock = 0
@@ -354,6 +354,7 @@ def main():
     for name in ("MP_Settings.lua", "MP_Doors.lua", "MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             lua.execute(f.read())
+    load_patches(lua)
     g = lua.globals()
 
     def to_py(t):

@@ -222,36 +222,6 @@ function MP_Seats.findSeat(character, onlyInView)
 	return seat ~= nil and vehicle or nil, seat, place, trainId;
 end;
 
---- The character's methods that end the sitting: entering a cab (no user), teleports. And its
---- input: seated, it is the view from the seat that turns.
-local function wrapCharacter(character)
-	if character.mpSeatsWrapped then
-		return;
-	end;
-	character.mpSeatsWrapped = true;
-	local setCurrentUser, teleportTo, updateInput = character.setCurrentUser, character.teleportTo, character.updateInput;
-	character.updateInput = function(self, dt)
-		local seated = MP_Seats.seated;
-		if seated == nil or seated.character ~= self then
-			return updateInput(self, dt);
-		end;
-		local ok, err = pcall(MP_Seats.updateInput, MP_Seats, dt);
-		if not ok then
-			MP_Seats:fail(err);
-		end;
-	end;
-	character.setCurrentUser = function(self, user, ...)
-		if user == nil then
-			MP_Seats:standUp(true, true);
-		end;
-		return setCurrentUser(self, user, ...);
-	end;
-	character.teleportTo = function(self, ...)
-		MP_Seats:standUp(true);
-		return teleportTo(self, ...);
-	end;
-end;
-
 ---------------------------------------------------------------------------------------
 -- the view from the seat
 
@@ -351,7 +321,7 @@ function MP_Seats:sitDown(character, vehicle, seat, place)
 	if root == nil or g_cameraHolder == nil then
 		return false;
 	end;
-	wrapCharacter(character);
+	MP_Seats.wrapCharacter(character);
 
 	local at = character:getLocation();
 	local x, y, z = MP_Avatars.toCar(body, 1, at, 0);
@@ -564,24 +534,6 @@ MP_Seats.interactable = {
 	getIsFocused		= function(self) return self.isPressed == true; end,
 };
 
---- Gives the game's interaction the seat in view where it has nothing else (once per manager).
-local function wrapInteraction()
-	local manager = g_interactableManager;
-	if manager == nil or manager.mpSeatsWrapped then
-		return;
-	end;
-	manager.mpSeatsWrapped = true;
-	manager:registerInteractable(MP_Seats.interactable, SEAT_MESH, SEAT_BONE);
-	local onInteraction = manager.onInteraction;
-	manager.onInteraction = function(self, meshId, boneName, isHovered, ...)
-		-- neither hovered nor a mesh: the button is up, or a menu is open
-		if MP_Seats.aimed ~= nil and (isHovered or meshId ~= nil) and self:getInteractable(meshId, boneName) == nil then
-			meshId, boneName = SEAT_MESH, SEAT_BONE;
-		end;
-		return onInteraction(self, meshId, boneName, isHovered, ...);
-	end;
-end;
-
 ---------------------------------------------------------------------------------------
 -- the key and the messages
 
@@ -648,7 +600,7 @@ function MP_Seats:updateOnFoot(dt)
 		self.aimed = nil;
 		return;
 	end;
-	wrapInteraction();
+	MP_Seats.wrapInteraction();
 
 	local vehicle, seat, place, trainId;
 	if clicked and aimed ~= nil and aimed.vehicle.vehicleBody == aimed.body and aimed.vehicle:isSeatFree(aimed.seat) then
@@ -701,3 +653,9 @@ function MP_Seats:updateNoPause(dt)
 end;
 
 MP_Gate.addListener(MP_Seats);
+
+--- for Patches/
+MP_Seats.internal = {
+	SEAT_MESH = SEAT_MESH,
+	SEAT_BONE = SEAT_BONE,
+};

@@ -30,7 +30,7 @@ import sys
 from lupa import luajit21 as lj
 
 import codec as P
-from codec import LUA_DIR
+from codec import LUA_DIR, load_patches
 
 GAME_LUA = os.environ.get("MP_GAME_LUA", "")
 CORE = os.path.join(GAME_LUA, "..", "..", "Plugins", "SubwaySim_Content") if GAME_LUA else ""
@@ -605,6 +605,7 @@ class Game:
         for name in ("MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
             with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
                 self.lua.execute(f.read())
+        load_patches(self.lua)
         if gesamt:      # loaded after this mod
             self.lua.execute(GESAMT)
             if real and os.path.isdir(os.path.join(EXTERN, "UBahnSimBerlin_Gesamt")):

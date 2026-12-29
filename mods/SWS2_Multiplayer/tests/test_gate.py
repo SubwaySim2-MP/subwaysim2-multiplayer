@@ -10,6 +10,7 @@ File (the files in My Games), the menu and EventManager.
 import os
 import sys
 import time
+from codec import load_patches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
@@ -48,6 +49,7 @@ def load(lj, files=None, forced=False):
     for script in ("MP_Config.lua", "MP_Gate.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     L.execute("MP_Gate.addListener(Listener)")
     return L
 
@@ -181,6 +183,7 @@ def lua_part():
     for script in ("MP_Config.lua", "MP_Gate.lua"):
         with open(os.path.join(LUA_DIR, script), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     check(not L.eval("MP_Gate.active"), "no File module: inactive, no error")
 
 

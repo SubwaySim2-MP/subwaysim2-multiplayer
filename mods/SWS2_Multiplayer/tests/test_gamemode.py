@@ -8,6 +8,7 @@ import os
 import sys
 
 from lupa import luajit21 as lj
+from codec import load_patches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LUA_DIR = os.path.join(os.path.dirname(HERE), "Lua")
@@ -95,6 +96,7 @@ def main():
     for name in ("MP_Config.lua", "MP_GameMode.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             L.execute(f.read())
+    load_patches(L)
     ev, ex = L.eval, L.execute
 
     check(ev("MP_GameMode:start()") is True and ev("g_scenario.isMultiplayer") is True, "multiplayer scenario started")
