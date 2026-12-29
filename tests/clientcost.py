@@ -3,6 +3,9 @@ microseconds: the real scripts on the stand-ins of the mod's own tests, with Lua
 and without it. What the engine does for them (characters, train bodies, the network module) is
 not in it: only the game can show that. No test that passes or fails.
 
+The game moves the trains near the player every frame, of those without bodies only one per
+frame, in turn (ControlCenter._updateInternal). So do the 40 puppets here, 6 of them near.
+
   pip install lupa
   python tests/clientcost.py
 """
@@ -82,6 +85,7 @@ def measure(jit):
         if id % 4 == 0 then MP_World:onReliableMessage(MP_Msg.TRAIN_CONTROL, { trainId = id, playerId = 9 }) end
       end
       local t, frames = 0, 0
+      local skipped, turn = {}, 0
       local function round()
         frames = frames + 1
         t = t + 1 / 60
@@ -92,7 +96,15 @@ def measure(jit):
           MP_World:onMessage(MP_Msg.TRAIN_STATES, { serverTime = MP_Session:serverNow(), trains = trains })
         end
         MP_Puppets:updateNoPause(1 / 60)
-        for _, p in pairs(MP_Puppets.puppets) do p.composition:step(1 / 60) end
+        turn = turn % 34 + 1
+        for id = 100, 139 do
+          local p = MP_Puppets.puppets[id]
+          if p ~= nil then
+            local dt = (skipped[id] or 0) + 1 / 60
+            if id < 106 or id - 105 == turn then p.composition:step(dt); dt = 0 end
+            skipped[id] = dt
+          end
+        end
       end
       for i = 1, 600 do round() end
       r.frame = cost(1200, round)
@@ -153,7 +165,7 @@ def main():
     on, off = measure(True), measure(False)
     print(f"microseconds                                       JIT    without   ({on['puppets']:.0f} puppets, at most {on['off']:.1f} m off; {on['shown']:.0f} of {on['count']:.0f} avatars shown)")
     for key, name in (("states", "TRAIN_STATES of 40 trains, read and applied"), ("motion", "TRAIN_MOTION"), ("doors", "TRAIN_DOORS of 6 cars"),
-                      ("avatars", "AVATARS, per avatar"), ("render", "an avatar, per frame"), ("frame", "40 puppets, per frame")):
+                      ("avatars", "AVATARS, per avatar"), ("render", "an avatar, per frame"), ("frame", "40 puppets, 6 of them near, per frame")):
         print(f"{name:46} {on[key]:8.2f} {off[key]:8.2f}")
 
 
