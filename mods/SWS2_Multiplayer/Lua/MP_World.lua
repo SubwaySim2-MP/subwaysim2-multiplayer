@@ -333,6 +333,7 @@ function MP_World:onReliableMessage(msgType, data)
 		local train = self.trains[data.trainId];
 		if train ~= nil then
 			train.delays	= data.delays;
+			train.delaysAt	= MP_Net.now();
 			self.delayIndex	= nil;
 		end;
 		return true;
@@ -573,13 +574,16 @@ function MP_World:lateness(timetable, stopIndex)
 	if trip == nil then
 		return 0;
 	end;
-	local seconds = 0;
+	local seconds, growing = 0, false;
 	for _, entry in ipairs(trip) do
 		if entry.stopIndex <= stopIndex then
-			seconds = entry.late;
+			seconds, growing = entry.late, entry.growing == 1;
 		end;
 	end;
 	local train = trip.train;
+	if growing then		-- its train is held: on with the clock until the server says more
+		seconds = seconds + (time - train.delaysAt) * (self.clock ~= nil and self.clock.timescale or 1);
+	end;
 	if seconds > 0 and train.tripKey == trip.tripKey and train.tripDay == trip.tripDay then
 		local stop = timetable:getStop(stopIndex);
 		if stop ~= nil and self:isInStation(train, stop.station) then

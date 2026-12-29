@@ -104,7 +104,7 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.ROUTE_CANCEL]	= { {"trainId", "u16"}, {"signal", "str"} },
 	[MP_Msg.TRAIN_PLATFORM]	= { {"trainId", "u16"}, {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"platform", "str"} },
 	-- the whole list each time; from stopIndex of a trip on (up to its next entry), late in seconds
-	[MP_Msg.TRAIN_DELAY]		= { {"trainId", "u16"}, {"delays", "list", { {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"late", "u16"} } } },
+	[MP_Msg.TRAIN_DELAY]		= { {"trainId", "u16"}, {"delays", "list", { {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"late", "u16"}, {"growing", "u8"} } } },
 	[MP_Msg.TAKEOVER_REQUEST]	= { {"trainId", "u16"} },
 	[MP_Msg.TAKEOVER_REPLY]	= { {"trainId", "u16"}, {"ok", "u8"}, {"reason", "str"} },
 	[MP_Msg.HANDBACK]		= { {"trainId", "u16"} },

@@ -4,6 +4,8 @@
 //! What a late train makes up is what the timetable leaves over: between stops, over the time
 //! the run really takes, and where a trip ends. The server's trains always drive as fast as
 //! they may and wait at the platform, so their runs say how long each one takes, on any map.
+//! Under way a train is also taken where it is: it can't arrive before the rest of the way is
+//! driven, so one that is held or dawdles between stations shows before it is overdue.
 
 use std::collections::HashMap;
 
@@ -12,7 +14,9 @@ use mp_proto::{msg, Data};
 use super::train::{State, StopKey, Train};
 use super::{Traffic, TURN_ACTIVATE, TURN_DEACTIVATE, WALK_SPEED};
 
-const STEP: u16 = 30; // s: delays are told in whole steps of this
+const STEP: u16 = 30; // s: delays are told in whole steps of this, but for one that grows
+const PACE: f64 = 15.0 * 60.0; // m/min: what is left of a run takes this long at least
+const GROWN: f64 = 10.0 / 60.0; // min: from this late a delay that grows is told as such
 const AHEAD: f64 = 90.0; // min: trips that start later than this are left out
 const EVERY: f64 = 5.0 / 60.0; // min between two looks
 const MOST: usize = 32; // entries of one message
@@ -37,6 +41,8 @@ pub struct Late {
     /// 1-based index in the trip's stop list, as the game counts
     pub stop: usize,
     pub seconds: u16,
+    /// the train is held: it grows with the clock
+    pub grows: bool,
 }
 
 fn steps(late: f64) -> u16 {
@@ -76,18 +82,22 @@ impl Traffic {
         let now = self.clock.minutes;
         let here = train.stop_key();
         let due = train.stop_departure(here);
-        let mut late = match train.state {
-            State::Dwell => now.max(train.ready_at) - due,
+        // grows: its departure here moves on with the clock
+        let (late, grows) = match train.state {
+            State::Dwell => (now.max(train.ready_at) - due, now >= train.ready_at),
             _ => {
-                // under way: it arrives a run after it left, and can't leave before now
-                let arrives = match train.left {
+                // under way: it arrives a run after it left, but not before the rest of the way
+                // is driven, and can't leave before it has stood there
+                let usual = match train.left {
                     Some((from, at)) => at + self.run_time(train, from, here),
                     None => train.stop_arrival(here) + train.delay.max(0.0),
                 };
-                due.max(arrives.max(now) + Self::standing(train, here)) - due
+                let soonest = now + train.target.unwrap_or(0.0).max(0.0) / PACE;
+                (due.max(usual.max(soonest) + Self::standing(train, here)) - due, soonest > usual)
             }
-        }
-        .max(0.0);
+        };
+        let mut late = late.max(0.0);
+        let grows = grows && late > GROWN;
 
         let mut prev = here;
         for t in here.trip..train.chain.len() {
@@ -97,15 +107,20 @@ impl Traffic {
             }
             // the first entry of a trip counts from its start
             let mut told = 0;
-            let mut tell = |stop: usize, seconds: u16, told: &mut u16| {
-                if seconds != *told && out.len() < MOST {
+            let mut tell = |stop: usize, late: f64, told: &mut u16| {
+                // one that grows is told from the start, and to the second: the clients let
+                // it run on, else the minutes on their boards would go down and up
+                let grows = grows && late > 0.0;
+                let step = steps(late) + if grows { STEP } else { 0 };
+                if step != *told && out.len() < MOST {
                     let stop = if *told == 0 { 1 } else { stop };
-                    out.push(Late { trip: t, stop, seconds });
-                    *told = seconds;
+                    let seconds = if grows { (late * 60.0) as u16 } else { step };
+                    out.push(Late { trip: t, stop, seconds, grows });
+                    *told = step;
                 }
             };
             let first = if t == here.trip {
-                tell(1, steps(late), &mut told);
+                tell(1, late, &mut told);
                 here.real + 1
             } else {
                 0
@@ -117,7 +132,7 @@ impl Traffic {
                 let key = StopKey { trip: t, real: i };
                 late = self.carried(train, prev, key, late);
                 prev = key;
-                tell(trip.real[i] + 1, steps(late), &mut told);
+                tell(trip.real[i] + 1, late, &mut told);
             }
             if steps(late) == 0 {
                 break; // made up: it can't get later than this again
@@ -159,6 +174,7 @@ impl Traffic {
                     .with("tripDay", self.clock.date_of_day(train.day_of(l.trip)))
                     .with("stopIndex", l.stop.min(255))
                     .with("late", l.seconds)
+                    .with("growing", l.grows as u8)
             })
             .collect();
         Data::new().with("trainId", train.id).with("delays", delays)
@@ -237,6 +253,22 @@ mod tests {
         }
         assert!(delays.iter().all(|l| l.seconds <= 360), "{delays:?}");
 
+        // past the time it is ready, the delay runs on with the clock, to the second
+        let train = tr.trains.get_mut(&id).unwrap();
+        let (ready, now) = (train.ready_at, tr.clock.minutes);
+        train.ready_at = due;
+        while tr.clock.minutes < due + 2.0 {
+            tr.clock.advance(0.5);
+        }
+        let before = tr.delays(&tr.trains[&id])[0];
+        for _ in 0..40 {
+            tr.clock.advance(0.5);
+        }
+        let after = tr.delays(&tr.trains[&id])[0];
+        assert!(before.grows && (19..=21).contains(&(after.seconds - before.seconds)), "{before:?} {after:?}");
+        tr.clock.minutes = now;
+        tr.trains.get_mut(&id).unwrap().ready_at = ready;
+
         run(&mut tr, 0.2, &mut told);
         let message = &told[&(id as i64)];
         assert!(message.list("delays")[0].int("late") >= 300);
@@ -247,6 +279,111 @@ mod tests {
         let train = &tr.trains[&id];
         assert!(train.delay > 4.0, "it left {:.1} min late", train.delay);
         assert!(tr.delays(train).first().is_some_and(|l| l.seconds >= 180), "{:?}", tr.delays(train));
+    }
+
+    /// A player's train counts from where it is: driven at the usual pace its forecast stays,
+    /// standing between two stops it is late before it is overdue at the next one.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn a_players_train_counts_from_where_it_is() {
+        let Some(mut tr) = berlin(12.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        tr.idle_takeover = 0.0;
+        run(&mut tr, 10.0, &mut HashMap::new());
+        // at a stop, with a long run ahead
+        let id = tr
+            .trains
+            .values()
+            .find(|t| {
+                let here = t.stop_key();
+                let next = StopKey { real: here.real + 1, ..here };
+                t.state == State::Dwell && !t.parked && !t.is_hidden() && !t.turn_pending && t.has_way_on() && here.real > 0
+                    && here.real + 2 < t.trip().unwrap().real.len()
+                    && t.stop_departure(next) - t.stop_departure(here) >= 1.5
+            })
+            .expect("a train before a long run")
+            .id;
+        assert!(tr.take_over(id, 1).0);
+        let now = tr.clock.minutes;
+        let train = tr.trains.get_mut(&id).unwrap();
+        (train.depart_at, train.ready_at) = (now, now);
+        run(&mut tr, 1.0 / 120.0, &mut HashMap::new());
+        let train = &tr.trains[&id];
+        assert_eq!(train.state, State::Running);
+        let (here, from, odo, leg) = (train.stop_key(), train.left.unwrap().0, train.odo, train.target.unwrap());
+        let takes = tr.run_time(train, from, here);
+        let at_departure = tr.delays(train);
+        // the report of a player d m further along the way
+        let report = |tr: &mut Traffic, d: f64, speed: f64| {
+            let t = &tr.trains[&id];
+            let (mut left, mut at) = (t.front.1 + d, t.front);
+            for &seg in &t.route {
+                at = (seg, left.min(tr.router.length(seg)));
+                left -= tr.router.length(seg);
+                if left <= 0.0 {
+                    break;
+                }
+            }
+            tr.player_report(id, 1, at.0, at.1, speed, false);
+        };
+
+        let pace = leg / (takes * 60.0); // m/s
+        for _ in 0..1200 {
+            if tr.trains[&id].odo - odo >= leg / 2.0 {
+                break;
+            }
+            report(&mut tr, pace * 0.5, pace);
+            run(&mut tr, 1.0 / 120.0, &mut HashMap::new());
+            assert_eq!(tr.delays(&tr.trains[&id]), at_departure);
+        }
+        let train = &tr.trains[&id];
+        assert!(train.odo - odo >= leg / 2.0, "driven {:.0} of {leg:.0} m", train.odo - odo);
+
+        // it stands there until it would have to leave the next stop
+        let until = train.stop_departure(here) - Traffic::standing(train, here);
+        report(&mut tr, 0.0, 0.0);
+        while tr.clock.minutes < until {
+            run(&mut tr, 1.0 / 120.0, &mut HashMap::new());
+        }
+        let train = &tr.trains[&id];
+        assert_eq!(train.state, State::Running);
+        let before = tr.delays(train)[0];
+        let rest = train.target.unwrap() / PACE * 60.0; // s
+        assert!(before.grows && (before.seconds as f64 - rest).abs() < 2.0, "{before:?}, {rest:.0} s left to drive");
+        // and stays expected the same time after that
+        run(&mut tr, 1.0 / 3.0, &mut HashMap::new());
+        let after = tr.delays(&tr.trains[&id])[0];
+        assert!((19..=21).contains(&(after.seconds - before.seconds)), "{before:?} {after:?}");
+    }
+
+    /// Any train held between two stops is late before it is overdue at the next one.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn a_train_held_between_stations_is_told_late() {
+        let Some(mut tr) = berlin(12.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        run(&mut tr, 10.0, &mut HashMap::new());
+        let train = tr
+            .trains
+            .values()
+            .find(|t| {
+                let here = t.stop_key();
+                t.state == State::Running && !t.parked && t.target.is_some_and(|m| m > 600.0) && tr.delays(t).is_empty()
+                    && t.left.is_some_and(|(from, _)| t.stop_departure(here) - t.stop_departure(from) >= 1.5)
+            })
+            .expect("a train on a long run");
+        let (id, here) = (train.id, train.stop_key());
+        let until = train.stop_departure(here) - Traffic::standing(train, here);
+        // only the clock runs: it stays where it is
+        while tr.clock.minutes < until {
+            tr.clock.advance(0.5);
+        }
+        let delays = tr.delays(&tr.trains[&id]);
+        assert!(delays.first().is_some_and(|l| l.grows && l.seconds >= 30), "{delays:?}");
     }
 
     /// Trains on time are not mentioned.

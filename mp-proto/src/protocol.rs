@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 26;
+pub const PROTOCOL_VERSION: u16 = 27;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -199,7 +199,7 @@ const AVATAR_ITEM: &[Field] = &[
 ];
 
 /// v26: from this stop of a trip on the train departs this many seconds late
-const LATE: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("late", U16)];
+const LATE: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("late", U16), ("growing", U8)];
 
 /// The schema of a message type, None for unknown types (and the RELIABLE wrapper).
 pub fn schema(t: u8) -> Option<&'static [Field]> {

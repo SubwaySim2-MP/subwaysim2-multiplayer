@@ -116,7 +116,7 @@ function spawn(id, key)
 end
 function late(id, entries)
 	local delays = {}
-	for _, e in ipairs(entries) do delays[#delays + 1] = { tripKey = e[1], tripDay = 0, stopIndex = e[2], late = e[3] } end
+	for _, e in ipairs(entries) do delays[#delays + 1] = { tripKey = e[1], tripDay = 0, stopIndex = e[2], late = e[3], growing = e[4] or 0 } end
 	send("TRAIN_DELAY", { trainId = id, delays = delays })
 end
 function list()
@@ -229,6 +229,12 @@ def main():
     check(ev("first:getTimeUntilDeparture(2)") == (-7, 603), "as always")
     L.execute('station.platforms["1"].compositions = {}')
     check(ev("MP_World:lateness(first, 2)") == 8, "expected again when it is not there")
+
+    print("== a delay that grows runs on until the server says more")
+    L.execute('late(1, { { "first", 1, 90, 1 } }) clock = clock + 30')
+    check(ev("MP_World:lateness(first, 2)") == 2, "30 s on: %s" % ev("MP_World:lateness(first, 2)"))
+    L.execute('late(1, { { "first", 1, 480 } }) clock = clock + 30')
+    check(ev("MP_World:lateness(first, 2)") == 8, "one that doesn't grow stays")
 
     print("== the train is gone")
     L.execute('send("TRAIN_REMOVE", { trainId = 1, reason = 0 }) railway = 600; clock = clock + 2')
