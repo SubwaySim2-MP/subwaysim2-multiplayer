@@ -4,7 +4,7 @@
 //!
 //! Knows nothing of the traffic: the world passes who drives a train.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mp_proto::{msg, Data, Val};
 
@@ -55,6 +55,8 @@ pub struct Relay {
     /// The last door state each player's train reported (TRAIN_DOORS), repeated for lost
     /// packets and players who join later
     doors: HashMap<u16, Data>,
+    /// trains whose door state was passed on since the last repeats: everybody has it
+    passed_on: HashSet<u16>,
     /// Per player train: the driver's last values (levels 1 and 2), sent to players when they
     /// come close enough to see them
     vehicle: HashMap<u16, VehicleState>,
@@ -142,6 +144,7 @@ impl Relay {
             .with("distance", d.num("distance"))
             .with("cars", Val::List(d.list("cars").to_vec()));
         self.doors.insert(train_id, msg.clone());
+        self.passed_on.insert(train_id);
         vec![Out { t: msg::TRAIN_DOORS, data: msg, reliable: changed, to: None }]
     }
 
@@ -243,11 +246,14 @@ impl Relay {
         self.interest.remove(&player_id);
     }
 
-    /// Every player's train door state, again (forgets trains no player drives).
+    /// The door states of the players' trains again, where the driver didn't do so itself since
+    /// the last call: its game sends them once a second, and stands still at times. (Forgets
+    /// trains no player drives.)
     pub fn door_repeats(&mut self, driven: impl Fn(u16) -> bool) -> Vec<Out> {
         self.doors.retain(|id, _| driven(*id));
         self.vehicle.retain(|id, _| driven(*id));
-        let mut ids: Vec<u16> = self.doors.keys().copied().collect();
+        let passed_on = std::mem::take(&mut self.passed_on);
+        let mut ids: Vec<u16> = self.doors.keys().copied().filter(|id| !passed_on.contains(id)).collect();
         ids.sort();
         ids.into_iter().map(|id| Out::unreliable(msg::TRAIN_DOORS, self.doors[&id].clone())).collect()
     }
@@ -304,7 +310,10 @@ mod tests {
         let mut wrap = Relay::default();
         wrap.doors(Some(5), 5, &doors(65535, 1));
         assert_eq!(wrap.doors(Some(5), 5, &doors(0, 2)).len(), 1, "sequence numbers wrap");
-        assert_eq!(r.door_repeats(|_| true).len(), 1, "repeated while driven");
+        assert!(r.door_repeats(|_| true).is_empty(), "just passed on: not twice");
+        assert_eq!(r.door_repeats(|_| true).len(), 1, "nothing more from the driver: repeated while driven");
+        r.doors(Some(5), 5, &doors(6, 7));
+        assert!(r.door_repeats(|_| true).is_empty() && r.door_repeats(|_| true).len() == 1, "again after its next report");
         assert!(r.door_repeats(|_| false).is_empty() && r.door_repeats(|_| true).is_empty(), "handed back: no more repeats");
     }
 
