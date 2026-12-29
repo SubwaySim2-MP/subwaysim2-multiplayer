@@ -1,4 +1,4 @@
-"""Test of Lua/Patches: the game code the patches rely on.
+"""Test of Lua/Patches: the workaround for the map mod, and the game code the patches rely on.
 
 After a game update, decompile it anew and run this with MP_GAME_LUA set: it names every
 patched function that changed or is gone. Check the patch that uses it, then accept the new
@@ -8,6 +8,8 @@ import hashlib
 import os
 import re
 import sys
+
+from lupa import luajit21 as lj
 
 from codec import LUA_DIR, patch_scripts
 
@@ -55,6 +57,57 @@ def check(ok, text):
 
 
 # ----------------------------------------------------------------------------
+# the workaround for the map mod's H97
+
+MAP_MOD = r"""
+logs, listeners = {}, {}
+function printf(text, ...) logs[#logs + 1] = string.format(text, ...) end
+MP_Gate = { addListener = function(listener) listeners[#listeners + 1] = listener end }
+game = {}
+setmetatable(_G, { __index = game })
+function tick() for _, listener in ipairs(listeners) do listener:updateNoPause(0.02) end end
+
+function loadMapMod(body)
+    local mms = { calls = 0 }
+    mms.updateAIDisplays = body
+    game.UBahnSimBerlin_Gesamt = { MMS = mms }
+    return setmetatable({}, { __index = mms }), mms		-- a cab's module, its class
+end
+"""
+
+
+def workaround():
+    print("== the H97's far destination update")
+    with open(os.path.join(LUA_DIR, "Patches", "UBahnSimBerlin_Gesamt.lua"), encoding="utf-8") as f:
+        source = f.read()
+
+    def run(body):
+        L = lj.LuaRuntime(unpack_returned_tuples=True)
+        L.execute(MAP_MOD)
+        L.execute(source)
+        L.execute("tick()")			# the map mod isn't there yet
+        L.execute(f"cab, class = loadMapMod({body}); tick(); tick()")
+        return L
+
+    L = run("function(self, dt) class.calls = class.calls + 1; self:_updateZZAInit(dt) end")
+    L.execute("for i = 1, 100 do cab:updateAIDisplays(0.02) end")
+    check(L.eval("class.calls") == 1 and L.eval("#logs") == 1, "the broken one runs once, says so once and raises nothing")
+
+    L = run("function(self, dt) class.calls = class.calls + 1 end")
+    L.execute("for i = 1, 100 do cab:updateAIDisplays(0.02) end")
+    check(L.eval("class.calls") == 100 and L.eval("#logs") == 0, "a map mod with a working one stays as it is")
+
+    L = run("function(self, dt) error('something else') end")
+    check(L.eval("(pcall(cab.updateAIDisplays, cab, 0.02))") is False, "other errors are still raised")
+
+    L = lj.LuaRuntime(unpack_returned_tuples=True)
+    L.execute(MAP_MOD)
+    L.execute(source)
+    L.execute("for i = 1, 3 do tick() end")
+    check(L.eval("#logs") == 0, "without the map mod nothing happens")
+
+
+# ----------------------------------------------------------------------------
 # the game's code behind the patches
 
 def game_code():
@@ -99,8 +152,9 @@ def game(update):
 def main():
     listed = {name[len("Patches/"):-len(".lua")] for name in patch_scripts()}
     files = {name[:-len(".lua")] for name in os.listdir(os.path.join(LUA_DIR, "Patches"))}
-    check(files == listed and listed == set(PATCHED),
+    check(files == listed | {"UBahnSimBerlin_Gesamt"} and listed == set(PATCHED),
           "every patch file is in mod.lua and in this test's list")
+    workaround()
     if GAME_LUA:
         game("--update" in sys.argv)
     else:
