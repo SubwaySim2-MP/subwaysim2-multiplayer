@@ -55,7 +55,7 @@ function MP_GameMode.blockCoupling()
 
 	-- Driving into a train. The game asks allowCouplingOnContact only below MIN_COUPLE_SPEED
 	-- and couples at any higher speed. Here it stays a push (nil: the caller's performImpact),
-	-- or a collision as in the game.
+	-- or a collision as in the game. No message: a bump can't be told from an attempt to couple.
 	local onVehicleHit = RailVehicle.onVehicleHit;
 	RailVehicle.onVehicleHit = function(vehicle, isFront, hitVehicle, hitFront, speedDifference, ...)
 		if not isBlocked() then
@@ -63,9 +63,6 @@ function MP_GameMode.blockCoupling()
 		end;
 		if speedDifference > RailVehicle.MAX_COUPLE_SPEED / 3.6 then
 			vehicle:getTrainComposition():onCollided(hitVehicle, hitFront);
-		elseif speedDifference >= RailVehicle.MIN_COUPLE_SPEED / 3.6 and vehicle:getCoupling(isFront).automaticCoupling
-			and RailVehicle.getCouplingMode(vehicle, hitVehicle) ~= ECouplingMode.None then
-			MP_GameMode.refuseCoupling();
 		end;
 		return nil;
 	end;

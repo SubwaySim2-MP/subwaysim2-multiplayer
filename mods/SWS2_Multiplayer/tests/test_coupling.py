@@ -59,7 +59,7 @@ function RailVehicle:getNeighborVehicle(useFront)
 end
 function RailVehicle:getNeighboringVehicles() return { [1] = self:getNeighborVehicle(true), [-1] = self:getNeighborVehicle(false) } end
 function RailVehicle:getComponentOfType() return self.component end
-function RailVehicle:getCoupling() return { automaticCoupling = not self.noAutomaticCoupling } end
+function RailVehicle:getCoupling() return { automaticCoupling = true } end
 function RailVehicle:getEventAND() return true end
 
 BaseCab = Class("BaseCab")
@@ -218,7 +218,7 @@ WAYS = [
     ("contact at 20 km/h", "HIT = A2:onVehicleHit(false, B1, true, 20 / 3.6)", 'result() == "collided, couple A2B1" and HIT == true'),
 ]
 # blocked too, but the player isn't trying to couple: no message
-SILENT = ("contact at 1 km/h", "contact at 20 km/h")
+SILENT = ("contact at",)
 
 # where the game's scripts may split or couple trains, or call what does. A new place here is a
 # way in that blockCoupling has to know about: look at it, then add it.
@@ -306,12 +306,10 @@ def ways(label, chunks):
     check(ev("G.connectors[2].valve.position") == 1 and ev("G.connectors[2].isOpen") is False, "the valve turns back")
     ex("setUp(); HIT = A2:onVehicleHit(false, B1, true, 5 / 3.6)")
     check(ev("HIT") is None, "a contact stays a push (TrainComposition:performImpact)")
-    ex("for _ = 1, 100 do A2:onVehicleHit(false, B1, true, 5 / 3.6); clock = clock + 0.02 end")
-    check(ev("#messages") == 1, "pushing on: still one message")
-    ex("clock = clock + 5; A2:onVehicleHit(false, B1, true, 5 / 3.6)")
+    ex("setUp(); for _ = 1, 100 do cab:detachVehicle(true); clock = clock + 0.02 end")
+    check(ev("#messages") == 1, "pressing again and again: still one message")
+    ex("clock = clock + 5; cab:detachVehicle(true)")
     check(ev("#messages") == 2, "later there is another one")
-    ex("setUp(); A2.noAutomaticCoupling = true; A2:onVehicleHit(false, B1, true, 5 / 3.6)")
-    check(ev("#messages") == 0, "cars that wouldn't couple: no message")
     ex("setUp(); freeCab:detachVehicle(true); A1:setElectricalCouplingTarget(true, false)")
     check(ev("#messages") == 0, "nothing coupled at this end of the train: no message, as in the game")
     ex("setUp(); gear(A2, CouplingComponent):onCouplingClicked(false, 1)")
