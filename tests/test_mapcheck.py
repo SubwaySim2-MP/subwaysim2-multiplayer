@@ -60,6 +60,15 @@ end
 '''
 
 
+# the game's dialogue box, which MP_GameMode opens in the running map
+DIALOG = r'''
+SSB_DialogueBox = {}
+g_GUI = { showPopup = function()
+  return { init = function(_, text, buttons) popup, popupButtons = text, table.concat(buttons, " ") end }
+end }
+'''
+
+
 def lua(v):
     if v is None:
         return "nil"
@@ -146,9 +155,15 @@ def join(c):
 def load(c):
     """Lets the client load the map; still in the session after its track was checked?"""
     H.run([c], 5, lambda: c.ev("g_scenario ~= nil"))
-    c.ex("g_scenario.freePlay = { _showPopup = function(_, text) popup = text end }; loaded()")
+    c.ex(DIALOG + "loaded()")
     H.run([c], 1.5, lambda: c.ev("MP_Session.role") is None)
     return c.ev("MP_Session.state") == "connected"
+
+
+def asked(c):
+    """The buttons of the dialog about the ended session, once it is up."""
+    H.run([c], 1, lambda: c.ev("popup ~= nil"))
+    return c.ev("popupButtons")
 
 
 def reason(c):
@@ -217,7 +232,9 @@ def main():
             c = client(name, data, t)
             check(join(c), f"{what}: joins, the timetables are the same")
             check(not load(c) and "(the tracks differ)" in reason(c), "  turned down when the map has loaded")
+            buttons = asked(c)
             check("the tracks differ" in (c.ev("popup") or ""), "  with the reason in a dialogue box")
+            check(buttons == "$MP_Pause_LeaveServer", "  only to leave: joining again doesn't help")
             check(H.wait(3, lambda: server.has(f"{name} removed"), [c]), "  and gone from the server")
 
         print("== only other signals; a check that fails")
