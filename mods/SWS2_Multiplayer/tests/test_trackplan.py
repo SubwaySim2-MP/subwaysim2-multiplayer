@@ -16,7 +16,6 @@ STUBS = r"""
 MP_GameMode = { internal = {}, isMultiplayerScenario = function(s) return s ~= nil and s.isMultiplayer == true end }
 clock = 100
 MP_Net = { now = function() return clock end }
-MP_Avatars = { TIMEOUT = 3, remotes = {} }
 MP_World = { trains = {} }
 MP_Session = { state = "connected", server = { playerId = 1 }, players = { { id = 1, name = "Me" }, { id = 2, name = "Anna" }, { id = 3, name = "Ben" }, { id = 4, name = "Cem" } } }
 function MP_Session:getPlayerNameById(id) for _, p in ipairs(self.players) do if p.id == id then return p.name end end end
@@ -37,7 +36,14 @@ function scale() return plan.widgetSize.y / (plan.worldMax.y - plan.worldMin.y) 
 g_scenario = { isMultiplayer = true }
 function paint() drawn = {}; SSB_TrackPlanWidget.onPaint(plan); table.sort(drawn, function(a, b) return a.x < b.x end)
   local t = {}; for _, d in ipairs(drawn) do t[#t + 1] = d.icon .. "@" .. d.x .. ":" .. d.text end; return table.concat(t, " | ") end
+MP_Avatars = { TIMEOUT = 3, remotes = {} }
 function avatar(id, state, trainId, x) MP_Avatars.remotes[id] = { lastRecv = clock, samples = { { state = state, trainId = trainId, world = { x = x or 0, y = 60, z = 0 } } } } end
+at = {}
+function place(id, state, trainId, x)
+  at[id] = state > 0 and { id = id, state = state, trainId = trainId, x = x or 0, y = 60 } or nil
+  MP_World.places, MP_World.placesAt = {}, clock
+  for _, p in pairs(at) do MP_World.places[#MP_World.places + 1] = p end
+end
 """
 
 fails = []
@@ -62,14 +68,23 @@ def main():
     ex("""MP_World.trains = { [10] = { id = 10, segment = 2, distance = 5, driverId = 2 }, [11] = { id = 11, segment = 3, distance = 0 },
       [12] = { id = 12, segment = 4, distance = 0, driverId = 1 }, [13] = { id = 13, driverId = 3 } }""")
     check(ev("paint()") == "IconTrain@205:Anna", "a driven train with its driver's name; not AI trains, not the own one, none without a place")
-    ex("avatar(2, 3, 10); avatar(3, 2, 10); MP_World.trains[13] = nil; avatar(4, 1, 0, 700)")
+    ex("place(2, 3, 10); place(3, 2, 10); MP_World.trains[13] = nil; place(4, 1, 0, 700)")
     check(ev("paint()") == "IconTrain@205:Anna, Ben | Player@700:Cem", "passengers behind the driver, once each; a person on foot")
-    ex("avatar(3, 4, 12); avatar(4, 2, 11)")
+    ex("place(3, 4, 12); place(4, 2, 11)")
     check(ev("paint()") == "IconTrain@205:Anna | IconTrain@300:Cem | IconTrain@400:Ben", "passengers of an AI train and of the own one")
-    ex("avatar(3, 2, 99); avatar(4, 0, 0)")
-    check(ev("paint()") == "IconTrain@205:Anna", "an unknown train, or no place at all: not shown")
-    ex("avatar(4, 1, 0, 700); clock = clock + 4")
-    check(ev("paint()") == "IconTrain@205:Anna", "no reports for a while: walkers vanish, drivers stay")
+    ex("place(3, 2, 99, 800); place(4, 0, 0)")
+    check(ev("paint()") == "IconTrain@205:Anna | Player@800:Ben", "an unknown train: a person where they are; no place at all: not shown")
+    ex("place(3, 0, 0); place(4, 1, 0, 700); clock = clock + 7")
+    check(ev("paint()") == "IconTrain@205:Anna", "no places for a while: walkers vanish, drivers stay")
+
+    print("== near players")
+    ex("place(4, 1, 0, 700); avatar(4, 1, 0, 710)")
+    check(ev("paint()") == "IconTrain@205:Anna | Player@710:Cem", "their avatar is newer than the list")
+    ex("avatar(4, 0, 0)")
+    check(ev("paint()") == "IconTrain@205:Anna", "no place any more: gone at once, not where the list had them")
+    ex("avatar(4, 1, 0, 710); clock = clock + 4; place(4, 1, 0, 720)")
+    check(ev("paint()") == "IconTrain@205:Anna | Player@720:Cem", "out of range: the list again")
+    ex("MP_Avatars.remotes = {}; place(4, 0, 0)")
 
     print("== zoom")
     check(ev("drawn[1].size") == 24 and ev("drawn[1].textX") == 205 + 12 + 4, "zoomed out: 24 px, the name beside it")

@@ -541,6 +541,9 @@ def main():
         a.ex("testReport.x = 110")
         H.run(clients, 1.5)
         check(last_x(b, anna_id) == 100 and last_x(a, bert_id) != 1000, "900 m apart: no more updates either way")
+        place_x = lambda c, pid: c.ev(f"(function() for _, p in ipairs(MP_World.places) do if p.id == {pid} then return p.x end end end)()")
+        check(H.run(clients, 4, lambda: place_x(a, bert_id) == 1000 and place_x(b, anna_id) == 110),
+              "  but both still hear where the other is, for the track plan")
         b.ex("testReport.x = 400")
         check(H.run(clients, 3, lambda: last_x(b, anna_id) == 110 and last_x(a, bert_id) == 400),
               "near again: updates again")

@@ -17,6 +17,7 @@
 --
 -- Author:	divadsn
 -- Date:	15/12/2026
+-- Updated: divadsn - 30/12/2026 (PLAYER_PLACES, protocol 29)
 --
 --
 
@@ -48,6 +49,7 @@ MP_Msg = {
 	TRAIN_PLATFORM	= 38,	-- server -> clients: a train uses another platform at a stop ahead than its timetable has
 	TRAIN_DELAY		= 39,	-- server -> clients: how late a train departs from the stops ahead, for the departure boards
 	RUNS_CANCELLED	= 46,	-- server -> clients: runs no train will make, for the departure boards
+	PLAYER_PLACES	= 47,	-- server -> clients, every 2 s: where all players are, for the track plan
 	TAKEOVER_REQUEST = 50,	-- client -> server: I want to drive this train
 	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
 	HANDBACK		= 52,	-- client -> server: the AI may drive it again
@@ -145,6 +147,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.AVATARS]		= { {"avatars", "list", { {"id", "u16"}, {"seq", "u16"}, {"state", "u8"}, {"x", "fix"}, {"y", "fix"}, {"z", "fix"}, {"yaw", "fix"}, {"speed", "fix"},
 								{"trainId", "u16"}, {"car", "u8"}, {"segment", "u16"}, {"distance", "fix"},
 								{"lx", "fix"}, {"ly", "fix"}, {"lz", "fix"}, {"lyaw", "fix"} } } },
+	-- where a player is, for the track plan (v29); state as in PLAYER_AVATAR
+	[MP_Msg.PLAYER_PLACES]	= { {"players", "list", { {"id", "u16"}, {"state", "u8"}, {"x", "fix"}, {"y", "fix"}, {"trainId", "u16"} } } },
 	-- the loaded map's track (MP_MapCheck)
 	[MP_Msg.MAP_CHECK]		= { {"segments", "str"}, {"length", "fix"}, {"signals", "str"} },
 	-- seconds until the local AI is to drive, 0: now (MP_Takeover:onIdle)

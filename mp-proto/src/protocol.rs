@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 28;
+pub const PROTOCOL_VERSION: u16 = 29;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -47,6 +47,7 @@ pub mod msg {
     pub const TRAIN_MOTION: u8 = 44;
     pub const TRAIN_USE: u8 = 45;
     pub const RUNS_CANCELLED: u8 = 46;
+    pub const PLAYER_PLACES: u8 = 47;
     pub const TAKEOVER_REQUEST: u8 = 50;
     pub const TAKEOVER_REPLY: u8 = 51;
     pub const HANDBACK: u8 = 52;
@@ -92,6 +93,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::TRAIN_MOTION, "TRAIN_MOTION"),
     (msg::TRAIN_USE, "TRAIN_USE"),
     (msg::RUNS_CANCELLED, "RUNS_CANCELLED"),
+    (msg::PLAYER_PLACES, "PLAYER_PLACES"),
     (msg::TAKEOVER_REQUEST, "TAKEOVER_REQUEST"),
     (msg::TAKEOVER_REPLY, "TAKEOVER_REPLY"),
     (msg::HANDBACK, "HANDBACK"),
@@ -180,6 +182,8 @@ pub const AVATAR: &[Field] = &[
     ("lz", Fix),
     ("lyaw", Fix),
 ];
+/// v29: where a player is, for the track plan (PLAYER_PLACES): state as in AVATAR
+const PLACE: &[Field] = &[("id", U16), ("state", U8), ("x", Fix), ("y", Fix), ("trainId", U16)];
 /// An avatar of AVATARS: whose, then the fields of AVATAR
 const AVATAR_ITEM: &[Field] = &[
     ("id", U16),
@@ -313,6 +317,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::INTEREST => &[("trains", List(INTEREST_TRAIN))],
         msg::PLAYER_AVATAR => AVATAR,
         msg::AVATARS => &[("avatars", List(AVATAR_ITEM))],
+        msg::PLAYER_PLACES => &[("players", List(PLACE))],
         // the client sends playerId 0, the server passes it on with the sender's id
         msg::PLAYER_LOOK => &[("playerId", U16), ("character", Str)],
         // v18: the loaded map's track (mp-server: mapcheck.rs)

@@ -244,6 +244,7 @@ pub struct Server {
     avatars: Avatars,
     /// when the last AVATARS batch went out
     avatars_flushed: Instant,
+    places_sent: Instant,
     /// the live map's answers: the track network, and the last traffic with its time
     web_map: Option<Message>,
     web_live: Option<(Instant, Message)>,
@@ -299,6 +300,10 @@ impl Server {
             self.avatars_flushed = now;
             self.flush_avatars();
         }
+        if now.duration_since(self.places_sent).as_secs_f64() >= avatars::PLACES_INTERVAL {
+            self.places_sent = now;
+            self.send_places();
+        }
         let timed_out: Vec<PeerAddr> = self
             .peers
             .values()
@@ -332,6 +337,18 @@ impl Server {
             self.stats.resent += 1;
             self.meter.resent();
             self.send_raw(addr, &d);
+        }
+    }
+
+    /// Where all the players are, for their track plans (PLAYER_PLACES).
+    fn send_places(&mut self) {
+        let by_id: HashMap<u16, PeerAddr> = self.peers.values().map(|p| (p.id, p.addr)).collect();
+        let mut ids: Vec<u16> = by_id.keys().copied().collect();
+        ids.sort();
+        for (to, data) in self.avatars.places(&ids) {
+            if let Some(addr) = by_id.get(&to).copied() {
+                self.send(addr, msg::PLAYER_PLACES, &data);
+            }
         }
     }
 
@@ -411,6 +428,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         world,
         avatars: Avatars::default(),
         avatars_flushed: Instant::now(),
+        places_sent: Instant::now(),
         web_map: None,
         web_live: None,
         running: true,

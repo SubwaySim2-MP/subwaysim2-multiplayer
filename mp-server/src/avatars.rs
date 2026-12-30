@@ -9,6 +9,9 @@
 //! server needs no map for this. An avatar without a place (state 0: loading, no body)
 //! goes to everyone, so it disappears everywhere at once.
 //!
+//! For the track plan, which shows the whole map, everyone is also told where all the others
+//! are, however far (PLAYER_PLACES, v29, every PLACES_INTERVAL): only the place, no figure.
+//!
 //! Knows nothing of trains and needs no world: also on a server without traffic.
 
 use std::collections::HashMap;
@@ -20,6 +23,8 @@ use mp_proto::{Data, Val};
 pub const AVATAR_RANGE: f64 = 500.0;
 /// s between AVATARS batches
 pub const FLUSH_INTERVAL: f64 = 0.1;
+/// s between PLAYER_PLACES: 13 bytes a player, so little enough for everyone on the map
+pub const PLACES_INTERVAL: f64 = 2.0;
 /// avatars per AVATARS message (50 bytes each)
 pub const AVATARS_PER_MESSAGE: usize = 100;
 pub const MAX_CHARACTER_LENGTH: usize = 64;
@@ -156,6 +161,32 @@ impl Avatars {
         out
     }
 
+    /// The PLAYER_PLACES messages, per player: where all the other players with a place are.
+    /// An empty list too, so that who has no place any more leaves the others' track plans.
+    pub fn places(&self, players: &[u16]) -> Vec<(u16, Data)> {
+        if players.len() < 2 {
+            return Vec::new();
+        }
+        let placed: Vec<(u16, Data)> = players
+            .iter()
+            .filter_map(|id| self.avatars.get(id).filter(|a| a.placed()).map(|a| (*id, &a.data)))
+            .map(|(id, d)| {
+                let mut place = Data::new().with("id", id);
+                for name in ["state", "x", "y", "trainId"] {
+                    place.set(name, d.get(name).cloned().unwrap_or(Val::Int(0)));
+                }
+                (id, place)
+            })
+            .collect();
+        players
+            .iter()
+            .map(|&to| {
+                let list: Vec<Data> = placed.iter().filter(|(id, _)| *id != to).map(|(_, p)| p.clone()).collect();
+                (to, Data::new().with("players", Val::List(list)))
+            })
+            .collect()
+    }
+
     pub fn count(&self) -> usize {
         self.avatars.values().filter(|a| a.placed()).count()
     }
@@ -263,6 +294,25 @@ mod tests {
         assert_eq!(a.looks_for(5).len(), 1, "not its own");
         a.player_left(5);
         assert_eq!(a.looks_for(7).len(), 1);
+    }
+
+    #[test]
+    fn places_of_everyone() {
+        let mut a = Avatars::default();
+        a.report(1, &report(1, 1, 0.0));
+        a.report(2, &report(1, 2, 5000.0));
+        a.report(3, &report(1, 0, 9.0));
+        let out = a.places(&[1, 2, 3, 4]);
+        let ids = |to: u16| -> Vec<i64> {
+            out.iter().filter(|(p, _)| *p == to).flat_map(|(_, d)| d.list("players").iter().map(|a| a.int("id"))).collect()
+        };
+        assert_eq!(out.len(), 4, "everyone is told, the loading ones too");
+        assert_eq!(ids(1), vec![2], "however far, not itself, only who has a place");
+        assert_eq!(ids(3), vec![1, 2]);
+        let far = &out[0].1.list("players")[0];
+        assert_eq!((far.int("state"), far.num("x"), far.num("y"), far.int("trainId")), (2, 5000.0, 10.0, 7));
+        assert!(encode(msg::PLAYER_PLACES, &out[0].1, None).is_ok());
+        assert!(a.places(&[1]).is_empty(), "alone: nothing to tell");
     }
 
     #[test]

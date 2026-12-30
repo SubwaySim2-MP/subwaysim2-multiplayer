@@ -44,7 +44,7 @@ career profile) with their name above them, within 500 m of you. In a train they
 along in their car; in a cab they are the driver you see through the window.
 
 The track plan shows the other players too: a train with the names of its driver and passengers,
-a person with the name for those on foot. Drivers show on the whole map, the others within 500 m.
+a person with the name for those on foot. Everybody shows on the whole map.
 
 To ride along as a passenger, look at a free seat in a train and click on it, as on the
 driver's seat. **F** (gamepad: D-pad down) gets up again; it also sits down on the seat in

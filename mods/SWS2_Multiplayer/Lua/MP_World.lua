@@ -17,6 +17,7 @@
 --
 -- Author:	divadsn
 -- Date:	16/12/2026
+-- Updated: divadsn - 30/12/2026 (the players' places for the track plan)
 --
 --
 
@@ -30,6 +31,8 @@ function MP_World:reset()
 	self.delayIndex	= nil;
 	self.cancelled	= {};		-- runs no train will make (RUNS_CANCELLED): { tripKey, tripDay, stopIndex }
 	self.cancelledIndex	= nil;
+	self.places		= {};		-- where the other players are (PLAYER_PLACES): { id, state, x, y, trainId }
+	self.placesAt	= nil;
 	self.trainCount	= 0;
 	self.routes		= {};		-- "trainId:signal" -> { trainId, signal, route, target, receivedAt }: signal routes set by the server
 	self.routeCount	= 0;
@@ -172,6 +175,10 @@ function MP_World:onMessage(msgType, data)
 
 	elseif msgType == MP_Msg.AVATARS then
 		MP_Avatars:receive(data);
+		return true;
+
+	elseif msgType == MP_Msg.PLAYER_PLACES then
+		self.places, self.placesAt = data.players, MP_Net.now();
 		return true;
 	end;
 	return false;

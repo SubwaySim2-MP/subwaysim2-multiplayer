@@ -6,12 +6,14 @@
 -- The other players in the game's track plan (Patches/TrackPlan): a train symbol with the name of
 -- who drives it and who rides along, a person with the name for those on foot.
 --
--- Drivers show on the whole map, as the server tells everybody where all trains are. Where the
--- others are it only tells within 500 m (mp-server, AVATAR_RANGE): further away they are missing.
+-- Everybody shows on the whole map: the server tells where all trains are and, every 2 s, where
+-- all players are (PLAYER_PLACES). Within 500 m the game hears of them up to 10 times a second
+-- anyway, for their figures (MP_Avatars), and the track plan goes by that.
 --
 --
 -- Author:	TheFlash
 -- Date:	30/12/2026
+-- Updated: divadsn - 30/12/2026 (all players on the whole map)
 --
 --
 
@@ -24,6 +26,8 @@ MP_TrackPlan.MIN_ICON_SIZE	= 24;		-- px: zoomed out it gets no smaller, to be fo
 MP_TrackPlan.MAX_SCALE		= 16;		-- px per m: zoomed in further it gets no larger (SSB_TrackPlanWidget)
 MP_TrackPlan.FONT_SIZE		= 12;		-- as the station names
 MP_TrackPlan.TEXT_GAP		= 4;		-- px between symbol and name
+
+MP_TrackPlan.TIMEOUT		= 6.0;		-- s without PLAYER_PLACES: who isn't driving is gone
 
 local STATE_FOOT = 1;		-- MP_Avatars
 
@@ -62,16 +66,30 @@ function MP_TrackPlan.collect()
 	end;
 
 	local now = MP_Net.now();
+	local places = {};
+	if MP_World.placesAt ~= nil and now - MP_World.placesAt <= MP_TrackPlan.TIMEOUT then
+		for _, place in ipairs(MP_World.places) do
+			places[place.id] = place;
+		end;
+	end;
 	for _, player in ipairs(MP_Session.players or {}) do
-		local remote = player.id ~= server.playerId and not isDriving[player.id] and MP_Avatars.remotes[player.id] or nil;
-		local sample = remote ~= nil and now - (remote.lastRecv or 0) <= MP_Avatars.TIMEOUT and remote.samples[#remote.samples] or nil;
-		if sample ~= nil and sample.state == STATE_FOOT then
-			table.insert(markers, { x = sample.world.x, y = sample.world.y, icon = MP_TrackPlan.PLAYER_ICON, names = { player.name } });
-		elseif sample ~= nil and sample.state > STATE_FOOT then
-			local train = MP_World.trains[sample.trainId];
+		local place = nil;
+		if player.id ~= server.playerId and not isDriving[player.id] then
+			local remote = MP_Avatars.remotes[player.id];
+			local sample = remote ~= nil and now - (remote.lastRecv or 0) <= MP_Avatars.TIMEOUT and remote.samples[#remote.samples] or nil;
+			if sample == nil then		-- further away
+				place = places[player.id];
+			elseif sample.state >= STATE_FOOT then
+				place = { state = sample.state, trainId = sample.trainId, x = sample.world.x, y = sample.world.y };
+			end;
+		end;
+		if place ~= nil then
+			local train = place.state > STATE_FOOT and MP_World.trains[place.trainId] or nil;
 			local marker = train ~= nil and trainMarker(train) or nil;
 			if marker ~= nil then
 				table.insert(marker.names, player.name);
+			else		-- on foot, or in a train the game doesn't know
+				table.insert(markers, { x = place.x, y = place.y, icon = MP_TrackPlan.PLAYER_ICON, names = { player.name } });
 			end;
 		end;
 	end;
