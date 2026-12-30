@@ -23,6 +23,18 @@ from test_server import client
 PASSWORD = "Gleis 3 ¾"
 
 
+def free_ports():
+    """One port that is free for both, UDP and TCP."""
+    while True:
+        port = free_port(socket.SOCK_DGRAM)
+        with socket.socket() as s:
+            try:
+                s.bind(("0.0.0.0", port))
+                return port
+            except OSError:
+                pass
+
+
 def free_port(kind):
     """A port nobody uses: another program's outgoing connection may sit on a fixed one."""
     with socket.socket(socket.AF_INET, kind) as s:
@@ -30,7 +42,7 @@ def free_port(kind):
         return s.getsockname()[1]
 
 
-UDP, WS = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM)
+UDP = WS = free_ports()     # --port alone is for both
 
 
 class Page:
@@ -77,10 +89,11 @@ def main():
     cfg = os.path.join(tmp, "mp-server.toml")
     with open(cfg, "w", encoding="utf-8") as f:
         f.write(f'name = "Map test"\nmap = "Berlin"\npassword = "{PASSWORD}"\nweb_map = true\n')
-    server = H.Proc("server", [H.binary("mp-server"), "--config", cfg, "--port", str(UDP), "--ws-port", str(WS),
+    server = H.Proc("server", [H.binary("mp-server"), "--config", cfg, "--port", str(UDP),
                              "--data-dir", H.DATA_DIR, "--date", "2026-12-16", "--time", "07:00", "--timescale", "20"])
     try:
         check(H.wait(60, lambda: server.has("Live map for browsers")), "server up, with the live map")
+        check(server.has(f"listening on UDP 0.0.0.0:{UDP}") and server.has(f"on ws://0.0.0.0:{UDP}"), "--port is for UDP and TCP")
         with urllib.request.urlopen(f"http://127.0.0.1:{WS}/", timeout=10) as r:
             check(r.status == 200 and b"<canvas" in r.read(), "the page")
         try:

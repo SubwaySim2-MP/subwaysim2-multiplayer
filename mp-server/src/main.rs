@@ -1,6 +1,6 @@
 //! Start the dedicated multiplayer server.
 //!
-//!   mp-server [--config mp-server.toml] [--name "My server"] [--port 47820] [--ws-port 47820] [--map NAME]
+//!   mp-server [--config mp-server.toml] [--name "My server"] [--port 47820] [--map NAME]
 //!             [--data-dir data] [--map-file MP_Map_<map>.lua] [--data-file MP_Data_<map>.lua]
 //!
 //! Any map works (base game, DLC or mod). --map takes the game's map name ("Berlin",
@@ -47,12 +47,12 @@ struct Args {
     /// server name (default: from the config file, else "SubwaySim 2 Multiplayer")
     #[arg(long)]
     name: Option<String>,
-    /// UDP port (the game on the LAN)
+    /// port: UDP (the game on the LAN) and TCP (launcher, mp-relay, live map)
     #[arg(long, default_value_t = 47820)]
     port: u16,
-    /// TCP port for WebSocket connections (mp-relay); 0: none
-    #[arg(long, default_value_t = 47820)]
-    ws_port: u16,
+    /// another TCP port than --port; 0: none, only for games on the LAN
+    #[arg(long)]
+    ws_port: Option<u16>,
     #[arg(long, default_value = "0.0.0.0")]
     bind: String,
     /// (default: from the config file, else 16)
@@ -295,7 +295,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         name: args.name.clone().or_else(|| file.name.clone()).unwrap_or_else(|| "SubwaySim 2 Multiplayer".into()),
         bind: args.bind.clone(),
         port: args.port,
-        ws_port: args.ws_port,
+        ws_port: args.ws_port.unwrap_or(args.port),
         max_players: args.max_players.or(file.max_players).unwrap_or(16).clamp(1, 255),
         rules: file.rules(),
         map_name,

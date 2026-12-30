@@ -77,8 +77,8 @@ replace the pak's scripts.
 mp-server --map Berlin --name "My server"
 ```
 
-Options: `--config <file>`, `--port` (UDP, default 47820), `--ws-port` (TCP for relays,
-default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD`,
+Options: `--config <file>`, `--port` (UDP for games on the LAN and TCP for launchers,
+default 47820), `--ws-port` (only if TCP needs another port; 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD`,
 `--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`, `--web-map`,
 `--trusted-proxies <list>`, `--map-file`, `--data-file`.
 Console commands: `say <text>`, `players`, `status`, `net` (messages and bytes per type since the last
@@ -194,7 +194,7 @@ the game itself and has its relay call it over 127.0.0.1; the plain relay only w
 no open ports. For TLS (`wss://`), put the server [behind a reverse proxy](#behind-a-reverse-proxy).
 
 A server and a relay on the same PC both need UDP 47820: start that server with another
-`--port`.
+`--port`, for example 47821, and the relay with `--server ws://127.0.0.1:47821`.
 
 ## Linux VPS
 
@@ -253,7 +253,7 @@ server with `--bind 127.0.0.1` if the proxy runs on the same machine.
 
 ### Caddy
 
-Several servers by path, on ports of their own (`--port` and `--ws-port`). Caddy gets the certificate by itself
+Several servers by path, on ports of their own (`--port`). Caddy gets the certificate by itself
 and sets `X-Forwarded-For`.
 
 ```
