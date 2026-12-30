@@ -30,7 +30,8 @@ MP_Net = { now = function() return clock end, log = function(fmt, ...) table.ins
 EventManager = { addModListener = function() end }
 MP_Gate = { addListener = function() end }
 active = true
-MP_Puppets = { puppets = {}, isActive = function() return active end }
+MP_Puppets = { puppets = {}, isActive = function() return active end,
+  isLeftOut = function(self, train) return train ~= nil and train.leftOut == true end }
 
 -- one straight track (segment 1), distances in metres; `ring` (m): its end leads back to its
 -- start, and the search goes all the way round, whatever `hops` says
@@ -605,6 +606,16 @@ g_controlCenter = saved_cc""")
     check(ev("count()") == n + 1 and ev("MP_World.routeCount") == wanted + 1, "gets its routes as any other train")
     ex('send("TRAIN_REMOVE", { trainId = 11, reason = 0 }); step()')
     check(ev("last().destroyed") and ev("MP_World.routeCount") == wanted, "and loses them when it is gone")
+
+    print("== a train left out here (the player's density of AI lines)")
+    ex('MP_World.trains[12] = { id = 12, hidden = true, leftOut = true }; n = count()')
+    ex('send("ROUTE_SET", { trainId = 12, signal = "SIG_A", route = 1, target = "SIG_B" }); step()')
+    check(ev("count() == n") and ev("MP_World.routeCount") == wanted, "no route here, nothing to leave its signal at proceed")
+    ex('MP_World.trains[12].leftOut = false; send("ROUTE_SET", { trainId = 12, signal = "SIG_A", route = 1, target = "SIG_B" }); step(); rs = last()')
+    check(ev("count() == n + 1"), "setting raised: its routes as any other train's")
+    ex('MP_World.trains[12].leftOut = true; step()')
+    check(ev("rs.destroyed") and ev("MP_World.routeCount") == wanted, "setting turned down: taken away")
+    ex('MP_World.trains[12] = nil')
 
     print("== puppet respawned or gone")
     ex('send("ROUTE_SET", { trainId = 5, signal = "SIG_A", route = 1, target = "SIG_B" })')

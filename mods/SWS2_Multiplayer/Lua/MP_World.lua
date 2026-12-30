@@ -398,7 +398,9 @@ function MP_World:trainForTimetable(timetable)
 		self.timetableTrains, self.timetableTrainsAt = {}, time;
 		self.laterTimetables = {};
 		for _, train in pairs(self.trains) do
-			local tt = train.tripKey ~= nil and train.tripKey ~= "" and MP_Puppets:findTimetable(train.tripKey, train.tripDay) or nil;
+			-- a train left out here (density of AI lines) is none to the game, as in singleplayer
+			local tt = train.tripKey ~= nil and train.tripKey ~= "" and not MP_Puppets:isLeftOut(train)
+				and MP_Puppets:findTimetable(train.tripKey, train.tripDay) or nil;
 			if tt ~= nil then
 				self.timetableTrains[tt] = train;
 				for _ = 1, 10 do		-- the trips the train runs after this one
@@ -559,7 +561,7 @@ end;
 --- be late. 0 also while its train is in that station: from then on the boards work as the
 --- game does it, with the planned time.
 function MP_World:lateness(timetable, stopIndex)
-	if timetable == nil or stopIndex == nil or MP_Puppets == nil then
+	if timetable == nil or stopIndex == nil or MP_Puppets == nil or MP_Puppets.isLeftOutTimetable(timetable) then
 		return 0;
 	end;
 	local time = MP_Net.now();
@@ -605,7 +607,7 @@ end;
 --- Will no train make the departure from this stop of the timetable? Not if a train runs
 --- it after all.
 function MP_World:isCancelled(timetable, stopIndex)
-	if timetable == nil or stopIndex == nil or MP_Puppets == nil or #self.cancelled == 0 then
+	if timetable == nil or stopIndex == nil or MP_Puppets == nil or #self.cancelled == 0 or MP_Puppets.isLeftOutTimetable(timetable) then
 		return false;
 	end;
 	local time = MP_Net.now();

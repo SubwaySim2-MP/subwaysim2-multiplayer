@@ -744,7 +744,12 @@ function MP_Signals:manage()
 			self:destroy(key);			-- the server changed the route for this signal
 			applied = nil;
 		end;
-		if applied == nil then
+		if MP_Puppets:isLeftOut(MP_World.trains[wanted.trainId]) then
+			-- no train here (the player's density of AI lines): its signal would stay at
+			-- proceed, and nothing would ever release the route
+			self:destroy(key);
+			MP_World:removeRoute(key);
+		elseif applied == nil then
 			local ok, routeSection, signalOrReason = pcall(self.apply, self, wanted);
 			if ok and routeSection ~= nil then
 				self.applied[key] = { routeSection = routeSection, route = wanted, appliedAt = time, signal = signalOrReason };

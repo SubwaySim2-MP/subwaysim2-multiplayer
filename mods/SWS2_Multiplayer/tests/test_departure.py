@@ -52,6 +52,9 @@ MP_Puppets = { puppets = { [1] = { composition = COMP } }, findTimetable = funct
   if key == "b" then return TT_B end
   if key == "run" then return RUN end
 end }
+-- the player's density of AI lines (MP_Puppets)
+function MP_Puppets:isLeftOut(train) return leftOut == true end
+function MP_Puppets.isLeftOutTimetable(tt) return leftOut == true end
 -- a turn behind a terminus: platform 2, siding 3 (no platform side), platform 1
 PB = { platforms = { ["1"] = { platformSide = 1, compositions = {}, centerSegment = 1 }, ["2"] = { platformSide = 1, compositions = {}, centerSegment = 2 }, ["3"] = { compositions = {}, centerSegment = 3 } } }
 RUN = setmetatable({ name = "R", stops = {} }, { __index = function(_, k) return k ~= "moved" and TT[k] or nil end })
@@ -88,6 +91,10 @@ def lua_part():
           and ev("MP_World:hasDeparted(TT_A, 4)") is False, "spawned at stop 3: stop 2 departed, 3 and 4 not")
     check(ev("MP_World:hasDeparted(TT_B, 1)") is False, "the train's next trip: not departed, however late")
     check(ev("MP_World:hasDeparted(TT_C, 3)") is None, "a timetable no server train runs: the game decides")
+    ex("leftOut, clock = true, clock + 2")
+    check(ev("MP_World:hasDeparted(TT_A, 3)") is None and ev("MP_World:hasDeparted(TT_B, 1)") is None,
+          "a train left out here: the game decides, as in singleplayer")
+    ex("leftOut, clock = false, 0; MP_World.timetableTrains = nil")
     ex('stations[3].platforms["2"].compositions[COMP] = true')
     ex('send("TRAIN_DEPART", { trainId = 1, load = 10 })')
     check(ev("MP_World:hasDeparted(TT_A, 3)") is False, "doors shut at stop 3, still at the platform: not departed")

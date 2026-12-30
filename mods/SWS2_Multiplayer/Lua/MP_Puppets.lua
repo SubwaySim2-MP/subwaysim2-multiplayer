@@ -1537,6 +1537,24 @@ function MP_Puppets.create(controlCenter, train, contentName)
 	return (controlCenter:_spawn_spawnTrainCompositionInternal(contentName, train.segment, train.distance, nil, 2));
 end;
 
+--- Would the player's "Density of AI lines" setting leave this timetable's AI train out in
+--- singleplayer (TrainAIController.update, ControlCenter.dispatchTrainsAsync)? Never a
+--- timetable players can drive (the game's maps give none of those a density priority).
+function MP_Puppets.isLeftOutTimetable(timetable)
+	return timetable ~= nil and timetable.runAIService == true and timetable.shouldRunForCurrentDensity ~= nil
+		and not timetable:shouldRunForCurrentDensity() and timetable.isHidden ~= nil and timetable:isHidden() == true;
+end;
+
+--- Has this game no train for the server's train because of that setting? The server runs it
+--- all the same. A train with a player driving or aboard is always here.
+function MP_Puppets:isLeftOut(train)
+	if train == nil or train.driverId ~= nil
+		or not MP_Puppets.isLeftOutTimetable(self:findTimetable(train.tripKey, train.tripDay)) then
+		return false;
+	end;
+	return MP_Avatars == nil or not MP_Avatars:isAboard(train.id);
+end;
+
 --- Spawns the game train for a server train at its position.
 ---@return boolean spawned
 function MP_Puppets:spawn(train)
@@ -1659,7 +1677,7 @@ function MP_Puppets:manage()
 			if train == nil and not MP_Takeover.isDriving(id) then
 				self:remove(id);
 			end;
-		elseif train == nil then
+		elseif train == nil or self:isLeftOut(train) then
 			self:remove(id);
 		elseif puppet.composition.killPending or puppet.controller.needsRespawn then
 			logPlace("Train %s is set down anew where the server has it: %s", trainName(id),
@@ -1671,7 +1689,8 @@ function MP_Puppets:manage()
 
 	for id, train in pairs(MP_World.trains) do
 		if self.puppets[id] == nil and train.segment ~= nil
-			and time - (train.updatedAt or 0) < STATE_TIMEOUT and (self.retryAt[id] or 0) <= time then
+			and time - (train.updatedAt or 0) < STATE_TIMEOUT and (self.retryAt[id] or 0) <= time
+			and not self:isLeftOut(train) then
 			if not self:spawn(train) then
 				self.retryAt[id] = time + RETRY_SPAWN;
 			end;

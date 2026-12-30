@@ -1656,6 +1656,34 @@ def main():
     run(0.5)
     check(L.eval("MP_Puppets.puppets[7]") is None, "gone with the server's train")
 
+    print("== the player's density of AI lines leaves trains out, as in singleplayer")
+    L.execute('''thinned, scenery, aboard = false, true, false
+      thin = setmetatable({ id = "26-12-16_Thin", runAIService = true, shouldRunForCurrentDensity = function() return not thinned end,
+        isHidden = function() return scenery end }, TT)
+      table.insert(timetableList, thin); MP_Puppets.timetableIndex = nil
+      MP_Avatars = { isAboard = function(_, id) return aboard and id == 7 end }
+      MP_World.trains[7] = { id = 7, line = "S5", composition = "Berlin_G1E_2x_NP", hidden = true, load = 0, doors = "closed",
+        tripKey = "Thin", tripDay = 20803, stopIndex = 2, segment = 1, distance = 200, speed = 0, updatedAt = clock }''')
+
+    def there(change):
+        L.execute(change)
+        L.execute("MP_World.trains[7].updatedAt = clock")
+        run(0.5)
+        return L.eval("MP_Puppets.puppets[7] ~= nil and not MP_Puppets.puppets[7].composition.killPending")
+
+    check(there("") is True, "its line runs at this setting: here")
+    check(there("thinned = true") is False, "setting turned down: the train goes")
+    check(there("") is False, "and does not come back")
+    check(there("MP_World.trains[7].driverId = 4") is True, "a player drives it: here all the same")
+    check(there("MP_World.trains[7].driverId = nil") is False, "back with the AI: gone")
+    check(there("aboard = true") is True, "a player aboard: kept")
+    check(there("aboard = false") is False, "nobody aboard any more: gone")
+    check(there("scenery = false") is True, "a timetable players can drive is never left out")
+    check(there("scenery = true") is False, "scenery again: gone")
+    check(there("thinned = false") is True, "setting raised: back")
+    L.execute("MP_World.trains[7], MP_Avatars = nil, nil; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
+    run(0.5)
+
     print("== a DLC this player doesn't have")
     L.execute('''missingDlcs = { SubwaySim_Berlin_G1E = true, SubwaySim_Berlin_U4 = true }
       Platform = { isPluginLoaded = function(name) return not missingDlcs[name] end }

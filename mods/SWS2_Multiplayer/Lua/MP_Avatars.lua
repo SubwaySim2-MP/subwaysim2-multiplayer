@@ -93,6 +93,7 @@ local STATE_NONE, STATE_FOOT, STATE_RIDING, STATE_CAB, STATE_SEATED = 0, 1, 2, 3
 
 --- States with a place in a car, not in the world.
 local IN_CAR = { [STATE_RIDING] = true, [STATE_CAB] = true, [STATE_SEATED] = true };
+local ABOARD_TIMEOUT = 5.0;		-- s: a player not heard from (every 1 s standing still) is aboard no more
 
 local function now()
 	return MP_Net.now();
@@ -357,11 +358,27 @@ function MP_Avatars:sendOwn(connection)
 		end;
 		report = { state = STATE_NONE };
 	end;
+	self.ownTrainId = report.trainId;
 	report = self:prepareReport(report, now());
 	if report ~= nil then
 		MP_Net:send(connection, MP_Msg.PLAYER_AVATAR, report);
 		self.stats.sent = self.stats.sent + 1;
 	end;
+end;
+
+--- Is a player aboard the server train: the one here, or another whose figure is shown?
+function MP_Avatars:isAboard(trainId)
+	if self.ownTrainId == trainId then
+		return true;
+	end;
+	local time = now();
+	for _, remote in pairs(self.remotes) do
+		local last = remote.samples[#remote.samples];
+		if last ~= nil and last.trainId == trainId and time - (remote.lastRecv or 0) < ABOARD_TIMEOUT then
+			return true;
+		end;
+	end;
+	return false;
 end;
 
 --- The own character's content name (career persona), or nil.
@@ -781,6 +798,7 @@ function MP_Avatars:remove(id)
 end;
 
 function MP_Avatars:removeAll()
+	self.ownTrainId = nil;
 	for id in pairs(self.remotes) do
 		self:remove(id);
 	end;

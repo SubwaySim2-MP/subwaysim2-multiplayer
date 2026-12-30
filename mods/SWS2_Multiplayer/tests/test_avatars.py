@@ -414,6 +414,9 @@ def main():
           f"same place of the same physical car ({x:.2f}, {y:.2f}, {z:.2f}; want 425, 0.70, 1.20)")
     check(abs(((yaw - 90) + 180) % 360 - 180) < 1e-3, f"facing the same way ({yaw:.1f}, want 90)")
 
+    check(a.eval("MP_Avatars:isAboard(7)") is True and b.eval("MP_Avatars:isAboard(7)") is True
+          and b.eval("MP_Avatars:isAboard(8)") is False, "both know a player is aboard train 7")
+
     print("== the train moves: A's player stands still in the car, B's figure rides along")
     for i in range(1, 121):
         a.execute(f"for _, v in ipairs(train.vehicles) do v.vehicleBody.loc = v.vehicleBody.loc + Vector3:new({12 / 60}, 0, 0) end;"
@@ -433,6 +436,8 @@ def main():
     check(sent_to_b[-1]["state"] == 1 and f.parent is None, "on the platform: on foot, detached")
     x, y, z, yaw = world(f)
     check(abs(x - ga.playerFeet.x) < 1e-3 and abs(y - 3.5) < 1e-3, "at A's place in the world")
+
+    check(a.eval("MP_Avatars:isAboard(7)") is False and b.eval("MP_Avatars:isAboard(7)") is False, "and nobody aboard")
 
     print("== the cab: the cab's driver figure shows A's character")
     a.execute("localCab = cabAt(train, 1, 1)")      # the east cab of physical car 1

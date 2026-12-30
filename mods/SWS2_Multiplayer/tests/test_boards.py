@@ -104,7 +104,8 @@ first, second = trip("first", 603), trip("second", 606)
 cc.timetablesByHour[10] = { [first] = true, [second] = true }
 
 timetables = { first = first, second = second }
-MP_Puppets = { puppets = {}, findTimetable = function(self, key) return timetables[key] end }
+MP_Puppets = { puppets = {}, findTimetable = function(self, key) return timetables[key] end,
+  isLeftOut = function() return false end, isLeftOutTimetable = function() return false end }
 MP_GameMode.disableAISpawning(cc)
 MP_GameMode.installBoards()
 MP_GameMode.installBoards()		-- a second time changes nothing
