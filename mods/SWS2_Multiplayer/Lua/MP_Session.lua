@@ -268,7 +268,9 @@ function MP_Session:pickServer()
 	return next(self.foundServers);
 end;
 
-function MP_Session:stop(reason)
+---@param reason string|nil
+---@param mapGoes boolean|nil the scenario is being destroyed, or the game closes
+function MP_Session:stop(reason, mapGoes)
 	if self.role == "client" and self.server ~= nil then
 		MP_Net:send(self.server.connection, MP_Msg.LEAVE, {});
 		MP_Net:send(self.server.connection, MP_Msg.LEAVE, {});
@@ -277,6 +279,14 @@ function MP_Session:stop(reason)
 	if self.role ~= nil then
 		MP_Session.notify("Multiplayer stopped%s.", reason and (": " .. reason) or "");
 		self.lastStopReason = reason;		-- for the main menu dialog (MP_MenuDialog)
+	end;
+
+	-- before the trains go (MP_World:reset): the game must not keep a task of one of them
+	if not mapGoes and MP_Takeover ~= nil then
+		local ok, err = pcall(MP_Takeover.onSessionEnd, MP_Takeover);
+		if not ok then
+			MP_Net.log("Error letting go of the train: %s", tostring(err));
+		end;
 	end;
 
 	MP_Net:setHandler(nil);
@@ -644,12 +654,12 @@ end;
 --- Leaving a scenario reboots the game's Lua VM: end the session cleanly first.
 function MP_Session:onScenarioDestroyed()
 	if self.role ~= nil then
-		self:stop("left the game");
+		self:stop("left the game", true);
 	end;
 end;
 
 function MP_Session:closeGame()
-	self:stop("game closed");
+	self:stop("game closed", true);
 end;
 
 MP_Gate.addListener(MP_Session);

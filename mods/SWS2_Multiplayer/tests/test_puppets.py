@@ -1730,6 +1730,38 @@ def main():
     check(L.eval("returned") == 6, "all leave a service run, also those on the way to a seat")
     L.execute("puppet().timetable.isServiceRun = nil; for _, v in ipairs(puppet().vehicles) do v.isVirtual = true end")
 
+    for how in ("the session ends", "the train is gone while connected"):
+        print(f"== {how}, the player driving it")
+        L.execute("""MP_World.trains[5].doors = "open"; MP_World.trains[5].driverId = nil; cab.currentUser = "player"
+          g_scenario.getLocalPlayerCab = function() if cab.currentUser ~= nil then return cab end end
+          MP_Takeover:prompt(freePlay, cab); freePlay.yes(); MP_Takeover:onReply({ trainId = 5, ok = 1, reason = "" })
+          held, sent, cleared, saved = puppet(), {}, freePlay.cleared or 0, MP_World.trains[5]
+          -- what the game still knows of the train when it goes
+          atRemove, remove = nil, MP_Puppets.remove
+          MP_Puppets.remove = function(self, id)
+            atRemove = { service = freePlay.service, cab = cab.currentUser, trip = g_controlCenter:findTripByComposition(held) }
+            return remove(self, id) end""")
+        check(L.eval("MP_Takeover.getMode()") == "player" and L.eval("freePlay.service") is not None, "the player drives")
+        server["gone"] = True
+        if how == "the session ends":
+            L.execute("MP_Takeover:onSessionEnd(); MP_World.trains[5] = nil")
+        else:
+            L.execute("MP_World.trains[5] = nil")
+            run(0.5)
+            check(L.eval("atRemove") is None, "the train stays until the game has let go of it")
+            L.execute("MP_Takeover:updateNoPause(0.02)")
+        check(L.eval("MP_Takeover.driving") is None and L.eval("freePlay.cleared") == L.eval("cleared") + 1
+              and L.eval("freePlay.service") is None and L.eval("cab.currentUser") is None
+              and L.eval("g_controlCenter:findTripByComposition(held)") is None and len(L.eval("sentOf(MP_Msg.HANDBACK)")) == 0,
+              "tasks, service and trip cleared, out of the cab, no HANDBACK")
+        run(0.5)
+        check(g.puppet() is None and L.eval("atRemove ~= nil and atRemove.service == nil and atRemove.cab == nil and atRemove.trip == nil"),
+              "only then the train is destroyed")
+        L.execute("MP_Puppets.remove, g_scenario.getLocalPlayerCab = remove, nil; MP_World.trains[5] = saved; saved.doors = 'closed'")
+        server["gone"] = False
+        send()
+        run(3)
+
     print("== train removed on the server")
     server["gone"] = True
     L.execute("MP_World.trains[5] = nil")

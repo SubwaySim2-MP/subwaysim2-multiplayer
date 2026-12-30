@@ -862,6 +862,58 @@ function MP_Takeover:takenBack()
 	return driving.confirmed and not isOurs;
 end;
 
+--- The game lets go of our train: the player's tasks and service, our guards, the local trip.
+local function letGo(driving)
+	if driving.mode == "player" and driving.freePlay ~= nil then
+		pcall(driving.freePlay._clearPlayerTasks, driving.freePlay);
+		pcall(driving.freePlay._clearService, driving.freePlay);
+	end;
+	MP_Takeover.unguard(driving.composition);
+	pcall(destroyLocalTrip, driving.composition);
+end;
+
+--- The player gets out of the cab of a server train that is about to go, as when the game
+--- removes a train (SSB_FreePlayController.removeTrain).
+---@param composition table|nil only of this train; nil: of any server train
+local function leaveCab(composition)
+	local ok, err = pcall(function()
+		local cab = g_scenario ~= nil and g_scenario.getLocalPlayerCab ~= nil and g_scenario:getLocalPlayerCab() or nil;
+		if cab == nil then
+			return;
+		end;
+		local train = cab:getVehicle():getTrainComposition();
+		if train.mpTrainId == nil or composition ~= nil and train ~= composition then
+			return;
+		end;
+		if cab.currentUser ~= nil then
+			cab:setCurrentUser(nil);
+		end;
+		local active = train:getActiveCab();
+		if active ~= nil then
+			train:deactivateCab(active);
+		end;
+	end);
+	if not ok then
+		log("Cannot get out of the cab: %s", tostring(err));
+	end;
+end;
+
+--- The session ends and takes the server's trains with it (MP_Session:stop, before they go):
+--- nothing in the game may keep pointing to ours, and the player sits in none. The server
+--- takes ours back by itself. PaiinzZ's fork (https://github.com/PaiinzZ) found and first fixed
+--- the errors this prevents.
+function MP_Takeover:onSessionEnd()
+	local driving = self.driving;
+	self.driving, self.pending = nil, nil;
+	if driving ~= nil then
+		letGo(driving);
+		if MP_Debriefing ~= nil then
+			MP_Debriefing:update();		-- closes an open summary
+		end;
+	end;
+	leaveCab();
+end;
+
 --- Gives the train back to the server's AI; the puppet follows the server again.
 ---@param reason string for the log
 ---@param isTaken boolean|nil the server has it back already
@@ -875,12 +927,7 @@ function MP_Takeover:handBack(reason, isTaken)
 		MP_Net:sendReliable(connection(), MP_Msg.HANDBACK, { trainId = driving.trainId });
 	end;
 	self.stats.handedBack = self.stats.handedBack + 1;
-	if driving.mode == "player" and driving.freePlay ~= nil then
-		pcall(driving.freePlay._clearPlayerTasks, driving.freePlay);
-		pcall(driving.freePlay._clearService, driving.freePlay);
-	end;
-	MP_Takeover.unguard(driving.composition);
-	pcall(destroyLocalTrip, driving.composition);
+	letGo(driving);
 	MP_Puppets:adopt(driving.trainId);
 	log("Train %d handed back (%s)", driving.trainId, tostring(reason));
 	return true;
@@ -1026,13 +1073,14 @@ function MP_Takeover:updateNoPause(dt)
 	end;
 	if MP_Session.state ~= "connected" or not MP_Puppets.isActive() then
 		MP_Takeover.unguard(driving.composition);
-		self.driving = nil;			-- the session is over; the server hands it back itself
+		self.driving = nil;			-- the map goes (a session that ends: onSessionEnd)
 		return;
 	end;
 	if driving.composition.killPending or MP_World.trains[driving.trainId] == nil then
 		log("Train %d is gone", driving.trainId);
-		MP_Takeover.unguard(driving.composition);
 		self.driving = nil;
+		letGo(driving);			-- before MP_Puppets removes it
+		leaveCab(driving.composition);
 		return;
 	end;
 	if self:takenBack() then
