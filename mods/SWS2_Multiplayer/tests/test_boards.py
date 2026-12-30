@@ -164,6 +164,48 @@ function announces() return (PlatformAnnouncements._evaluate(rule, "B", "1")) en
 '''
 
 
+# the screens of the map mod Gesamt, where it is checked out next to the game scripts
+DAISY = os.path.join(GAME_LUA or "", "..", "..", "..", "..", "Plugins", "SubwaySim_Extern", "UBahnSimBerlin_Gesamt",
+                     "Lua", "DataTables", "Daisys", "USB_Daisy.lua")
+
+DAISY_SETUP = r'''
+g_GUI, Actor, AnalogClock = {}, {}, {}
+UBahnSimBerlin = {}
+rows = {}
+map = { cast = function(self) return self end,
+	getPlatformDisplayData = function(self, tt, stop) return true, "U8", "Cecilie_U8", false, short end }
+g_scenario.map, askMap = map, map.getPlatformDisplayData
+daisy = setmetatable({ platform = station.platforms["1"], platformNo = "1", line = "U8", station = station, displays = {}, shortPos = "Vorne",
+	widgetComponent1 = 1, widgetComponent2 = 2, getOverride = function() end, updateLineScrolling = function() end, updateAudioDelay = function() end }, USB_Daisy._mt)
+USB_Daisy.setDisplayData = function(self, row, line, dest, time) rows[row] = rows[row] or {} rows[row][1] = dest .. "|" .. time end
+USB_Daisy.setDatafordouble = function(self, row, dest, down) rows[row] = rows[row] or {} rows[row][2] = dest .. "|" .. down end
+function daisyRows()
+	rows = {}
+	station.lastDepartureRefresh = nil
+	daisy:update(1)
+	local out = {}
+	for row = 1, 2 do
+		local r = rows[row] or {}
+		out[row] = tostring(r[1]) .. "|" .. tostring(r[2])
+	end
+	return table.concat(out, " / ")
+end
+MP_Gate = { addListener = function() end }
+'''
+
+
+def daisy_source():
+    with open(DAISY, encoding="utf-8") as f:
+        source = f.read()
+    # as released: a checkout may hold the same change the patch makes
+    source = source.replace(" or (depInfo.delay or 0) >= 2", "")
+    declared = re.search(r"^USB_Daisy = Class\(.*$", source, re.M).group(0)
+    parts = [declared]
+    for function in ("update", "stripLineSuffix", "getShortTrainMarker", "isSameTrainTurnaroundMatch"):
+        parts.append(re.search(r"^function USB_Daisy:%s\(.*?^end;?$" % function, source, re.M | re.S).group(0))
+    return "\n".join(parts)
+
+
 def main():
     if not GAME_LUA:
         print("SKIP: set MP_GAME_LUA to the decompiled game scripts")
@@ -249,6 +291,28 @@ def main():
     check(ev("listText()") == "second 6 -", ev("listText()"))
     L.execute('spawn(3, "first") clock = clock + 2')
     check(ev("listText()") == "first 3 -, second 6 -", "a train runs it after all: " + ev("listText()"))
+
+    print("== the screens of the Gesamt map")
+    if not os.path.exists(DAISY):
+        print("SKIP: no UBahnSimBerlin_Gesamt")
+    else:
+        L.execute(daisy_source())
+        L.execute(DAISY_SETUP)
+        load(os.path.join(LUA_DIR, "Patches/UBahnSimBerlin_Gesamt.lua"))
+        L.execute('send("RUNS_CANCELLED", { runs = {} }) clock = clock + 2 short = false')
+        L.execute('spawn(1, "first") spawn(2, "second") late(1, { { "first", 1, 480 } }) late(2, {})')
+        as_game = ev("daisyRows()")
+        check(as_game == "Cecilie|6'|| / Cecilie|11'||", "unpatched: no delay named: " + as_game)
+        L.execute("MP_GesamtPatch.patchDaisy(USB_Daisy) MP_GesamtPatch.patchDaisy(USB_Daisy)")
+        out = ev("daisyRows()")
+        check(out == "Cecilie|6'|| / |11'|Cecilie|Zugverspätung", "the late train on its way: " + out)
+        L.execute("short = true")
+        out = ev("daisyRows()")
+        check(out.endswith("/ |11'|Cecilie|Zugverspätung"), "over a short train's marker: " + out)
+        check(ev("rawget(daisy, 'setDisplayData') == nil and rawget(map, 'getPlatformDisplayData') == askMap"), "the screen is as before")
+        L.execute('short = false late(1, { { "first", 1, 90 } })')
+        out = ev("daisyRows()")
+        check("Zugversp" not in out, "90 s late isn't called late: " + out)
 
     print(f"{len(fails)} failed" if fails else "all ok")
     sys.exit(1 if fails else 0)
