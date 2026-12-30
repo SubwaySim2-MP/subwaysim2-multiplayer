@@ -33,6 +33,7 @@ return {
 		"MP_Seats.lua",
 		"MP_Activity.lua",
 		"MP_TrackPlan.lua",
+		"MP_Fireworks.lua",
 		-- everything that changes game (or map mod) code, after the modules it belongs to
 		"Patches/MainMenu.lua",
 		"Patches/ControlCenter.lua",
