@@ -30,10 +30,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use mp_proto::{encode, msg, unframe, Data, HEADER, PROTOCOL_VERSION};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Longer than the server waits for a game that loads the map: closed before, the game would
 /// come back over a new connection that the server doesn't know as its player.
@@ -123,11 +124,92 @@ where
 }
 
 pub fn server_url(text: &str) -> String {
-    let text = text.trim();
-    if text.contains("://") {
-        text.to_string()
+    let (scheme, rest) = split_scheme(text);
+    format!("{}://{rest}", scheme.as_deref().unwrap_or("ws"))
+}
+
+/// The scheme of an address, if it has one, and the rest. `https` is `wss` and `http` is `ws`:
+/// a live map's address, copied from the browser, is that of its server.
+pub fn split_scheme(text: &str) -> (Option<String>, &str) {
+    let Some((scheme, rest)) = text.trim().split_once("://") else { return (None, text.trim()) };
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "https" => "wss".to_string(),
+        "http" => "ws".to_string(),
+        s => s.to_string(),
+    };
+    (Some(scheme), rest)
+}
+
+pub type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Open a WebSocket connection to a server, or say in a player's words why not.
+pub async fn connect(url: &str, timeout: Duration) -> Result<Connection, String> {
+    // no waiting to fill packets (Nagle), with TLS neither
+    let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
+    match tokio::time::timeout(timeout, connecting).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(e)) => Err(explain(url, &e)),
+        Err(_) => Err("no answer".into()),
+    }
+}
+
+fn explain(url: &str, e: &tungstenite::Error) -> String {
+    use tungstenite::Error;
+    let tls = url.starts_with("wss:");
+    match e {
+        Error::Http(answer) => {
+            let location = answer.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or("");
+            explain_status(tls, answer.status().as_u16(), location)
+        }
+        Error::Io(e) => explain_io(tls, e.kind(), &e.to_string()),
+        Error::Tls(e) => explain_tls(&e.to_string()),
+        Error::Url(tungstenite::error::UrlError::UnsupportedUrlScheme) => "the address must start with ws:// or wss://".into(),
+        // no HTTP came back, or nothing at all
+        Error::Protocol(_) | Error::ConnectionClosed if tls => format!("no server at this address ({e})"),
+        Error::Protocol(_) | Error::ConnectionClosed => format!("no server at this address, or it needs wss:// ({e})"),
+        e => e.to_string(),
+    }
+}
+
+/// An HTTP answer instead of a WebSocket connection: from a reverse proxy, or another web server.
+fn explain_status(tls: bool, status: u16, location: &str) -> String {
+    match status {
+        300..=399 => {
+            let to: String = location.chars().filter(|c| !c.is_control()).take(200).collect();
+            match split_scheme(&to) {
+                (Some(scheme), rest) => format!("the server has another address: {scheme}://{rest} (HTTP {status})"),
+                _ => format!("wrong path in the address? The web server there points to \"{to}\" (HTTP {status})"),
+            }
+        }
+        400 if !tls => "the web server there refused the connection, the address probably needs wss:// (HTTP 400)".into(),
+        401 | 403 => format!("the web server there doesn't let you in (HTTP {status})"),
+        404 => "no server at this address: check the path, the part after the host name (HTTP 404)".into(),
+        429 => "too many connections from your address: close other launchers and live maps, then try again (HTTP 429)".into(),
+        502..=504 => format!("the server is down; only the web server in front of it answers (HTTP {status})"),
+        _ => format!("there is a web server at this address, but no multiplayer server (HTTP {status})"),
+    }
+}
+
+fn explain_io(tls: bool, kind: std::io::ErrorKind, text: &str) -> String {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, UnexpectedEof};
+    match kind {
+        ConnectionRefused => "connection refused (server down or WebSocket port closed)".into(),
+        // 11001: Windows, in the language of the system
+        _ if text.contains("os error 11001") || text.contains("failed to lookup address") => "unknown host name: check the address".into(),
+        ConnectionReset | ConnectionAborted | UnexpectedEof if tls => explain_tls(text),
+        ConnectionReset | ConnectionAborted | UnexpectedEof => format!("the server closed the connection at once ({text})"),
+        _ => text.to_string(),
+    }
+}
+
+fn explain_tls(text: &str) -> String {
+    // Windows: CERT_E_... are 0x800B0101 to 0x800B0114, their texts are in the system's language
+    let code = text.rsplit_once("os error ").and_then(|(_, n)| n.trim_end_matches(')').parse::<i32>().ok());
+    let certificate = code.is_some_and(|c| (0x800B_0101..=0x800B_0114).contains(&(c as u32))) || text.contains("certificate");
+    if certificate {
+        format!("the server's certificate is not valid for this address: tell whoever runs the server, and check your PC's date ({text})")
     } else {
-        format!("ws://{text}")
+        format!("no encrypted connection: a server without a web server in front of it needs ws:// instead of wss:// ({text})")
     }
 }
 
@@ -171,14 +253,10 @@ async fn session(
         let _ = events.send(RelayEvent::Closed(game, why));
         let _ = internal.send(Ev::Closed(game, id));
     };
-    let mut ws = match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url.as_str())).await {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(e)) => return close(format!("cannot connect to {url}: {e}")),
-        Err(_) => return close(format!("no answer from {url}")),
+    let mut ws = match connect(&url, CONNECT_TIMEOUT).await {
+        Ok(ws) => ws,
+        Err(e) => return close(format!("cannot connect to {url}: {e}")),
     };
-    if let tokio_tungstenite::MaybeTlsStream::Plain(s) = ws.get_ref() {
-        let _ = s.set_nodelay(true);
-    }
     if let Some(pw) = &password {
         if let Err(e) = login(&mut ws, pw).await {
             return close(format!("login failed: {e}"));
@@ -340,4 +418,68 @@ pub async fn run(
     sessions.clear();
     tokio::time::sleep(Duration::from_millis(200)).await; // let the sessions close cleanly
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        assert_eq!(server_url(" example.org:47820 "), "ws://example.org:47820");
+        assert_eq!(server_url("WSS://example.org/berlin-1"), "wss://example.org/berlin-1");
+        assert_eq!(server_url("https://example.org/berlin-1/"), "wss://example.org/berlin-1/");
+        assert_eq!(server_url("http://example.org:47820/"), "ws://example.org:47820/");
+    }
+
+    #[test]
+    fn errors_say_what_to_do() {
+        let has = |text: String, what: &str| assert!(text.contains(what), "{text}");
+        for status in [502, 503, 504] {
+            has(explain_status(true, status, ""), "the server is down");
+        }
+        has(explain_status(true, 404, ""), "check the path");
+        has(explain_status(true, 429, ""), "too many connections");
+        has(explain_status(false, 400, ""), "needs wss://");
+        has(explain_status(true, 400, ""), "no multiplayer server (HTTP 400)");
+        has(explain_status(true, 200, ""), "no multiplayer server");
+        has(explain_status(false, 308, "https://example.org/berlin-1"), "another address: wss://example.org/berlin-1 ");
+        has(explain_status(true, 301, "/berlin-1/\u{7}"), "points to \"/berlin-1/\"");
+        assert!(explain_status(true, 301, &"x".repeat(9999)).len() < 400);
+        has(explain_tls("native-tls error: Der Zertifikatname ... (os error -2146762481)"), "certificate is not valid");
+        has(explain_tls("native-tls error: certificate verify failed"), "certificate is not valid");
+        has(explain_tls("native-tls error: ... (os error -2146893048)"), "ws:// instead of wss://");
+        has(explain_io(false, std::io::ErrorKind::Other, "Der angegebene Host ist unbekannt. (os error 11001)"), "unknown host");
+    }
+
+    /// What a web server that is no multiplayer server, or one that closes at once, leads to.
+    #[tokio::test]
+    async fn errors_of_real_connections() {
+        async fn answer(bytes: &'static [u8], scheme: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("{scheme}://{}/x", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.read(&mut [0; 4096]).await;
+                let _ = s.write_all(bytes).await;
+                let _ = s.shutdown().await;
+            });
+            connect(&url, Duration::from_secs(5)).await.err().expect("no server")
+        }
+        let e = answer(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", "ws").await;
+        assert!(e.contains("the server is down"), "{e}");
+        let e = answer(b"HTTP/1.1 301 Moved\r\nLocation: https://a.example/b\r\nContent-Length: 0\r\n\r\n", "ws").await;
+        assert!(e.contains("wss://a.example/b"), "{e}");
+        let e = answer(b"\x15\x03\x01\x00\x02\x02\x46", "ws").await; // a TLS alert
+        assert!(e.contains("needs wss://"), "{e}");
+        let e = answer(b"HTTP/1.1 400 Bad Request\r\n\r\n", "wss").await;
+        assert!(e.contains("ws:// instead of wss://"), "{e}");
+        let e = answer(b"", "ws").await;
+        assert!(e.contains("no server at this address") || e.contains("closed the connection at once"), "{e}");
+        let e = connect("ftp://127.0.0.1/", Duration::from_secs(5)).await.err().unwrap();
+        assert!(e.contains("must start with ws://"), "{e}");
+        let e = connect("ws://no-such-host.invalid/", Duration::from_secs(30)).await.err().unwrap();
+        assert!(e.contains("unknown host name"), "{e}");
+    }
 }

@@ -36,7 +36,8 @@ pub async fn is_websocket(stream: &TcpStream) -> Option<bool> {
     let mut seen = 0;
     loop {
         let n = stream.peek(&mut buf).await.ok()?;
-        if n == 0 {
+        // TLS (wss:// without a proxy) starts with another byte: closed at once, the launcher then says why
+        if n == 0 || !buf[0].is_ascii_alphabetic() {
             return None;
         }
         if let Some(end) = head_end(&buf[..n]) {

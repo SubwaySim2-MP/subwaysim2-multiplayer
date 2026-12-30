@@ -75,12 +75,12 @@ pub fn installed_pak(game_dir: &Path) -> Option<PathBuf> {
 }
 
 /// `host`, `host:port`, `ws://host:port/...` -> a WebSocket URL (ws: default port 47820).
+/// The address of a live map (`http://`, `https://`) means its server.
 pub fn server_url(address: &str) -> String {
-    let address = address.trim();
-    let (scheme, rest) = match address.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => ("ws".to_string(), address),
-    };
+    let (scheme, rest) = mp_relay::split_scheme(address);
+    let scheme = scheme.unwrap_or_else(|| "ws".into());
+    // a browser leaves out port 80, not 47820
+    let port = if address.trim().to_ascii_lowercase().starts_with("http:") { 80 } else { SERVER_PORT };
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
@@ -89,7 +89,7 @@ pub fn server_url(address: &str) -> String {
     if has_port || scheme != "ws" {
         format!("{scheme}://{host}{path}") // wss: a reverse proxy, port 443
     } else {
-        format!("{scheme}://{host}:{SERVER_PORT}{path}")
+        format!("{scheme}://{host}:{port}{path}")
     }
 }
 
@@ -118,10 +118,7 @@ pub struct ServerInfo {
 /// One JSON request over a fresh WebSocket connection. Returns the answer and the time
 /// from sending the request to the answer.
 pub async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value, Duration), String> {
-    let (mut ws, _) = tokio::time::timeout(QUERY_TIMEOUT, tokio_tungstenite::connect_async(url))
-        .await
-        .map_err(|_| "no answer".to_string())?
-        .map_err(|e| short_error(&e.to_string()))?;
+    let mut ws = mp_relay::connect(url, QUERY_TIMEOUT).await?;
     let sent = Instant::now();
     ws.send(Message::Text(req.to_string().into())).await.map_err(|e| e.to_string())?;
     let answer = tokio::time::timeout(timeout, async {
@@ -145,14 +142,6 @@ pub async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value,
     Ok((answer, elapsed))
 }
 
-fn short_error(e: &str) -> String {
-    if e.contains("refused") || e.contains("10061") {
-        "connection refused (server down or WebSocket port closed)".into()
-    } else {
-        e.to_string()
-    }
-}
-
 /// Server info and the round trip time in ms.
 pub async fn query_info(url: &str) -> Result<(ServerInfo, u64), String> {
     let (v, rtt) = request(url, json!({"type": "info"}), QUERY_TIMEOUT).await?;
@@ -163,10 +152,7 @@ pub async fn query_info(url: &str) -> Result<(ServerInfo, u64), String> {
 /// Log in once to check the password (wrong ones are counted: the server locks out an
 /// address after a few for a minute).
 pub async fn check_login(url: &str, password: &str) -> Result<(), String> {
-    let (mut ws, _) = tokio::time::timeout(QUERY_TIMEOUT, tokio_tungstenite::connect_async(url))
-        .await
-        .map_err(|_| "no answer".to_string())?
-        .map_err(|e| short_error(&e.to_string()))?;
+    let mut ws = mp_relay::connect(url, QUERY_TIMEOUT).await?;
     let r = mp_relay::login(&mut ws, password).await;
     let _ = ws.close(None).await;
     r
@@ -469,6 +455,11 @@ mod tests {
         assert_eq!(server_url(" 10.0.0.2:5000 "), "ws://10.0.0.2:5000");
         assert_eq!(server_url("wss://example.org/mp"), "wss://example.org/mp");
         assert_eq!(server_url("ws://[::1]:9"), "ws://[::1]:9");
+        assert_eq!(server_url("example.org/mp"), "ws://example.org:47820/mp");
+        // copied from the browser that shows the live map
+        assert_eq!(server_url("https://example.org/berlin-1/"), "wss://example.org/berlin-1/");
+        assert_eq!(server_url("http://example.org:47820/"), "ws://example.org:47820/");
+        assert_eq!(server_url("HTTP://example.org/berlin-1"), "ws://example.org:80/berlin-1");
         assert_eq!(lua_quote("a\"b\\c\nd"), "\"a\\\"b\\\\c d\"");
     }
 

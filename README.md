@@ -172,8 +172,8 @@ A server with a password doesn't answer the LAN search: add it by its address.
 
 ### Players over the internet
 Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the
-server's address (`my-server.example.org`, or `host:port`, `wss://...`) and clicks
-Play. The launcher checks that the mod is installed, starts its relay and the game; the game
+server's address (`my-server.example.org`, or `host:port`, `wss://...`; the `https://` address of
+a live map works too) and clicks Play. The launcher checks that the mod is installed, starts its relay and the game; the game
 joins from its main menu by itself.
 
 Without the launcher (for development), run the plain relay and press Ctrl+Shift+J in the
