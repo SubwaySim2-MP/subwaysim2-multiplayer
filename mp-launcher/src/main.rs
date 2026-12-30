@@ -6,7 +6,7 @@
 //! from its main menu.
 //!
 //! For scripts and tests, without a window:
-//!   mp-launcher info <address>           server info as JSON
+//!   mp-launcher info <address>           server info as JSON, ping, URL
 //!   mp-launcher scan                     servers on the LAN
 //!   mp-launcher play <address> --name N [--password PW] [--no-game] [--relay-port P]
 //! MP_GAME_DIR overrides the game folder (Documents/My Games/SubwaySim 2).
@@ -62,10 +62,10 @@ fn out(text: impl AsRef<str>) {
 async fn headless(cmd: Command) -> Result<(), String> {
     match cmd {
         Command::Info { address } => {
-            let url = core::server_url(&address);
-            let (v, rtt) = core::request(&url, serde_json::json!({"type": "info"}), Duration::from_secs(5)).await?;
-            out(v.to_string());
-            out(format!("{} ms", rtt.as_millis()));
+            let found = core::find_server(&address).await?;
+            out(found.raw.to_string());
+            out(format!("{} ms", found.ping));
+            out(found.url);
         }
         Command::Scan => {
             for s in core::scan_lan(Duration::from_millis(1500)).await? {
@@ -75,7 +75,7 @@ async fn headless(cmd: Command) -> Result<(), String> {
         Command::Play { address, name, no_game, relay_port, password } => {
             let game_dir = core::game_dir().ok_or("no game folder")?;
             let opts = core::PlayOptions {
-                url: core::server_url(&address),
+                address,
                 name,
                 relay_port,
                 start_game: !no_game,

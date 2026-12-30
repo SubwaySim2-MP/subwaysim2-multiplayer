@@ -43,6 +43,18 @@ fn settings_path() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Save an address and return the URL its server is known by. `example.org` and
+    /// `ws://example.org:47820` are the same server: what was typed last counts, because only
+    /// without a scheme the launcher looks for an encrypted connection.
+    fn add(&mut self, address: &str) -> String {
+        let url = core::server_url(address);
+        match self.servers.iter_mut().find(|a| core::server_url(a) == url) {
+            Some(saved) => *saved = address.to_string(),
+            None => self.servers.push(address.to_string()),
+        }
+        url
+    }
+
     pub fn load() -> Self {
         let mut s: Settings = settings_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -72,10 +84,26 @@ struct Entry {
     label: String,
     saved: bool,
     lan: bool,
+    /// where it answered (core::find_server)
+    found: Option<String>,
     info: Option<ServerInfo>,
     ping: Option<u64>,
     error: Option<String>,
     busy: bool,
+}
+
+impl Entry {
+    /// What to connect to: as typed, or the URL of a server found on the LAN.
+    fn address(&self, url: &str) -> String {
+        if self.saved { self.label.clone() } else { url.to_string() }
+    }
+
+    fn answered(&mut self, found: core::Found) {
+        self.found = Some(found.url);
+        self.info = Some(found.info);
+        self.ping = Some(found.ping);
+        self.error = None;
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -168,23 +196,22 @@ impl Launcher {
     }
 
     fn query(&self, url: String) {
+        let mut address = url.clone();
         if let Some(e) = self.shared.lock().unwrap().servers.get_mut(&url) {
             e.busy = true;
+            address = e.address(&url);
         }
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
-            let r = core::query_info(&url).await;
+            let r = core::find_server(&address).await;
             let mut s = shared.lock().unwrap();
             if let Some(e) = s.servers.get_mut(&url) {
                 e.busy = false;
                 match r {
-                    Ok((info, ping)) => {
-                        e.info = Some(info);
-                        e.ping = Some(ping);
-                        e.error = None;
-                    }
+                    Ok(found) => e.answered(found),
                     Err(err) => {
+                        e.found = None;
                         e.info = None;
                         e.ping = None;
                         e.error = Some(err);
@@ -241,11 +268,9 @@ impl Launcher {
                     let mut s = shared.lock().unwrap();
                     if let Some(e) = s.servers.get_mut(&url) {
                         match r {
-                            Ok((info, ping)) => {
-                                e.info = Some(info);
-                                e.ping = Some(ping);
-                                e.error = None;
-                            }
+                            // a saved one is asked by its address
+                            Ok(found) if !e.saved || e.info.is_none() => e.answered(found),
+                            Ok(_) => {}
                             Err(_) => e.error = Some("on the LAN, but its WebSocket port does not answer".into()),
                         }
                     }
@@ -260,16 +285,13 @@ impl Launcher {
         if address.is_empty() {
             return;
         }
-        let url = core::server_url(&address);
+        let url = self.settings.add(&address);
+        self.settings.save();
         {
             let mut s = self.shared.lock().unwrap();
             let e = s.servers.entry(url.clone()).or_default();
-            e.label = address.clone();
+            e.label = address;
             e.saved = true;
-        }
-        if !self.settings.servers.iter().any(|a| core::server_url(a) == url) {
-            self.settings.servers.push(address);
-            self.settings.save();
         }
         self.new_address.clear();
         self.selected = Some(url.clone());
@@ -298,15 +320,17 @@ impl Launcher {
         self.settings.save();
         let (stop_tx, stop_rx) = watch::channel(false);
         self.stop = Some(stop_tx);
-        let server = {
+        let (server, address) = {
             let mut s = self.shared.lock().unwrap();
-            let server = s.servers.get(&url).and_then(|e| e.info.as_ref()).map(|i| i.name.clone()).unwrap_or(url.clone());
+            let entry = s.servers.get(&url);
+            let address = entry.map_or(url.clone(), |e| e.address(&url));
+            let server = entry.and_then(|e| e.info.as_ref()).map_or(address.clone(), |i| i.name.clone());
             s.phase = Phase::Starting("Starting".into());
-            s.log(format!("Play on {server} ({url}) as {name}"));
-            server
+            s.log(format!("Play on {server} ({address}) as {name}"));
+            (server, address)
         };
         let password = self.settings.passwords.get(&url).cloned();
-        let opts = PlayOptions { url, name, relay_port: core::RELAY_PORT, start_game: true, game_dir, password };
+        let opts = PlayOptions { address, name, relay_port: core::RELAY_PORT, start_game: true, game_dir, password };
         let (tx, mut rx) = mpsc::unbounded_channel::<Report>();
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
@@ -381,7 +405,7 @@ fn server_row(ui: &mut egui::Ui, url: &str, e: &Entry, selected: bool) -> (bool,
     if e.info.as_ref().is_some_and(|i| i.password) {
         title.push_str("  🔒");
     }
-    clicked |= ui.selectable_label(selected, RichText::new(title).strong()).on_hover_text(url).clicked();
+    clicked |= ui.selectable_label(selected, RichText::new(title).strong()).on_hover_text(e.found.as_deref().unwrap_or(url)).clicked();
     match (&e.info, &e.error) {
         (Some(i), _) => {
             ui.label(if i.map.is_empty() { "-".to_string() } else { i.map.clone() });
@@ -561,7 +585,7 @@ impl eframe::App for Launcher {
                 ui.label("Add server:");
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.new_address)
-                        .hint_text("host, host:port or wss://host/path")
+                        .hint_text("my-server.org or 192.168.1.20")
                         .desired_width(280.0),
                 );
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -575,5 +599,37 @@ impl eframe::App for Launcher {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop();
         self.settings.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_addresses() {
+        // settings of an older launcher: the password is known by the URL
+        let mut s: Settings = serde_json::from_str(
+            r#"{"name": "Anna", "servers": ["example.org", "10.0.0.2:5000"], "last": "ws://example.org:47820", "passwords": {"ws://example.org:47820": "right"}}"#,
+        )
+        .unwrap();
+        for address in ["example.org", "ws://example.org:47820", "http://example.org:47820", "example.org"] {
+            let url = s.add(address);
+            assert_eq!(s.servers, [address, "10.0.0.2:5000"], "the same server, as typed last");
+            assert_eq!(s.passwords.get(&url).map(String::as_str), Some("right"));
+            assert_eq!(s.last, Some(url));
+        }
+        s.add("https://example.org/berlin-1");
+        assert_eq!(s.servers.len(), 3);
+    }
+
+    #[test]
+    fn what_to_connect_to() {
+        let mut e = Entry { label: "10.0.0.2 (LAN)".into(), lan: true, ..Default::default() };
+        assert_eq!(e.address("ws://10.0.0.2:47820"), "ws://10.0.0.2:47820");
+        (e.label, e.saved) = ("10.0.0.2".into(), true);
+        assert_eq!(e.address("ws://10.0.0.2:47820"), "10.0.0.2");
+        e.saved = false; // removed from the list, still on the LAN
+        assert_eq!(e.address("ws://10.0.0.2:47820"), "ws://10.0.0.2:47820");
     }
 }

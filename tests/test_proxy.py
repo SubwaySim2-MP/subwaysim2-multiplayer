@@ -23,7 +23,8 @@ ANNA, BEN = "203.0.113.7", "2001:db8::8"
 
 class Proxy:
     """Passes on what comes to PATH, with or without a / after it, and adds who it is from.
-    /down is a server that isn't running; the rest is not found."""
+    /moved redirects to PATH/, /away to another host, /down is a server that isn't running; the
+    rest is not found."""
 
     def __init__(self, address, target):
         self.address, self.target = address, target
@@ -50,7 +51,8 @@ class Proxy:
         line, *headers = head.decode().split("\r\n")
         method, path, version = line.split(" ")
         if path != PATH and not path.startswith(PATH + "/"):
-            status = "502 Bad Gateway" if path == "/down" else "404 Not Found"
+            status = {"/down": "502 Bad Gateway", "/moved": f"308 Permanent Redirect\r\nLocation: {PATH}/",
+                      "/away": "302 Found\r\nLocation: https://a.example/berlin-1"}.get(path, "404 Not Found")
             s.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
             return s.close()
         before = [h.split(":", 1)[1].strip() for h in headers if h.lower().startswith("x-forwarded-for:")]
@@ -110,12 +112,16 @@ def main():
         check(server.has("Trusted proxies: 127.0.0.1, fd00::/8"), "the command line's proxies count, not the file's")
 
         print("== launcher")
-        for address in (f"ws://127.0.0.1:{anna_proxy.port}{PATH}", f"http://127.0.0.1:{anna_proxy.port}{PATH}/"):
+        at = f"127.0.0.1:{anna_proxy.port}"
+        for address in (f"ws://{at}{PATH}", f"http://{at}{PATH}/", f"{at}{PATH}", f"ws://{at}/moved", f"{at}/moved"):
             text = info(address)
             check(text.startswith("{") and json.loads(text.splitlines()[0])["name"] == "Proxy test", f"asks the server at {address}")
+            check(not address.endswith("/moved") or f"ws://{at}{PATH}/" in text, "and says where it is")
         check("check the path" in info(f"ws://127.0.0.1:{anna_proxy.port}/berlin-2"), "says that the path is wrong")
         check("the server is down" in info(f"ws://127.0.0.1:{anna_proxy.port}/down"), "says that the server behind the proxy is down")
-        check("ws:// instead of wss://" in info(f"wss://127.0.0.1:{ws}"), "says that this server has no TLS")
+        check("another address: wss://a.example/berlin-1" in info(f"ws://{at}/away"), "names another host, but doesn't go there")
+        text = info(f"wss://127.0.0.1:{ws}")
+        check("ws:// instead of wss://" in text and f"answers at ws://127.0.0.1:{ws}, without encryption" in text, "says that this server has no TLS")
 
         print("== live map")
         for path in (PATH, PATH + "/"):
@@ -126,16 +132,16 @@ def main():
 
         print("== players")
 
-        def join(name, proxy):
+        def join(name, proxy, path=PATH):
             port = free_port(socket.SOCK_DGRAM)
-            relay = H.Proc("relay" + name, [H.binary("mp-relay"), "--server", f"ws://127.0.0.1:{proxy.port}{PATH}", "--port", str(port)])
+            relay = H.Proc("relay" + name, [H.binary("mp-relay"), "--server", f"ws://127.0.0.1:{proxy.port}{path}", "--port", str(port)])
             relays.append(relay)
             check(H.wait(10, lambda: relay.has("Relay on UDP")), f"{name}'s relay up")
             c = client(name, port)
             c.ex("MP_Session:join()")
             return c
 
-        anna, ben = join("Anna", anna_proxy), join("Ben", ben_proxy)
+        anna, ben = join("Anna", anna_proxy), join("Ben", ben_proxy, "/moved")
         both = [anna, ben]
         check(H.run(both, 10, lambda: all(c.ev("MP_Session.state") == "connected" for c in both)), "Anna and Ben join")
         check(server.has(f"Anna joined from {ANNA} via 127.0.0.1:") and server.has(f"Ben joined from {BEN} via 127.0.0.1:"), "the log has their addresses")

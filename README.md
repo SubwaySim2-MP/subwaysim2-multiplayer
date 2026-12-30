@@ -172,9 +172,13 @@ A server with a password doesn't answer the LAN search: add it by its address.
 
 ### Players over the internet
 Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the
-server's address (`my-server.example.org`, or `host:port`, `wss://...`; the `https://` address of
+server's address (`my-server.example.org`, `host:port` or `host/path`; the address of
 a live map works too) and clicks Play. The launcher checks that the mod is installed, starts its relay and the game; the game
 joins from its main menu by itself.
+
+Players need no `ws://` or `wss://` in front: the launcher tries `wss://` on port 443 and `ws://` on ports 47820 and 80 at once
+(or both on the port you name), and prefers the encrypted one. Whoever writes `ws://` or `wss://`
+(or `http://`, `https://`) in front gets only that one, and is told if the other would work.
 
 Without the launcher (for development), run the plain relay and press Ctrl+Shift+J in the
 game's main menu. The mod only reacts to that key in developer mode: create
@@ -273,6 +277,8 @@ my-server.example.org {
 For a single server without a path, `reverse_proxy 127.0.0.1:47820 { ... }` alone is enough. Without
 `stream_close_delay`, every reload of Caddy's config throws the players out.
 
+Without TLS, write `http://my-server.example.org` instead of `my-server.example.org` in the Caddyfile.
+
 ### nginx
 
 ```nginx
@@ -304,7 +310,8 @@ server {
 - **Don't leave out the `X-Forwarded-For` line:** nginx would pass on what the client wrote there, and anybody could
   pretend to be somebody else.
 - A `proxy_set_header` inside a `location` switches off all those of the `server` block for it.
-- Don't redirect `/berlin-1` to `/berlin-1/`: the launcher doesn't follow redirects. Both work as they are.
+- Redirects from `http` to `https`, or from `/berlin-1` to `/berlin-1/`, are fine: launcher and relay follow them on the same
+  host name, but never from `https` to `http`. For another host name they only show the new address. Older launchers follow none.
 - nginx's time limits can stay as they are: the server pings every connection every 20 seconds.
 
 ### Proxy in another Docker container

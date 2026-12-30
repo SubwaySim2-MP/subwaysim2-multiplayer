@@ -142,16 +142,77 @@ pub fn split_scheme(text: &str) -> (Option<String>, &str) {
 
 pub type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Open a WebSocket connection to a server, or say in a player's words why not.
+/// A reverse proxy sends `http` to `https` and perhaps `/berlin-1` to `/berlin-1/`; more is a loop.
+const MAX_REDIRECTS: usize = 3;
+
+/// Open a WebSocket connection to a server, or say in a player's words why not. Follows
+/// redirects that stay on the host (`redirect`).
 pub async fn connect(url: &str, timeout: Duration) -> Result<Connection, String> {
-    // no waiting to fill packets (Nagle), with TLS neither
-    let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
-    match tokio::time::timeout(timeout, connecting).await {
-        Ok(Ok((ws, _))) => Ok(ws),
-        Ok(Err(e)) => Err(explain(url, &e)),
-        Err(_) => Err("no answer".into()),
-    }
+    connect_at(url, timeout).await.map(|(ws, _)| ws)
 }
+
+/// `connect`, and the URL where the redirects ended. Who connects again takes that one, so as
+/// not to go through an open connection to an encrypted one every time.
+pub async fn connect_at(url: &str, timeout: Duration) -> Result<(Connection, String), String> {
+    let connecting = async {
+        let mut at = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            // no waiting to fill packets (Nagle), with TLS neither
+            let e = match tokio_tungstenite::connect_async_with_config(at.as_str(), None, true).await {
+                Ok((ws, _)) => return Ok((ws, at)),
+                Err(e) => e,
+            };
+            match redirect(&at, &e) {
+                Some(to) => at = to,
+                None if at == url => return Err(explain(&at, &e)),
+                None => return Err(format!("sent on to {at}: {}", explain(&at, &e))),
+            }
+        }
+        Err("the web server there sends the launcher in circles: tell whoever runs the server".into())
+    };
+    tokio::time::timeout(timeout, connecting).await.unwrap_or_else(|_| Err("no answer".into()))
+}
+
+/// Where a redirect leads, if it can be followed without asking the player: to the same host
+/// (the port may be another one), and never from an encrypted connection to an open one.
+fn redirect(from: &str, e: &tungstenite::Error) -> Option<String> {
+    let tungstenite::Error::Http(answer) = e else { return None };
+    if !matches!(answer.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    redirect_target(from, answer.headers().get("location")?.to_str().ok()?)
+}
+
+fn redirect_target(from: &str, location: &str) -> Option<String> {
+    use tungstenite::http::Uri;
+    let location = location.trim();
+    let base: Uri = from.parse().ok()?;
+    let (scheme, authority) = (base.scheme_str()?, base.authority()?);
+    let full = if location.is_empty() {
+        return None;
+    } else if location.contains("://") {
+        server_url(location)
+    } else if location.starts_with("//") {
+        format!("{scheme}:{location}")
+    } else if location.starts_with('/') {
+        format!("{scheme}://{authority}{location}")
+    } else {
+        let folder = base.path().rsplit_once('/').map_or("", |(folder, _)| folder);
+        format!("{scheme}://{authority}{folder}/{location}")
+    };
+    let to: Uri = full.parse().ok()?;
+    let same_host = to.host()?.eq_ignore_ascii_case(base.host()?);
+    let allowed = matches!((scheme, to.scheme_str()?), ("ws", "ws" | "wss") | ("wss", "wss"));
+    (same_host && allowed).then(|| to.to_string())
+}
+
+/// Is `error` (of `connect`) about a server that wants the other one of `ws://` and `wss://`?
+pub fn is_wrong_scheme(error: &str) -> bool {
+    error.contains(NEEDS_WSS) || error.contains(NEEDS_WS)
+}
+
+const NEEDS_WSS: &str = "needs wss://";
+const NEEDS_WS: &str = "needs ws:// instead of wss://";
 
 fn explain(url: &str, e: &tungstenite::Error) -> String {
     use tungstenite::Error;
@@ -166,7 +227,7 @@ fn explain(url: &str, e: &tungstenite::Error) -> String {
         Error::Url(tungstenite::error::UrlError::UnsupportedUrlScheme) => "the address must start with ws:// or wss://".into(),
         // no HTTP came back, or nothing at all
         Error::Protocol(_) | Error::ConnectionClosed if tls => format!("no server at this address ({e})"),
-        Error::Protocol(_) | Error::ConnectionClosed => format!("no server at this address, or it needs wss:// ({e})"),
+        Error::Protocol(_) | Error::ConnectionClosed => format!("no server at this address, or it {NEEDS_WSS} ({e})"),
         e => e.to_string(),
     }
 }
@@ -177,11 +238,14 @@ fn explain_status(tls: bool, status: u16, location: &str) -> String {
         300..=399 => {
             let to: String = location.chars().filter(|c| !c.is_control()).take(200).collect();
             match split_scheme(&to) {
+                (Some(scheme), rest) if tls && scheme == "ws" => {
+                    format!("the web server there points to an address without encryption: ws://{rest} (HTTP {status})")
+                }
                 (Some(scheme), rest) => format!("the server has another address: {scheme}://{rest} (HTTP {status})"),
                 _ => format!("wrong path in the address? The web server there points to \"{to}\" (HTTP {status})"),
             }
         }
-        400 if !tls => "the web server there refused the connection, the address probably needs wss:// (HTTP 400)".into(),
+        400 if !tls => format!("the web server there refused the connection, the address probably {NEEDS_WSS} (HTTP 400)"),
         401 | 403 => format!("the web server there doesn't let you in (HTTP {status})"),
         404 => "no server at this address: check the path, the part after the host name (HTTP 404)".into(),
         429 => "too many connections from your address: close other launchers and live maps, then try again (HTTP 429)".into(),
@@ -209,7 +273,7 @@ fn explain_tls(text: &str) -> String {
     if certificate {
         format!("the server's certificate is not valid for this address: tell whoever runs the server, and check your PC's date ({text})")
     } else {
-        format!("no encrypted connection: a server without a web server in front of it needs ws:// instead of wss:// ({text})")
+        format!("no encrypted connection: a server without a web server in front of it {NEEDS_WS} ({text})")
     }
 }
 
@@ -445,11 +509,81 @@ mod tests {
         has(explain_status(true, 200, ""), "no multiplayer server");
         has(explain_status(false, 308, "https://example.org/berlin-1"), "another address: wss://example.org/berlin-1 ");
         has(explain_status(true, 301, "/berlin-1/\u{7}"), "points to \"/berlin-1/\"");
+        has(explain_status(true, 301, "http://example.org/berlin-1"), "without encryption: ws://example.org/berlin-1 ");
         assert!(explain_status(true, 301, &"x".repeat(9999)).len() < 400);
         has(explain_tls("native-tls error: Der Zertifikatname ... (os error -2146762481)"), "certificate is not valid");
         has(explain_tls("native-tls error: certificate verify failed"), "certificate is not valid");
         has(explain_tls("native-tls error: ... (os error -2146893048)"), "ws:// instead of wss://");
         has(explain_io(false, std::io::ErrorKind::Other, "Der angegebene Host ist unbekannt. (os error 11001)"), "unknown host");
+    }
+
+    #[test]
+    fn redirects_stay_on_the_host() {
+        let to = |from: &str, location: &str| redirect_target(from, location).unwrap_or_default();
+        // to https, as Caddy does by itself, and to the folder
+        assert_eq!(to("ws://example.org/berlin-1", "https://example.org/berlin-1"), "wss://example.org/berlin-1");
+        assert_eq!(to("ws://example.org:80/b", "https://EXAMPLE.org:8443/b/"), "wss://EXAMPLE.org:8443/b/");
+        assert_eq!(to("wss://example.org/b", "https://example.org/b/"), "wss://example.org/b/");
+        assert_eq!(to("ws://example.org:80/b", "http://example.org/b/"), "ws://example.org/b/");
+        assert_eq!(to("wss://example.org:444/b", "/b/"), "wss://example.org:444/b/");
+        assert_eq!(to("wss://example.org/a/b", "b/"), "wss://example.org/a/b/");
+        assert_eq!(to("wss://example.org", "b/"), "wss://example.org/b/");
+        assert_eq!(to("wss://example.org/b", "//example.org/b/"), "wss://example.org/b/");
+        assert_eq!(to("ws://[::1]:9/b", "https://[::1]/b"), "wss://[::1]/b");
+        // another host, also one that only looks like it
+        for other in ["https://a.example/b", "//a.example/b", "https://example.org.a.example/", "https://example.org@a.example/", "https://a.example/example.org"] {
+            assert_eq!(to("ws://example.org/b", other), "", "{other}");
+        }
+        // never from encrypted to open
+        assert_eq!(to("wss://example.org/b", "http://example.org/b/"), "");
+        assert_eq!(to("wss://example.org/b", "ws://example.org/b/"), "");
+        for nonsense in ["", " ", "ftp://example.org/", "https://", "://", "/a b"] {
+            assert_eq!(to("ws://example.org/b", nonsense), "", "{nonsense}");
+        }
+    }
+
+    /// Redirects over real connections: followed to the server, and not for ever.
+    #[tokio::test]
+    async fn follows_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut head = [0; 2048];
+                let n = s.peek(&mut head).await.unwrap();
+                let path = String::from_utf8_lossy(&head[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                if path == "/b/" {
+                    tokio::spawn(async move {
+                        let _ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    });
+                    continue;
+                }
+                let location = match path.as_str() {
+                    "/b" => "/b/",
+                    "/down" => "/gone",
+                    "/loop" => "/loop",
+                    _ => "",
+                };
+                let status = if location.is_empty() { "502 Bad Gateway" } else { "301 Moved" };
+                let _ = s.read(&mut head).await;
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
+            }
+        });
+        let error = |path: &'static str| {
+            let url = format!("ws://{at}{path}");
+            async move { connect(&url, Duration::from_secs(5)).await.err().unwrap_or_default() }
+        };
+        for path in ["/b", "/b/"] {
+            let (_, end) = connect_at(&format!("ws://{at}{path}"), Duration::from_secs(5)).await.unwrap();
+            assert_eq!(end, format!("ws://{at}/b/"));
+        }
+        let e = error("/down").await;
+        assert!(e.contains(&format!("sent on to ws://{at}/gone: the server is down")), "{e}");
+        let e = error("/loop").await;
+        assert!(e.contains("in circles"), "{e}");
     }
 
     /// What a web server that is no multiplayer server, or one that closes at once, leads to.
@@ -472,9 +606,9 @@ mod tests {
         let e = answer(b"HTTP/1.1 301 Moved\r\nLocation: https://a.example/b\r\nContent-Length: 0\r\n\r\n", "ws").await;
         assert!(e.contains("wss://a.example/b"), "{e}");
         let e = answer(b"\x15\x03\x01\x00\x02\x02\x46", "ws").await; // a TLS alert
-        assert!(e.contains("needs wss://"), "{e}");
+        assert!(e.contains("needs wss://") && is_wrong_scheme(&e), "{e}");
         let e = answer(b"HTTP/1.1 400 Bad Request\r\n\r\n", "wss").await;
-        assert!(e.contains("ws:// instead of wss://"), "{e}");
+        assert!(e.contains("ws:// instead of wss://") && is_wrong_scheme(&e), "{e}");
         let e = answer(b"", "ws").await;
         assert!(e.contains("no server at this address") || e.contains("closed the connection at once"), "{e}");
         let e = connect("ftp://127.0.0.1/", Duration::from_secs(5)).await.err().unwrap();

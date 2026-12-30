@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use mp_proto::{decode, encode, msg, unframe, Data, PROTOCOL_VERSION};
 use mp_relay::{RelayConfig, RelayEvent};
 use serde::Deserialize;
@@ -30,6 +30,11 @@ pub const SERVER_PORT: u16 = 47820;
 pub const MOD_NAME: &str = "SWS2_Multiplayer";
 pub const STEAM_APP_ID: u32 = 2707070;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much longer than an open connection an encrypted one may take to be preferred: a firewall
+/// that swallows port 443 must not hold up the list until QUERY_TIMEOUT.
+const BETTER_GRACE: Duration = Duration::from_millis(1500);
+/// for a look whether the other scheme would have worked
+const HINT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// `Documents/My Games/SubwaySim 2` (MP_GAME_DIR overrides it, for tests).
 pub fn game_dir() -> Option<PathBuf> {
@@ -75,7 +80,8 @@ pub fn installed_pak(game_dir: &Path) -> Option<PathBuf> {
 }
 
 /// `host`, `host:port`, `ws://host:port/...` -> a WebSocket URL (ws: default port 47820).
-/// The address of a live map (`http://`, `https://`) means its server.
+/// The address of a live map (`http://`, `https://`) means its server. Without a scheme this
+/// is only the first guess, and what the settings know the server by: see `find_server`.
 pub fn server_url(address: &str) -> String {
     let (scheme, rest) = mp_relay::split_scheme(address);
     let scheme = scheme.unwrap_or_else(|| "ws".into());
@@ -115,10 +121,10 @@ pub struct ServerInfo {
     pub map_mod: Option<String>,
 }
 
-/// One JSON request over a fresh WebSocket connection. Returns the answer and the time
-/// from sending the request to the answer.
-pub async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value, Duration), String> {
-    let mut ws = mp_relay::connect(url, QUERY_TIMEOUT).await?;
+/// One JSON request over a fresh WebSocket connection. Returns the answer, the time from
+/// sending the request to the answer, and the URL after redirects.
+async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value, Duration, String), String> {
+    let (mut ws, url) = mp_relay::connect_at(url, QUERY_TIMEOUT).await?;
     let sent = Instant::now();
     ws.send(Message::Text(req.to_string().into())).await.map_err(|e| e.to_string())?;
     let answer = tokio::time::timeout(timeout, async {
@@ -139,14 +145,117 @@ pub async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value,
     if answer.get("type").and_then(Value::as_str) == Some("error") {
         return Err(format!("server: {}", answer.get("error").and_then(Value::as_str).unwrap_or("error")));
     }
-    Ok((answer, elapsed))
+    Ok((answer, elapsed, url))
 }
 
-/// Server info and the round trip time in ms.
-pub async fn query_info(url: &str) -> Result<(ServerInfo, u64), String> {
-    let (v, rtt) = request(url, json!({"type": "info"}), QUERY_TIMEOUT).await?;
-    let info: ServerInfo = serde_json::from_value(v).map_err(|e| e.to_string())?;
-    Ok((info, rtt.as_millis() as u64))
+/// A server that has answered.
+#[derive(Debug, Clone)]
+pub struct Found {
+    /// where (`ws://...` or `wss://...`), after redirects
+    pub url: String,
+    pub info: ServerInfo,
+    /// the answer as it came
+    pub raw: Value,
+    /// round trip time in ms
+    pub ping: u64,
+}
+
+/// Ask for the server info at a URL.
+pub async fn query_info(url: &str) -> Result<Found, String> {
+    let (raw, rtt, url) = request(url, json!({"type": "info"}), QUERY_TIMEOUT).await?;
+    if raw.get("type").and_then(Value::as_str) != Some("info") {
+        return Err("there is something at this address, but no multiplayer server".into());
+    }
+    let info: ServerInfo = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+    Ok(Found { url, info, raw, ping: rtt.as_millis() as u64 })
+}
+
+/// The server at an address as a player types it. Without a scheme all
+/// `candidates` are tried, and encrypted wins. With one the launcher keeps to it, and only says so if the other one works:
+/// who typed `wss://` must not end up on an open connection unasked.
+pub async fn find_server(address: &str) -> Result<Found, String> {
+    if mp_relay::split_scheme(address).0.is_none() {
+        return first_of(&candidates(address)).await;
+    }
+    let url = server_url(address);
+    let error = match query_info(&url).await {
+        Ok(found) => return Ok(found),
+        Err(e) => e,
+    };
+    if let Some(other) = other_scheme(address) {
+        if let Ok(Ok(_)) = tokio::time::timeout(HINT_TIMEOUT, query_info(&other)).await {
+            let open = if other.starts_with("ws:") { ", without encryption" } else { "" };
+            return Err(format!("{error}. A server answers at {other}{open}: use this address"));
+        }
+    }
+    Err(error)
+}
+
+/// The same address with the other scheme.
+/// Without a port in the address it is the usual one of that scheme.
+fn other_scheme(address: &str) -> Option<String> {
+    let (scheme, rest) = mp_relay::split_scheme(address);
+    match scheme.as_deref() {
+        Some("ws") => Some(format!("wss://{rest}")),
+        Some("wss") => Some(server_url(&format!("ws://{rest}"))),
+        _ => None,
+    }
+}
+
+/// Where a server may be whose address was typed without a scheme, the best first: encrypted,
+/// the server's own port, and without a port in the address also a web server without TLS.
+fn candidates(address: &str) -> Vec<String> {
+    let rest = address.trim();
+    let (secure, open, web) = (format!("wss://{rest}"), server_url(rest), server_url(&format!("http://{rest}")));
+    if web == open { vec![secure, open] } else { vec![secure, open, web] }
+}
+
+/// Ask everywhere at once. The first in the list wins if it answers at all soon after the others.
+async fn first_of(urls: &[String]) -> Result<Found, String> {
+    let mut asking: FuturesUnordered<_> =
+        urls.iter().enumerate().map(|(i, url)| async move { (i, query_info(url).await) }).collect();
+    let mut errors = vec![None; urls.len()];
+    let mut best: Option<(usize, Found)> = None;
+    let mut until = Instant::now() + QUERY_TIMEOUT * 3; // each one ends by itself
+    while let Ok(Some((i, r))) = tokio::time::timeout_at(until.into(), asking.next()).await {
+        match r {
+            Ok(found) => {
+                if best.is_none() {
+                    until = Instant::now() + BETTER_GRACE;
+                }
+                if best.as_ref().is_none_or(|(b, _)| i < *b) {
+                    best = Some((i, found));
+                }
+            }
+            Err(e) => errors[i] = Some(e),
+        }
+        // nothing better can come any more
+        if best.as_ref().is_some_and(|(b, _)| errors[..*b].iter().all(Option::is_some)) {
+            break;
+        }
+    }
+    match best {
+        Some((_, found)) => Ok(found),
+        None => Err(why_nowhere(urls, &errors.into_iter().map(|e| e.unwrap_or_else(|| "no answer".into())).collect::<Vec<_>>())),
+    }
+}
+
+/// One reason for a player out of those of all `candidates`.
+fn why_nowhere(urls: &[String], errors: &[String]) -> String {
+    // a web server that knows the server says it best
+    if let Some(e) = errors.iter().find(|e| e.contains("the server is down;") || e.contains("too many connections")) {
+        return e.clone();
+    }
+    // "needs the other scheme" helps nobody who typed none, nor does port 80, which nobody named
+    let mut said: Vec<(&String, &String)> =
+        urls.iter().zip(errors).take(2).filter(|(_, e)| !mp_relay::is_wrong_scheme(e)).collect();
+    if said.is_empty() {
+        said = urls.iter().zip(errors).take(2).collect();
+    }
+    if said.iter().all(|(_, e)| *e == said[0].1) {
+        return said[0].1.clone();
+    }
+    said.iter().rev().map(|(url, e)| format!("{url}: {e}")).collect::<Vec<_>>().join("; ")
 }
 
 /// Log in once to check the password (wrong ones are counted: the server locks out an
@@ -286,7 +395,8 @@ pub fn start_game() -> Result<(), String> {
 
 #[derive(Debug, Clone)]
 pub struct PlayOptions {
-    pub url: String,
+    /// as typed (`find_server`)
+    pub address: String,
     pub name: String,
     pub relay_port: u16,
     pub start_game: bool,
@@ -313,10 +423,10 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         let _ = report.send(r);
     };
     say(Report::Step("Asking the server".into()));
-    let (info, rtt) = query_info(&opts.url).await.map_err(|e| format!("{}: {e}", opts.url))?;
+    let Found { url, info, ping, .. } = find_server(&opts.address).await.map_err(|e| format!("{}: {e}", opts.address))?;
     say(Report::Log(format!(
-        "{}: map {}, {}/{} players, {} ms",
-        info.name, info.map, info.players, info.max_players, rtt
+        "{}: map {}, {}/{} players, {ping} ms, at {url}",
+        info.name, info.map, info.players, info.max_players
     )));
     if info.players >= info.max_players && info.max_players > 0 {
         return Err("the server is full".into());
@@ -326,7 +436,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
             return Err("this server needs a password".into());
         };
         say(Report::Step("Logging in".into()));
-        check_login(&opts.url, pw).await?;
+        check_login(&url, pw).await?;
         say(Report::Log("Password accepted.".into()));
         Some(pw.to_string())
     } else {
@@ -364,7 +474,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
 
     say(Report::Step("Starting the relay".into()));
     let cfg = RelayConfig {
-        server: opts.url.clone(),
+        server: url,
         port: opts.relay_port,
         bind: "0.0.0.0".into(),
         local_only: true,
@@ -461,6 +571,117 @@ mod tests {
         assert_eq!(server_url("http://example.org:47820/"), "ws://example.org:47820/");
         assert_eq!(server_url("HTTP://example.org/berlin-1"), "ws://example.org:80/berlin-1");
         assert_eq!(lua_quote("a\"b\\c\nd"), "\"a\\\"b\\\\c d\"");
+    }
+
+    #[test]
+    fn other_schemes() {
+        let other = |a: &str| other_scheme(a).unwrap_or_default();
+        assert_eq!(other("ws://example.org/mp"), "wss://example.org/mp");
+        assert_eq!(other("http://example.org:81/mp"), "wss://example.org:81/mp");
+        assert_eq!(other("wss://example.org/mp"), "ws://example.org:47820/mp");
+        assert_eq!(other("https://example.org:444"), "ws://example.org:444");
+        assert_eq!(other("ftp://example.org"), "");
+    }
+
+    #[test]
+    fn where_a_server_may_be() {
+        assert_eq!(candidates(" example.org "), ["wss://example.org", "ws://example.org:47820", "ws://example.org:80"]);
+        assert_eq!(candidates("example.org/b"), ["wss://example.org/b", "ws://example.org:47820/b", "ws://example.org:80/b"]);
+        assert_eq!(candidates("192.168.1.20")[1], "ws://192.168.1.20:47820");
+        assert_eq!(candidates("example.org:5000/b"), ["wss://example.org:5000/b", "ws://example.org:5000/b"]);
+        assert_eq!(candidates("[::1]:9"), ["wss://[::1]:9", "ws://[::1]:9"]);
+    }
+
+    #[test]
+    fn one_reason() {
+        let why = |errors: [&str; 3]| why_nowhere(&candidates("a.example"), &errors.map(String::from));
+        let (tls, down) = ("no encrypted connection: ... needs ws:// instead of wss:// (...)", "the server is down; only ... (HTTP 502)");
+        assert_eq!(why(["no answer", "no answer", "refused"]), "no answer");
+        assert_eq!(why([tls, "refused", "check the path"]), "refused");
+        assert_eq!(why(["refused", "refused", down]), down);
+        assert_eq!(why(["check the path", "refused", "check the path"]), "ws://a.example:47820: refused; wss://a.example: check the path");
+    }
+
+    /// A stand-in for a server on a port of its own. It answers every request with `answer`
+    /// after `delay`; without an answer it refuses with HTTP 502.
+    async fn stand_in(answer: Option<&'static str>, delay: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut first = [0; 1];
+                    // a TLS attempt: closed at once, as the server does
+                    if s.peek(&mut first).await.is_err() || first[0] != b'G' {
+                        return;
+                    }
+                    let Some(answer) = answer else {
+                        let _ = s.read(&mut [0; 4096]).await;
+                        let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else { return };
+                    while let Some(Ok(m)) = ws.next().await {
+                        if m.is_text() {
+                            tokio::time::sleep(delay).await;
+                            let _ = ws.send(Message::Text(answer.into())).await;
+                        }
+                    }
+                });
+            }
+        });
+        host
+    }
+
+    const NOW: Duration = Duration::ZERO;
+    const A: Option<&str> = Some(r#"{"type":"info","name":"A"}"#);
+    const B: Option<&str> = Some(r#"{"type":"info","name":"B"}"#);
+
+    #[tokio::test]
+    async fn the_encrypted_one_wins() {
+        let ws = |host: &str| format!("ws://{host}");
+        let name = |r: Result<Found, String>| r.map(|f| f.info.name);
+        let (a, b, down) = (ws(&stand_in(A, NOW).await), ws(&stand_in(B, NOW).await), ws(&stand_in(None, NOW).await));
+        let found = first_of(&[a.clone(), b.clone()]).await.unwrap();
+        assert_eq!((found.info.name.as_str(), &found.url), ("A", &a), "both answer");
+        assert_eq!(name(first_of(&[down.clone(), b.clone()]).await).unwrap(), "B");
+        assert_eq!(name(first_of(&[a.clone(), down.clone()]).await).unwrap(), "A");
+        let slow = ws(&stand_in(A, BETTER_GRACE / 3).await);
+        assert_eq!(name(first_of(&[slow.clone(), b.clone()]).await).unwrap(), "A", "a bit later than the open one");
+        let start = Instant::now();
+        let silent = ws(&stand_in(A, QUERY_TIMEOUT * 2).await);
+        assert_eq!(name(first_of(&[silent.clone(), b.clone()]).await).unwrap(), "B");
+        assert!(start.elapsed() < QUERY_TIMEOUT, "doesn't wait for one that is silent");
+        // the third counts only without the others
+        assert_eq!(name(first_of(&[down.clone(), down.clone(), b.clone()]).await).unwrap(), "B");
+        assert_eq!(name(first_of(&[down.clone(), slow.clone(), b.clone()]).await).unwrap(), "A");
+        // something else than a server is none
+        let chat = ws(&stand_in(Some(r#"{"type":"hello","name":"Chat"}"#), NOW).await);
+        assert_eq!(name(first_of(&[chat.clone(), b.clone()]).await).unwrap(), "B");
+        assert!(name(first_of(&[chat.clone(), chat.clone()]).await).unwrap_err().contains("no multiplayer server"));
+    }
+
+    #[tokio::test]
+    async fn finds_servers_as_typed() {
+        let (up, down) = (stand_in(A, NOW).await, stand_in(None, NOW).await);
+        for address in [up.clone(), format!("ws://{up}"), format!("http://{up}/"), format!(" {up}/berlin-1 ")] {
+            let found = find_server(&address).await.unwrap();
+            assert!(found.info.name == "A" && found.url.starts_with(&format!("ws://{up}")), "{address}: {}", found.url);
+        }
+        // encrypted was asked for: no open connection, only a hint
+        for address in [format!("wss://{up}"), format!("https://{up}")] {
+            let e = find_server(&address).await.unwrap_err();
+            assert!(e.contains(&format!("A server answers at ws://{up}, without encryption")), "{e}");
+        }
+        // the reason, not that TLS isn't there either
+        for address in [down.clone(), format!("ws://{down}")] {
+            let e = find_server(&address).await.unwrap_err();
+            assert!(e.starts_with("the server is down") && !e.contains("ws://"), "{e}");
+        }
+        let e = find_server(&format!("wss://{down}")).await.unwrap_err();
+        assert!(!e.contains("A server answers"), "{e}");
+        assert!(find_server("ftp://example.org").await.unwrap_err().contains("must start with ws://"));
     }
 
     #[test]
