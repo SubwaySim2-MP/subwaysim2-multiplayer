@@ -1,0 +1,14 @@
+{
+  "version": "0.9.17",
+  "date": "2026-12-27",
+  "mod": {
+    "file": "SWS2_Multiplayer_v1.pak",
+    "url": "https://dl.u7-trainz.de/subwaysim2/multiplayer/0.9.17/SWS2_Multiplayer_v1.pak",
+    "size": "163 MB"
+  },
+  "launcher": {
+    "file": "mp-launcher.exe",
+    "url": "https://dl.u7-trainz.de/subwaysim2/multiplayer/0.9.17/mp-launcher.exe",
+    "size": "10 MB"
+  }
+}

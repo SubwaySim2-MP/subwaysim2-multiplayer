@@ -1,0 +1,89 @@
+{
+  "maps": [
+    {
+      "map": "Berlin",
+      "image": "/assets/img/berlin.webp",
+      "slots": 16,
+      "servers": [
+        {
+          "name": "Berlin #1",
+          "address": "mp.u7-trainz.de:47820",
+          "liveMap": "http://mp.u7-trainz.de:47820/"
+        },
+        {
+          "name": "Berlin #2",
+          "address": "mp.u7-trainz.de:47821",
+          "liveMap": "http://mp.u7-trainz.de:47821/"
+        },
+        {
+          "name": "Berlin #3",
+          "address": "mp.u7-trainz.de:47822",
+          "liveMap": "http://mp.u7-trainz.de:47822/"
+        },
+        {
+          "name": "Berlin #4",
+          "address": "mp.u7-trainz.de:47823",
+          "liveMap": "http://mp.u7-trainz.de:47823/"
+        }
+      ]
+    },
+    {
+      "map": "Hamburg",
+      "image": "/assets/img/hamburg.webp",
+      "slots": 16,
+      "servers": [
+        {
+          "name": "Hamburg #1",
+          "address": "mp.u7-trainz.de:47824",
+          "liveMap": "http://mp.u7-trainz.de:47824/"
+        },
+        {
+          "name": "Hamburg #2",
+          "address": "mp.u7-trainz.de:47825",
+          "liveMap": "http://mp.u7-trainz.de:47825/"
+        },
+        {
+          "name": "Hamburg #3",
+          "address": "mp.u7-trainz.de:47826",
+          "liveMap": "http://mp.u7-trainz.de:47826/"
+        },
+        {
+          "name": "Hamburg #4",
+          "address": "mp.u7-trainz.de:47827",
+          "liveMap": "http://mp.u7-trainz.de:47827/"
+        }
+      ]
+    },
+    {
+      "map": "U-Bahn Sim Berlin Gesamt",
+      "image": "/assets/img/gesamt.webp",
+      "slots": 16,
+      "mod": {
+        "file": "UBahnSimBerlin_Gesamt.pak",
+        "url": "https://www.u7-trainz.de/downloads"
+      },
+      "servers": [
+        {
+          "name": "Gesamt #1",
+          "address": "mp.u7-trainz.de:47828",
+          "liveMap": "http://mp.u7-trainz.de:47828/"
+        },
+        {
+          "name": "Gesamt #2",
+          "address": "mp.u7-trainz.de:47829",
+          "liveMap": "http://mp.u7-trainz.de:47829/"
+        },
+        {
+          "name": "Gesamt #3",
+          "address": "mp.u7-trainz.de:47830",
+          "liveMap": "http://mp.u7-trainz.de:47830/"
+        },
+        {
+          "name": "Gesamt #4",
+          "address": "mp.u7-trainz.de:47831",
+          "liveMap": "http://mp.u7-trainz.de:47831/"
+        }
+      ]
+    }
+  ]
+}
