@@ -58,9 +58,12 @@ class Page:
         body, mask = json.dumps(request).encode(), os.urandom(4)
         size = bytes([0x80 | len(body)]) if len(body) < 126 else b"\xfe" + struct.pack(">H", len(body))
         self.s.sendall(b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
-        n = self._read(2)[1]
-        n = struct.unpack(">H", self._read(2))[0] if n == 126 else struct.unpack(">Q", self._read(8))[0] if n == 127 else n
-        return json.loads(self._read(n))
+        while True:
+            kind, n = self._read(2)
+            n = struct.unpack(">H", self._read(2))[0] if n == 126 else struct.unpack(">Q", self._read(8))[0] if n == 127 else n
+            answer = self._read(n)
+            if kind & 15 == 1:      # not one of the server's pings
+                return json.loads(answer)
 
     def login(self, password):
         nonce = self.ask(type="challenge")["nonce"]

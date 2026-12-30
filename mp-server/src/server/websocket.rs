@@ -23,6 +23,10 @@ use crate::world::weather_name;
 const LIVE_CACHE: Duration = Duration::from_millis(400);
 /// open WebSocket connections per address (launchers, relays, browsers)
 const MAX_CONNECTIONS: usize = 16;
+/// Every connection gets a WebSocket ping this often. Proxies close one that is silent for a
+/// while (nginx: 60 s without a word from the server), as one is on a server without traffic or
+/// with the live map in a hidden tab. Launchers, relays and browsers answer by themselves.
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 /// the largest WebSocket message taken; the largest datagram has 16 KB
 const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -208,7 +212,7 @@ pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>,
                 return;
             }
             // of its own, so that a slow connection does not keep what the player sends waiting
-            let mut writer = tokio::spawn(write_ws(sink, orx, queued));
+            let mut writer = tokio::spawn(write_ws(sink, orx, queued, PING_INTERVAL));
             // counted here, before the server has any work with it
             let (mut datagrams, mut queries) = (bucket(LIMIT_DATAGRAMS), bucket(LIMIT_QUERIES));
             loop {
@@ -243,9 +247,21 @@ pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>,
     }
 }
 
-/// Writes a player's messages; those that wait together go out in one go.
-async fn write_ws<S: Sink<Message> + Unpin>(mut sink: S, mut rx: UnboundedReceiver<Message>, queued: Arc<AtomicUsize>) {
-    while let Some(m) = rx.recv().await {
+/// Writes a player's messages; those that wait together go out in one go. Pings now and then.
+async fn write_ws<S: Sink<Message> + Unpin>(mut sink: S, mut rx: UnboundedReceiver<Message>, queued: Arc<AtomicUsize>, ping_every: Duration) {
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let m = tokio::select! {
+            m = rx.recv() => m,
+            _ = ping.tick() => {
+                if sink.send(Message::Ping(Default::default())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(m) = m else { break };
         let mut next = Some(m);
         let mut n = 0;
         while let Some(m) = next {
@@ -277,7 +293,21 @@ mod tests {
         }
         assert_eq!(queued.load(Ordering::Relaxed), 100);
         drop(peer);
-        write_ws(futures_util::sink::drain().sink_map_err(|_| ()), rx, queued.clone()).await;
+        write_ws(futures_util::sink::drain().sink_map_err(|_| ()), rx, queued.clone(), PING_INTERVAL).await;
         assert_eq!(queued.load(Ordering::Relaxed), 0, "all written");
+    }
+
+    #[tokio::test]
+    async fn silent_connections_are_pinged() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (out, mut written) = mpsc::unbounded_channel();
+        let sink = Box::pin(futures_util::sink::unfold(out, |out, m: Message| async move { out.send(m).map(|()| out) }));
+        let writer = tokio::spawn(write_ws(sink, rx, Arc::new(AtomicUsize::new(1)), Duration::from_millis(50)));
+        assert!(matches!(written.recv().await, Some(Message::Ping(_))));
+        assert!(matches!(written.recv().await, Some(Message::Ping(_))), "again and again");
+        tx.send(Message::Text("x".into())).unwrap();
+        while !matches!(written.recv().await.expect("the message, between the pings"), Message::Text(_)) {}
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), writer).await.expect("ends with the connection").unwrap();
     }
 }
