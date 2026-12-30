@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://subwaysim2mp.net/sitemap.xml
