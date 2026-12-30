@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use mp_proto::{msg, Data};
 
-use super::{log, PeerAddr, Server, LOADING_TIMEOUT};
+use super::{log, sanitize, PeerAddr, Server, LOADING_TIMEOUT, MAX_CHAT_LENGTH};
 use crate::moderation::{address_key, describe_duration, is_local};
 use crate::world::traffic::Offence;
 
@@ -59,6 +59,34 @@ impl Server {
             };
             self.tell(addr, &format!("The server has taken your train back: it {why}{pause}"));
         }
+    }
+
+    /// The console's `takeback`: the AI drives the train on, and its driver, who stays on the
+    /// server, can't take over one for a while. `pause` None: `strike_pause`.
+    pub(super) fn take_back(&mut self, train_id: u16, pause: Option<Duration>, reason: &str) {
+        let Some(w) = self.world.as_mut() else { return };
+        let Some(train) = w.traffic.trains.get(&train_id) else { return log(format!("No train {train_id} on the map (see trains)")) };
+        let Some(player) = train.driver else { return log(format!("Nobody drives train {train_id}, the AI has it already")) };
+        let Some((addr, name)) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone())) else { return };
+        let (ok, out) = w.hand_back(Some(player), train_id);
+        self.world_log();
+        self.send_world(out);
+        if !ok {
+            return;
+        }
+        let key = self.strike_key(addr, player);
+        let wait = self.strikes.block(&key, pause).map(describe_duration);
+        let (note, text) = match wait {
+            Some(wait) => (format!(", who can't take over a train for {wait}"), format!(". You can take over a train again in {wait}")),
+            None => Default::default(),
+        };
+        log(format!("Train {train_id} taken back from {name}{note}"));
+        const SAYS: &str = "The server has taken your train back";
+        // a long reason must not push the waiting time out of the message
+        let room = MAX_CHAT_LENGTH.saturating_sub(SAYS.len() + ": ".len() + text.len());
+        let reason = sanitize(reason, room);
+        let colon = if reason.is_empty() { "" } else { ": " };
+        self.tell(addr, &format!("{SAYS}{colon}{reason}{text}"));
     }
 
     /// Removes a player and tells why; its connection is closed. `banned`: the player

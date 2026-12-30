@@ -225,7 +225,9 @@ impl Server {
                     // a train would wait up to LOADING_TIMEOUT for a player who is gone
                     _ if loading => (false, "your map is still loading".to_string(), vec![]),
                     (Some(wait), _) => {
-                        (false, format!("your trains held up the others too often, wait {}", describe_duration(wait)), vec![])
+                        // the first is also true for others behind the address whose train was never touched
+                        let why = if wait.by_host { "you may not take over a train for now" } else { "your trains held up the others too often" };
+                        (false, format!("{why}, wait {}", describe_duration(wait.left)), vec![])
                     }
                     (_, None) => (false, "the server runs no trains".to_string(), vec![]),
                     (_, Some(w)) => w.request_takeover(pid, train_id),

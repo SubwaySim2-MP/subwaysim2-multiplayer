@@ -10,7 +10,7 @@ use crate::moderation::{self, address_key, describe_duration, is_local, parse_du
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset};
 
 pub(super) const HELP: &str = "Commands: say <text> | players | status | net | trains | time | timescale <x> | weather <preset> | remove <train> | \
-                    kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
+                    takeback <train> [30m, 2h, 7d] [reason] | kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
 
 impl Server {
     /// The player with this id or name (case ignored), or why there is none.
@@ -70,6 +70,17 @@ impl Server {
         for addr in banned {
             self.kick(addr, &text, true);
         }
+    }
+
+    fn console_takeback(&mut self, arg: &str) {
+        let (train, rest) = split_word(arg);
+        let Ok(train_id) = train.parse::<u16>() else { return log("takeback <train id> [30m, 2h, 7d] [reason] (see trains)") };
+        let (first, after) = split_word(rest);
+        let (pause, reason) = match parse_duration(first) {
+            Some(d) => (Some(d), after),
+            None => (None, rest),
+        };
+        self.take_back(train_id, pause, reason);
     }
 
     pub fn status(&self) -> String {
@@ -159,6 +170,7 @@ impl Server {
                 }
                 Err(_) => log("remove <train id> (see trains)"),
             },
+            "takeback" if self.world.is_some() && !arg.is_empty() => self.console_takeback(arg),
             "kick" if !arg.is_empty() => self.console_kick(arg),
             "ban" if !arg.is_empty() => self.console_ban(arg),
             "unban" if !arg.is_empty() => log(match arg.parse::<IpAddr>() {

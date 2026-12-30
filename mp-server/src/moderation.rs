@@ -183,7 +183,21 @@ pub struct Strikes {
     max: usize,
     pause: Duration,
     given: HashMap<String, Vec<Instant>>,
-    paused: HashMap<String, Instant>,
+    paused: HashMap<String, Pause>,
+}
+
+/// How long a player may not take over a train.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wait {
+    pub left: Duration,
+    /// the host took a train back (console `takeback`), not only too many strikes
+    pub by_host: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pause {
+    until: Instant,
+    by_host: bool,
 }
 
 impl Strikes {
@@ -210,18 +224,40 @@ impl Strikes {
             return false;
         }
         self.given.remove(key);
-        self.paused.insert(key.to_string(), now + self.pause);
+        self.hold(key, now, self.pause, false);
         true
     }
 
+    /// The host's pause (console `takeback`), whatever the strikes; `duration` None: as long
+    /// as after too many strikes. Never ends one that runs longer. Returns how long the
+    /// player has to wait now, None: not at all.
+    pub fn block(&mut self, key: &str, duration: Option<Duration>) -> Option<Duration> {
+        self.block_at(key, duration, Instant::now())
+    }
+
+    fn block_at(&mut self, key: &str, duration: Option<Duration>, now: Instant) -> Option<Duration> {
+        let duration = duration.unwrap_or(self.pause);
+        if !duration.is_zero() {
+            self.hold(key, now, duration, true);
+        }
+        self.paused_at(key, now).map(|w| w.left)
+    }
+
+    fn hold(&mut self, key: &str, now: Instant, duration: Duration, by_host: bool) {
+        self.paused.retain(|_, p| p.until > now);
+        let pause = self.paused.entry(key.to_string()).or_insert(Pause { until: now, by_host: false });
+        pause.until = pause.until.max(now + duration);
+        pause.by_host |= by_host;
+    }
+
     /// How long the player still has to wait.
-    pub fn paused(&mut self, key: &str) -> Option<Duration> {
+    pub fn paused(&mut self, key: &str) -> Option<Wait> {
         self.paused_at(key, Instant::now())
     }
 
-    fn paused_at(&mut self, key: &str, now: Instant) -> Option<Duration> {
-        self.paused.retain(|_, &mut until| until > now);
-        self.paused.get(key).map(|&until| until - now)
+    fn paused_at(&mut self, key: &str, now: Instant) -> Option<Wait> {
+        self.paused.retain(|_, p| p.until > now);
+        self.paused.get(key).map(|p| Wait { left: p.until - now, by_host: p.by_host })
     }
 }
 
@@ -387,16 +423,43 @@ mod tests {
         assert!(!s.add_at("a", at(0)) && !s.add_at("a", at(20)) && !s.add_at("b", at(20)));
         assert!(!s.add_at("a", at(31)), "the first one is too long ago");
         assert!(s.add_at("a", at(32)));
-        assert_eq!(s.paused_at("a", at(33)), Some(STRIKE_PAUSE - Duration::from_secs(60)));
+        assert_eq!(s.paused_at("a", at(33)), Some(Wait { left: STRIKE_PAUSE - Duration::from_secs(60), by_host: false }));
         assert_eq!(s.paused_at("b", at(33)), None);
         assert_eq!(s.paused_at("a", at(43)), None);
         assert!(!s.add_at("a", at(44)), "counts from the start again");
         let mut s = Strikes::new(1, Duration::from_secs(120));
         assert!(s.add_at("a", at(0)), "the first one already");
-        assert_eq!((s.paused_at("a", at(1)), s.paused_at("a", at(2))), (Some(Duration::from_secs(60)), None));
+        assert_eq!((s.paused_at("a", at(1)).map(|w| w.left), s.paused_at("a", at(2))), (Some(Duration::from_secs(60)), None));
         for mut off in [Strikes::new(0, STRIKE_PAUSE), Strikes::new(3, Duration::ZERO)] {
             assert!((0..9).all(|_| !off.add_at("a", at(0))) && off.paused_at("a", at(0)).is_none(), "switched off");
         }
+    }
+
+    #[test]
+    fn the_host_pauses_a_player() {
+        let start = Instant::now();
+        let at = |min: u64| start + Duration::from_secs(min * 60);
+        let min = |m: u64| Duration::from_secs(m * 60);
+        let by_host = |m: u64| Some(Wait { left: min(m), by_host: true });
+        // strikes switched off: the host's pause works all the same
+        let mut s = Strikes::new(0, STRIKE_PAUSE);
+        assert_eq!(s.block_at("a", None, at(0)), Some(STRIKE_PAUSE));
+        assert_eq!((s.paused_at("a", at(1)), s.paused_at("b", at(1))), (by_host(9), None));
+        assert_eq!(s.paused_at("a", at(10)), None);
+        // no strike_pause: none without a duration, but a given one counts
+        let mut s = Strikes::new(3, Duration::ZERO);
+        assert_eq!((s.block_at("a", None, at(0)), s.paused_at("a", at(0))), (None, None));
+        assert_eq!(s.block_at("a", Some(min(30)), at(0)), Some(min(30)));
+        assert_eq!(s.paused_at("a", at(1)), by_host(29));
+        // never shorter than what runs already
+        assert_eq!(s.block_at("a", Some(min(5)), at(1)), Some(min(29)));
+        assert_eq!(s.block_at("a", None, at(1)), Some(min(29)), "no strike_pause: the old one stays");
+        assert_eq!(s.block_at("a", Some(min(60)), at(1)), Some(min(60)));
+        // too many strikes (of others behind the address) don't shorten it either
+        let mut s = Strikes::new(1, STRIKE_PAUSE);
+        s.block_at("a", Some(min(60)), at(0));
+        assert!(s.add_at("a", at(1)));
+        assert_eq!(s.paused_at("a", at(1)), by_host(59));
     }
 
     #[test]

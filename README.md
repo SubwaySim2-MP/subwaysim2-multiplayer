@@ -84,9 +84,14 @@ default 47820), `--ws-port` (only if TCP needs another port; 0 = off), `--bind`,
 Console commands: `say <text>`, `players`, `status`, `net` (messages and bytes per type since the last
 `net`), `trains`, `time`,
 `timescale <x>`, `weather <preset>`, `remove <train>` (takes a stuck train off the map; it comes back
-for a later run), `kick <player> [reason]`,
+for a later run), `takeback <train> [30m, 2h, 7d] [reason]`, `kick <player> [reason]`,
 `ban <player or address> [30m, 2h, 7d] [reason]`, `unban <address>`, `bans`, `quit`.
 Ctrl+C (or SIGTERM) stops it.
+
+`takeback` takes a train from the player who drives it: the AI drives on, and the player stays on
+the server, is told why if you give a reason, and can't take over a train for `strike_pause`
+(10 minutes) or the time you name. Behind a shared address, the others can't either. Players on
+your LAN, or behind a proxy the server doesn't know, can end the pause by joining again.
 
 A player is named by the id (see `players`) or the name, in quotes if it has spaces. A ban
 is for the address (of IPv6 the /64 network), 24 hours if you name no time, on this server
