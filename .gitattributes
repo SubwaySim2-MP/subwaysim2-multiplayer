@@ -2,3 +2,4 @@
 *.png binary
 *.uasset binary
 *.pak binary
+*.bat text eol=crlf

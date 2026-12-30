@@ -9,5 +9,7 @@ __pycache__/
 /mods/*/Binaries/
 /mods/*/Intermediate/
 /mods/*/Saved/
+# the path of the modding kit on this PC (tools/BuildMod.bat)
+/tools/BuildMod.local.bat
 # a host's own config (may hold a password); the example is mp-server.example.toml
 /mp-server.toml

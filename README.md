@@ -41,6 +41,11 @@ foreach ($mod in "SWS2_Multiplayer", "SWS2_MultiplayerServerExport") {
 }
 ```
 
+Then build a pak with `tools\BuildMod.bat`, or `tools\BuildMod.bat SWS2_MultiplayerServerExport`.
+Set `MODDING_KIT` to the kit's folder first, or put `set "MODDING_KIT=C:\path\to\ModdingKit"`
+into `tools\BuildMod.local.bat`. The pak ends up in the kit's `Output` folder. Use this script
+rather than the kit's own build: that one puts 155 MB of the kit's shared assets into every pak.
+
 ## The server's data
 
 The server needs two files per map. Both are made in the game by the
