@@ -90,13 +90,19 @@ Ctrl+C (or SIGTERM) stops it.
 
 `takeback` takes a train from the player who drives it: the AI drives on, and the player stays on
 the server, is told why if you give a reason, and can't take over a train for `strike_pause`
-(10 minutes) or the time you name. Behind a shared address, the others can't either. Players on
-your LAN, or behind a proxy the server doesn't know, can end the pause by joining again.
+(10 minutes) or the time you name. The pause counts for the [player key](#player-key).
 
 A player is named by the id (see `players`) or the name, in quotes if it has spaces. A ban
 is for the address (of IPv6 the /64 network), 24 hours if you name no time, on this server
 only and until it restarts. Players who come through a proxy all have its address, unless the
 server [knows the proxy](#behind-a-reverse-proxy): it then refuses to ban a player, `kick` still works.
+
+#### Player key
+
+The mod saves a random key on the player's PC (`Documents\My Games\SubwaySim 2\MP_Key.lua`) and sends it
+to every server it joins. It tells a server that a player is the same one, also under another name; it is
+no login, and a player who deletes the file gets a new one. The pauses of `takeback` and
+[strikes](#config-file) count for it. Mods older than 0.9.35, which send no key, can't join.
 
 ### Config file
 

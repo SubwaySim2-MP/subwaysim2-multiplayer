@@ -20,8 +20,8 @@ import tempfile
 import harness as H
 
 UDP_PORT, WS_PORT, RELAY_PORT, LAUNCH_RELAY_PORT = 47894, 47895, 47896, 47897
-def client(name, port):
-    c = H.Client(name, port)
+def client(name, port, before=None):
+    c = H.Client(name, port, before=before)
     # the server runs Berlin: the stand-in content manager has it
     c.ex('''local get = g_contentManager.getDataTable
       g_contentManager.getDataTable = function(self, kind, prefix, name)

@@ -861,6 +861,7 @@ async fn play(common: Arc<Common>, index: usize) -> Result<(), String> {
         rng,
         common: common.clone(),
     };
+    p.send_reliable(msg::PLAYER_KEY, Data::new().with("key", format!("{index:032x}")));
     p.send_reliable(msg::PLAYER_STATE, Data::new().with("state", 0));
     p.send_reliable(msg::PLAYER_LOOK, Data::new().with("character", "MH_Lucas"));
     for d in waiting {

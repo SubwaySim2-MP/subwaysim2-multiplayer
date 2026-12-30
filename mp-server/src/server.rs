@@ -179,6 +179,8 @@ struct Peer {
     takeovers: Bucket,
     changes: Bucket,
     uses: Bucket,
+    /// the key the player's mod saves (PLAYER_KEY), None: an older mod
+    key: Option<String>,
 }
 
 #[derive(Default, Debug)]

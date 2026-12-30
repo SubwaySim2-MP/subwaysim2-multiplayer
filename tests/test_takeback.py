@@ -1,15 +1,19 @@
 """The server console's `takeback`, end to end: the mod's real Lua client code against the
 Rust server. A player loses their train to the AI, stays on the server and may not take
-one over for a while. The pause's rules are unit tests in mp-server/src/moderation.rs.
+one over for a while. The pause counts for the key the player's mod saves: it holds after
+joining again and restarting the game. Its rules are unit tests in mp-server/src/moderation.rs.
 
   cargo build                          (debug build is enough)
   pip install lupa
   python tests/test_takeback.py [-v] [--release]
 """
+import os
+import shutil
 import sys
+import tempfile
 
 import harness as H
-from test_server import client
+from test_server import FILE_STUB, client
 
 UDP_PORT = 47886
 REFUSAL = "you may not take over a train for now, wait "
@@ -19,12 +23,26 @@ def main():
     check = H.check
     server = H.Proc("server", [H.binary("mp-server"), "--port", str(UDP_PORT), "--ws-port", "0", "--data-dir", H.DATA_DIR,
                                "--map", "Berlin", "--date", "2026-12-16", "--time", "07:00", "--timescale", "10"])
+    dirs = []
+
+    def game(name, folder=None):
+        """A game with its settings folder; the folder of another one: that game started anew."""
+        if folder is None:
+            folder = tempfile.mkdtemp(prefix="mp_key_")
+            dirs.append(folder)
+        return client(name, UDP_PORT, before=(FILE_STUB, folder.replace("\\", "/")))
+
+    def saved_key(folder):
+        with open(os.path.join(folder, "MP_Key.lua"), encoding="utf-8") as f:
+            return f.read()
+
     try:
         check(H.wait(60, lambda: server.has("Commands: ")) and server.has("takeback <train> [30m, 2h, 7d] [reason]"),
               "server up, the command is in the help")
-        a, b = client("Anna", UDP_PORT), client("Bert", UDP_PORT)
+        a, b = game("Anna"), game("Bert")
         clients = [a, b]
-        for c in clients:
+
+        def join(c):
             c.ex("MP_Session:join()")
             check(H.run(clients, 8, lambda: c.ev("MP_Session.state") == "connected"), f"{c.ev('MP_Config.PLAYER_NAME')} joined")
             c.ex('''MP_Session:setLoading(false)
@@ -38,6 +56,11 @@ def main():
               end
               tfp = { msgs = {}, showMessage = function(fp, t) table.insert(fp.msgs, t) end }
               tcab = { currentUser = "player", setCurrentUser = function(c, u) c.currentUser = u end }''')
+
+        for c in clients:
+            join(c)
+        key = saved_key(dirs[1])
+        check(len(key.split('"')[1]) == 32 and key != saved_key(dirs[0]), "each game saves a key of its own")
         check(H.run(clients, 10, lambda: (b.ev("MP_World.trainCount") or 0) > 10), "trains arrive")
 
         def standing_train():
@@ -86,6 +109,52 @@ def main():
         text = "The server has taken your train back. You can take over a train again in 2 h"
         check(H.run(clients, 3, lambda: any(text in l for l in a.logs())), "no reason, no colon")
 
+        print("== the pause stays with the player")
+        def refused(c, what):
+            tid = standing_train()
+            ok = tid is not None and not take_over(c, tid) and REFUSAL in (c.ev("tfp.msgs[1]") or "")
+            check(ok, f"{what} ({c.ev('tfp.msgs[1]')})")
+
+        def leave(c):
+            c.ex("MP_Session:stop('test')")
+            check(H.wait(5, lambda: server.count("Bert left.") > left, clients), "Bert left")
+
+        left = server.count("Bert left.")
+        leave(b)
+        join(b)
+        refused(b, "refused after joining again")
+        left = server.count("Bert left.")
+        leave(b)
+        clients.remove(b)
+        b = game("Bert", dirs[1])      # the same PC, the game started anew
+        b.ex("MP_Session.playerName = 'Someone else'")
+        clients.append(b)
+        join(b)
+        check(said("Someone else joined"), "back under another name")
+        refused(b, "refused after restarting the game and changing the name")
+        check(saved_key(dirs[1]) == key, "the key stayed")
+        # another player behind the same address (and with the same name)
+        c = game("Bert")
+        clients.append(c)
+        join(c)
+        H.run(clients, 3, lambda: (c.ev("MP_World.trainCount") or 0) > 10)
+        tid = standing_train()
+        check(tid is not None and take_over(c, tid), "another PC with the same name may")
+
+        print("== no way around the key")
+        old = game("Olga")
+        old.ex("MP_Config.MOD_VERSION = '0.9.34'; MP_Session:join()")
+        H.run(clients + [old], 8, lambda: old.ev("MP_Session.role") is None)
+        check("is too old" in (old.ev("MP_Session.lastStopReason") or ""), "a mod from before the key can't join")
+        keyless = game("Nokey")
+        keyless.ex("MP_Session.playerKey = function() return nil end")
+        clients.append(keyless)
+        join(keyless)
+        H.run(clients, 3, lambda: (keyless.ev("MP_World.trainCount") or 0) > 10)
+        tid = standing_train()
+        check(tid is not None and not take_over(keyless, tid) and "sent no player key" in (keyless.ev("tfp.msgs[1]") or ""),
+              "without a key no take-over")
+
         print("== nothing to take")
         unknown = 65000
         server.command(f"takeback {unknown}")
@@ -96,6 +165,8 @@ def main():
         check(said("takeback <train id> [30m, 2h, 7d] [reason] (see trains)"), "not a train id")
     finally:
         server.stop()
+        for folder in dirs:
+            shutil.rmtree(folder, ignore_errors=True)
 
     return H.result()
 

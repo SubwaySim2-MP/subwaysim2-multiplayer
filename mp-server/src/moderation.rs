@@ -176,8 +176,7 @@ impl Bans {
     }
 }
 
-/// Who may not take over a train for now, by `key`: the address, or the player where that says
-/// nothing.
+/// Who may not take over a train for now, by the player's `key`.
 pub struct Strikes {
     /// this many are once too often, 0: never
     max: usize,
@@ -455,7 +454,7 @@ mod tests {
         assert_eq!(s.block_at("a", Some(min(5)), at(1)), Some(min(29)));
         assert_eq!(s.block_at("a", None, at(1)), Some(min(29)), "no strike_pause: the old one stays");
         assert_eq!(s.block_at("a", Some(min(60)), at(1)), Some(min(60)));
-        // too many strikes (of others behind the address) don't shorten it either
+        // too many strikes don't shorten it either
         let mut s = Strikes::new(1, STRIKE_PAUSE);
         s.block_at("a", Some(min(60)), at(0));
         assert!(s.add_at("a", at(1)));

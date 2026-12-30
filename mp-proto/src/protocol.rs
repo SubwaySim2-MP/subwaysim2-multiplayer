@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 29;
+pub const PROTOCOL_VERSION: u16 = 30;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -31,6 +31,7 @@ pub mod msg {
     pub const PLAYER_LIST: u8 = 20;
     pub const CHAT: u8 = 21;
     pub const PLAYER_STATE: u8 = 22;
+    pub const PLAYER_KEY: u8 = 23;
     pub const TRAIN_SPAWN: u8 = 31;
     pub const TRAIN_REMOVE: u8 = 32;
     pub const TRAIN_STOP: u8 = 33;
@@ -107,6 +108,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::MAP_CHECK, "MAP_CHECK"),
     (msg::PLAYER_IDLE, "PLAYER_IDLE"),
     (msg::PLAYER_USE, "PLAYER_USE"),
+    (msg::PLAYER_KEY, "PLAYER_KEY"),
 ];
 
 pub fn name(t: u8) -> String {
@@ -222,6 +224,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
             ("players", U8),
             ("maxPlayers", U8),
         ],
+        // v30: the key the player's mod saves, once after joining
+        msg::PLAYER_KEY => &[("key", Str)],
         msg::JOIN_REQUEST => &[
             ("nonce", U32),
             ("version", U16),

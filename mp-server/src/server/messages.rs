@@ -163,6 +163,7 @@ impl Server {
             takeovers: bucket(LIMIT_TAKEOVERS),
             changes: bucket(LIMIT_CHANGES),
             uses: bucket(LIMIT_USES),
+            key: None,
         };
         let name = peer.name.clone();
         self.peers.insert(addr, peer);
@@ -208,6 +209,13 @@ impl Server {
                     }
                 }
             }
+            msg::PLAYER_KEY => {
+                let key = data.str("key");
+                // once: who could change it could shed a pause
+                if peer.key.is_none() && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    peer.key = Some(key.to_ascii_lowercase());
+                }
+            }
             msg::PLAYER_STATE if data.int("state") == 2 => {} // at the controls: counted above
             msg::PLAYER_STATE => {
                 // who drives has loaded the map: no long silence with a train in their hands
@@ -219,13 +227,14 @@ impl Server {
             msg::TAKEOVER_REQUEST => {
                 let train_id = data.int("trainId") as u16;
                 let (hurried, loading) = (!peer.takeovers.take(), peer.loading);
-                let key = self.strike_key(addr, pid);
-                let (ok, reason, out) = match (self.strikes.paused(&key), self.world.as_mut()) {
+                let key = peer.key.clone();
+                let (ok, reason, out) = match (key.as_deref().and_then(|k| self.strikes.paused(k)), self.world.as_mut()) {
                     _ if hurried => (false, "too many requests, wait a moment".to_string(), vec![]),
                     // a train would wait up to LOADING_TIMEOUT for a player who is gone
                     _ if loading => (false, "your map is still loading".to_string(), vec![]),
+                    // pauses count for the key: without one there would be none
+                    _ if key.is_none() => (false, "your multiplayer mod sent no player key".to_string(), vec![]),
                     (Some(wait), _) => {
-                        // the first is also true for others behind the address whose train was never touched
                         let why = if wait.by_host { "you may not take over a train for now" } else { "your trains held up the others too often" };
                         (false, format!("{why}, wait {}", describe_duration(wait.left)), vec![])
                     }

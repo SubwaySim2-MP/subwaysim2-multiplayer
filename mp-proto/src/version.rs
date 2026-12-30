@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 /// The oldest mod this server works with. Raise it when a change in the mod's scripts is
 /// needed although the protocol stays the same (a protocol change turns down older mods on
 /// its own). A host can ask for a newer one with `min_mod_version` in mp-server.toml.
-pub const MIN_MOD_VERSION: &str = "0.9.17";
+pub const MIN_MOD_VERSION: &str = "0.9.35";
 
 /// "0.9.10" -> [0, 9, 10]; None if it is no version. Zeros at the end don't count.
 fn parse(version: &str) -> Option<Vec<u32>> {

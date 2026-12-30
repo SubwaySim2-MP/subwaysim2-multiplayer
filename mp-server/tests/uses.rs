@@ -287,6 +287,7 @@ impl Client {
         let mut c = Client { ws, seq: 0, seen: HashSet::new() };
         let d = Data::new().with("nonce", nonce).with("version", PROTOCOL_VERSION).with("playerName", "Carl").with("mapName", "");
         c.send(msg::JOIN_REQUEST, d.with("modVersion", "1.0").with("mapCheck", ""), false).await;
+        c.send(msg::PLAYER_KEY, Data::new().with("key", "0123456789abcdef0123456789abcdef"), true).await;
         c
     }
 

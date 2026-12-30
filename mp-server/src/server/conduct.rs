@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use mp_proto::{msg, Data};
 
 use super::{log, sanitize, PeerAddr, Server, LOADING_TIMEOUT, MAX_CHAT_LENGTH};
-use crate::moderation::{address_key, describe_duration, is_local};
+use crate::moderation::describe_duration;
 use crate::world::traffic::Offence;
 
 /// s before a player who does nothing is removed, they are asked whether they are there
@@ -15,18 +15,14 @@ const AFK_WARNING: f64 = 120.0;
 impl Server {
     // -- moderation ------------------------------------------------------------------------
 
-    /// Who a player's strikes count for: the address, so that joining again doesn't help.
-    pub(super) fn strike_key(&self, addr: PeerAddr, player: u16) -> String {
-        match self.ip_of(addr).filter(|&ip| !is_local(ip)) {
-            Some(ip) => address_key(ip).to_string(),
-            None => format!("player {player}"),
-        }
-    }
-
     /// Players who hold up the others (see `traffic::Offence`): warned, or their train is
     /// taken back; who does it again and again has to wait for the next one.
     pub(super) fn on_offence(&mut self, player: u16, train_id: u16, what: Offence) {
-        let Some((addr, name)) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone())) else { return };
+        // who drives has a key (TAKEOVER_REQUEST)
+        let Some((addr, name, Some(key))) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone(), p.key.clone()))
+        else {
+            return;
+        };
         let why = match what {
             Offence::Astray => {
                 log(format!("{name} drives train {train_id} where it has no way"));
@@ -41,7 +37,6 @@ impl Server {
         };
         log(format!("{name}'s train {train_id} {why}"));
         // what follows a warning that counted already doesn't count again
-        let key = self.strike_key(addr, player);
         let too_often = what != Offence::Stalled && self.strikes.add(&key);
         if what == Offence::Idle && !too_often {
             return; // the AI drives in the player's game
@@ -67,14 +62,16 @@ impl Server {
         let Some(w) = self.world.as_mut() else { return };
         let Some(train) = w.traffic.trains.get(&train_id) else { return log(format!("No train {train_id} on the map (see trains)")) };
         let Some(player) = train.driver else { return log(format!("Nobody drives train {train_id}, the AI has it already")) };
-        let Some((addr, name)) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone())) else { return };
+        let Some((addr, name, Some(key))) = self.peers.values().find(|p| p.id == player).map(|p| (p.addr, p.name.clone(), p.key.clone()))
+        else {
+            return;
+        };
         let (ok, out) = w.hand_back(Some(player), train_id);
         self.world_log();
         self.send_world(out);
         if !ok {
             return;
         }
-        let key = self.strike_key(addr, player);
         let wait = self.strikes.block(&key, pause).map(describe_duration);
         let (note, text) = match wait {
             Some(wait) => (format!(", who can't take over a train for {wait}"), format!(". You can take over a train again in {wait}")),

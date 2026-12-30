@@ -17,7 +17,7 @@
 --
 -- Author:	divadsn
 -- Date:	15/12/2026
--- Updated: divadsn - 30/12/2026 (PLAYER_PLACES, protocol 29)
+-- Updated: divadsn - 30/12/2026 (PLAYER_KEY, protocol 30)
 --
 --
 
@@ -39,6 +39,7 @@ MP_Msg = {
 	PLAYER_LIST		= 20,	-- server -> clients
 	CHAT			= 21,	-- both directions (server relays)
 	PLAYER_STATE	= 22,	-- client -> server: loading (long timeout), playing, or somebody is at the controls
+	PLAYER_KEY		= 23,	-- client -> server, once after joining: the player's saved key (MP_Session.playerKey)
 	TRAIN_SPAWN		= 31,	-- server -> clients: a train appeared (AI traffic)
 	TRAIN_REMOVE	= 32,	-- server -> clients: a train left the world (reason: 0 finished, 1 stuck, 2 taken over)
 	TRAIN_STOP		= 33,	-- server -> clients: a train stopped (doors open or not), load after people got off, trip and stop
@@ -154,6 +155,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.MAP_CHECK]		= { {"segments", "str"}, {"length", "fix"}, {"signals", "str"} },
 	-- seconds until the local AI is to drive, 0: now (MP_Takeover:onIdle)
 	[MP_Msg.PLAYER_IDLE]	= { {"trainId", "u16"}, {"seconds", "u16"} },
+	-- the player's saved key (v30)
+	[MP_Msg.PLAYER_KEY]		= { {"key", "str"} },
 	[MP_Msg.PLAYER_LOOK]	= { {"playerId", "u16"}, {"character", "str"} },
 	[MP_Msg.TRAIN_REMOVE]	= { {"trainId", "u16"}, {"reason", "u8"} },
 	[MP_Msg.WORLD_CLOCK]	= { {"day", "u32"}, {"minute", "fix"}, {"timescale", "fix"}, {"weather", "u8"}, {"serverTime", "u32"} },

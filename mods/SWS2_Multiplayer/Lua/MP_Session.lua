@@ -133,6 +133,28 @@ function MP_Session.getPlayerName()
 	return MP_Session.playerName;
 end;
 
+--- This player's own key: random, made once and saved (MP_Key.lua), and sent to every server
+--- joined. The server counts its pauses for it (strikes, takeback); without it, no take-over.
+---@return string
+function MP_Session.playerKey()
+	local saved = MP_Gate.loadSettings("MP_Key");
+	if saved ~= nil and type(saved.key) == "string" and #saved.key == 32 and saved.key:match("^%x+$") then
+		MP_Session.key = saved.key;
+	elseif MP_Session.key == nil then
+		local random = MP_Identity.generator(tostring(os.time()) .. tostring(nowMs()) .. tostring({})
+			.. tostring(math.random()) .. tostring(os.clock()));
+		local digits = {};
+		for i = 1, 32 do
+			digits[i] = string.format("%x", random(0, 15));
+		end;
+		MP_Session.key = table.concat(digits);		-- kept for this run, should saving fail
+		if File ~= nil and File.saveSettings ~= nil then
+			pcall(File.saveSettings, "MP_Key", string.format("return { key = %q };", MP_Session.key));
+		end;
+	end;
+	return MP_Session.key;
+end;
+
 function MP_Session.getMapName()
 	if g_scenario ~= nil and g_scenario.mapName ~= nil then
 		return tostring(g_scenario.mapName);
@@ -364,6 +386,12 @@ function MP_Session:onMessage(connection, msgType, data)
 			self.pingSeq			= 0;
 			self.pings				= {};		-- seq -> own time it was sent (ms)
 			self.clock				= nil;
+			local ok, key = pcall(MP_Session.playerKey);
+			if ok and key ~= nil then
+				MP_Net:sendReliable(connection, MP_Msg.PLAYER_KEY, { key = key });
+			elseif not ok then
+				MP_Session.notify("No player key: %s", tostring(key));
+			end;
 			MP_Session.notify("Joined '%s' as player %d. Server map: %s, world time %s.",
 				data.serverName, data.playerId, data.mapName ~= "" and data.mapName or "-",
 				os.date("!%Y-%m-%d %H:%M:%S", data.worldTime));
