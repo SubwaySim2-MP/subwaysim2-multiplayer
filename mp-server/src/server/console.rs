@@ -9,7 +9,7 @@ use super::{log, sanitize, Event, Peer, PeerAddr, Server, MAX_CHAT_LENGTH};
 use crate::moderation::{self, address_key, describe_duration, is_local, parse_duration, split_word};
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset};
 
-pub(super) const HELP: &str = "Commands: say <text> | players | status | net | trains | time | timescale <x> | weather <preset> | \
+pub(super) const HELP: &str = "Commands: say <text> | players | status | net | trains | time | timescale <x> | weather <preset> | remove <train> | \
                     kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
 
 impl Server {
@@ -147,6 +147,17 @@ impl Server {
                     self.send_world(out);
                     log(format!("Weather now {}", weather_name(p)));
                 }
+            },
+            "remove" if self.world.is_some() && !arg.is_empty() => match arg.parse::<u16>() {
+                Ok(id) => {
+                    let (removed, out) = self.world.as_mut().unwrap().remove_train(id);
+                    self.send_world(out);
+                    log(match removed {
+                        Ok(train) => format!("Removed train {id} ({train})"),
+                        Err(e) => e,
+                    });
+                }
+                Err(_) => log("remove <train id> (see trains)"),
             },
             "kick" if !arg.is_empty() => self.console_kick(arg),
             "ban" if !arg.is_empty() => self.console_ban(arg),

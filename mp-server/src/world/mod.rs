@@ -196,6 +196,12 @@ impl World {
         (ok, reason, out)
     }
 
+    /// The console's `remove`.
+    pub fn remove_train(&mut self, train_id: u16) -> (Result<String, String>, Vec<Out>) {
+        let removed = self.traffic.remove_by_hand(train_id);
+        (removed, self.drain_events())
+    }
+
     pub fn hand_back(&mut self, player_id: Option<u16>, train_id: u16) -> (bool, Vec<Out>) {
         let ok = self.traffic.hand_back(train_id, player_id);
         if ok {

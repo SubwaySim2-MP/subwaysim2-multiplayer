@@ -608,6 +608,19 @@ impl Traffic {
         Err(Some(train))
     }
 
+    /// Takes a train off the map as if it were stuck: it comes back for a later run (the
+    /// console's `remove`). What it was, or why not.
+    pub fn remove_by_hand(&mut self, id: u16) -> Result<String, String> {
+        match self.trains.get(&id) {
+            None => return Err(format!("No train {id} on the map (see trains)")),
+            Some(t) if t.driver.is_some() => return Err(format!("A player drives train {id}")),
+            Some(_) => {}
+        }
+        let mut train = self.trains.remove(&id).unwrap();
+        self.remove(&mut train, RemoveReason::Stuck);
+        Ok(train.describe())
+    }
+
     pub(super) fn remove(&mut self, train: &mut Train, reason: RemoveReason) {
         // its routes stay locked for their release time, as in the game
         let now = self.clock.minutes;

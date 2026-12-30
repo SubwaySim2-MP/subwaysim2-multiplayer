@@ -78,7 +78,8 @@ default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD
 `--map-file`, `--data-file`.
 Console commands: `say <text>`, `players`, `status`, `net` (messages and bytes per type since the last
 `net`), `trains`, `time`,
-`timescale <x>`, `weather <preset>`, `kick <player> [reason]`,
+`timescale <x>`, `weather <preset>`, `remove <train>` (takes a stuck train off the map; it comes back
+for a later run), `kick <player> [reason]`,
 `ban <player or address> [30m, 2h, 7d] [reason]`, `unban <address>`, `bans`, `quit`.
 Ctrl+C (or SIGTERM) stops it.
 
