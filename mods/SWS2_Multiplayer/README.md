@@ -61,6 +61,9 @@ Too much honking? **Other Players' Horns** in the game's settings (System, Multi
 the horns of trains other players drive off, for you alone. Like the key above, it is there once you are
 on a server.
 
+On New Year's Eve, from 18:00 to 02:00 on the server's clock, rockets go up beside outdoor
+track. **New Year's Eve Fireworks** in the same place turns them off, for you alone.
+
 Texts are the game's own where it has them, in every language of the game; the
 mod's few own texts are in English and German.
 

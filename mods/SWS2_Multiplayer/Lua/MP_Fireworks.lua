@@ -14,7 +14,8 @@
 -- it. Rockets start only on a side of a track with no other track close by: beside the
 -- outer tracks, never between the tracks of a station or a depot. A probe downwards puts
 -- them on the ground, as the track beside them may be on a bridge.
--- The mod's blueprint removes its rockets itself (Initial Life Span).
+-- The mod's blueprint ends its rockets itself: it stops launching after 30 s, so that
+-- those in the air still burst, and is removed 15 s later (Initial Life Span).
 --
 --
 -- Author:	divadsn
@@ -26,12 +27,12 @@ MP_Fireworks = MP_Fireworks or {};
 
 -- { minutes from midnight, seconds between two fireworks within sight }
 MP_Fireworks.SCHEDULE = { { -360, 120 }, { -180, 90 }, { -60, 45 }, { -30, 30 }, { -5, 12 }, { -1, 6 }, { 0, 1 },
-	{ 20, 1 }, { 60, 10 }, { 120, 40 } };
+	{ 10, 1 }, { 20, 2.5 }, { 30, 6 }, { 45, 15 }, { 60, 30 }, { 90, 60 }, { 120, 120 } };
 
 -- A rocket battery. Actor.spawn returns nil for the game's firework blueprint, which is a
 -- plain actor: the mod's own is a LuaActor that carries it as a child actor.
 MP_Fireworks.BLUEPRINT	= "/SWS2_Multiplayer/Fireworks/BP_MP_FireworkRocket.BP_MP_FireworkRocket";
-MP_Fireworks.LIFE		= 30;		-- s, the blueprint's Initial Life Span
+MP_Fireworks.LIFE		= 45;		-- s, the blueprint's Initial Life Span: it launches for 30 of them
 MP_Fireworks.NEAR		= 30;		-- m from the track
 MP_Fireworks.FAR		= 120;
 MP_Fireworks.CLEAR		= 25;		-- m kept from the next track beyond
@@ -46,7 +47,7 @@ MP_Fireworks.SLOT			= 2;		-- s of world time
 MP_Fireworks.SAMPLE			= 25;		-- m between places on the track
 MP_Fireworks.TRACK_SAMPLE	= 10;		-- m between the points other tracks are known by
 MP_Fireworks.MOUTH			= 30;		-- m kept away from tunnel mouths
-MP_Fireworks.MAX_ALIVE		= 40;
+MP_Fireworks.MAX_ALIVE		= 70;
 MP_Fireworks.MAX_STEP		= 10;		-- s of world time: after a longer jump nothing is caught up
 
 local function log(fmt, ...)
@@ -309,6 +310,11 @@ function MP_Fireworks:update()
 		return;
 	end;
 	self:forget();
+	-- turned off in the settings: nothing new, the ones there end by themselves
+	if not MP_Settings.get("MP_showFireworks") then
+		self.last = nil;		-- switched on again, nothing is caught up
+		return;
+	end;
 
 	local day, minute = MP_World:getTime();
 	if day == nil then

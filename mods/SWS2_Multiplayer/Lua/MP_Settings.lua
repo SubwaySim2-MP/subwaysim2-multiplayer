@@ -28,6 +28,7 @@ local OFF_ON = { { name = "$ui_Settings_Off", value = false }, { name = "$ui_Set
 
 MP_Settings.LIST = {
 	{ name = "MP_hearHorns", default = true, values = OFF_ON },		-- the horns of other players' trains (MP_Vehicle)
+	{ name = "MP_showFireworks", default = true, values = OFF_ON },	-- New Year's Eve (MP_Fireworks)
 };
 
 local function find(name)

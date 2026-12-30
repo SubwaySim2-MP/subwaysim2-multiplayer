@@ -3,7 +3,7 @@
 A LuaJIT state per client with stand-ins of the game. The track: 2 km outdoors along the
 x axis (both directions, as the game lists them) and 2 km in a tunnel next to it.
 
-The schedule over the evening, only places beside outdoor track, only the outer side of
+The setting that turns them off, the schedule over the evening, only places beside outdoor track, only the outer side of
 parallel tracks, a junction no louder than a line, two clients with different frame timing
 fire the same ones, the limit, a failing spawn and leaving the session.
 
@@ -23,6 +23,8 @@ g_scenario = {}
 MP_Net = { now = function() return clock end, log = function(fmt, ...) table.insert(logs, string.format(fmt, ...)) end }
 MP_Gate = { addListener = function() end }
 MP_Session = { state = "connected" }
+wanted = true
+MP_Settings = { get = function(name) assert(name == "MP_showFireworks") return wanted end }
 active = true
 MP_Puppets = { isActive = function() return active end }
 world = { day = 0, seconds = 0 }
@@ -226,13 +228,24 @@ run(lua, 70)
 g = lua.globals()
 alive = lua.eval("#MP_Fireworks.alive")
 check("old ones forgotten", alive < len(g.spawned), f"{alive} of {len(g.spawned)} counted")
-check("never more than the limit", alive <= 40)
+check("never more than the limit", alive <= g.MP_Fireworks.MAX_ALIVE)
 g.MP_Session.state = None
 run(lua, 1)
 check("session over: nothing kept", lua.eval("#MP_Fireworks.alive == 0 and MP_Fireworks.cells == nil"))
 lua.execute('MP_Session.state = "connected" spawned = {}')
 run(lua, 30)
 check("works again in the next one", len(g.spawned) > 0)
+
+# turned off in the settings
+lua = client()
+g = lua.globals()
+g.wanted = False
+check("turned off: nothing", count_in(lua, 0, 1, date=(2027, 1, 1)) == 0)
+g.wanted = True
+run(lua, 0.1)
+check("on again: nothing caught up", len(g.spawned) <= 2, f"{len(g.spawned)}")
+run(lua, 30)
+check("and then they go on", len(g.spawned) > 10, f"{len(g.spawned)}")
 
 # a game that can't spawn them: one try
 lua = client()

@@ -676,7 +676,7 @@ def main():
                   f"{kind}: on at first: heard ({'added after the game loaded its settings' if late == 'true' else 'added before'})")
         check(g.page() == "language", f"{kind}: singleplayer's System page is as it was ({g.page()})")
         lua.execute("MP_Settings.show(); MP_Settings.show()")
-        check(g.page() == "[General] language [Multiplayer] MP_hearHorns", f"{kind}: a section of its own in multiplayer ({g.page()})")
+        check(g.page() == "[General] language [Multiplayer] MP_hearHorns MP_showFireworks", f"{kind}: a section of its own in multiplayer ({g.page()})")
         lua.execute("choose(1)")
         sent = len(g.sent)
         check(honk() == 0 and len(g.sent) > sent, f"{kind}: off: silent here, the driver's client still sends it")
