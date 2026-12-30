@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use mp_proto::auth::key_tag;
 use mp_proto::{msg, version, Data, Val, PROTOCOL_VERSION};
 
 use super::{bucket, log, now_ms, sanitize, Channel, Peer, PeerAddr, Server, LIMIT_CHANGES, LIMIT_CHAT, LIMIT_TAKEOVERS, LIMIT_USES, MAX_CHAT_LENGTH, MAX_NAME_LENGTH};
@@ -96,7 +97,7 @@ impl Server {
             log(format!("Rejected join from {}: {reason}", s.describe(addr)));
         };
         let ip = self.ip_of(addr);
-        if let Some(reason) = ip.and_then(|ip| self.bans.check(ip)) {
+        if let Some(reason) = self.bans.check(ip, None) {
             reject(self, reason, true);
             return;
         }
@@ -213,7 +214,13 @@ impl Server {
                 let key = data.str("key");
                 // once: who could change it could shed a pause
                 if peer.key.is_none() && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    peer.key = Some(key.to_ascii_lowercase());
+                    let key = key.to_ascii_lowercase();
+                    peer.key = Some(key.clone());
+                    log(format!("{pname} is player #{}", key_tag(&key)));
+                    // the key only comes after the join
+                    if let Some(text) = self.bans.check(None, Some(&key)) {
+                        self.kick(addr, &text, true);
+                    }
                 }
             }
             msg::PLAYER_STATE if data.int("state") == 2 => {} // at the controls: counted above

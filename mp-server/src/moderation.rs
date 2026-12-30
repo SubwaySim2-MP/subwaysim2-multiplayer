@@ -132,32 +132,49 @@ pub fn split_word(text: &str) -> (&str, &str) {
 
 #[derive(Debug, Clone)]
 struct Ban {
+    /// by `address_key`; None: by the key only (a local address says nothing)
+    ip: Option<IpAddr>,
+    /// the player's saved key; None: a ban of an address
+    key: Option<String>,
     until: Instant,
     /// who it was meant for
     name: String,
     reason: String,
 }
 
+/// A ban keeps out who has the address or the key: a new name, or one of the two new, doesn't
+/// help.
 #[derive(Default)]
 pub struct Bans {
-    bans: HashMap<IpAddr, Ban>,
+    bans: Vec<Ban>,
 }
 
 impl Bans {
-    pub fn add(&mut self, ip: IpAddr, duration: Duration, name: &str, reason: &str) {
+    pub fn add(&mut self, ip: Option<IpAddr>, key: Option<&str>, duration: Duration, name: &str, reason: &str) {
         let until = Instant::now() + duration.min(BAN_MAX);
-        self.bans.insert(address_key(ip), Ban { until, name: name.into(), reason: reason.into() });
+        let (ip, key) = (ip.map(address_key), key.map(str::to_string));
+        self.bans.retain(|b| b.ip != ip || b.key != key); // the same again: the new time counts
+        self.bans.push(Ban { ip, key, until, name: name.into(), reason: reason.into() });
     }
 
-    pub fn remove(&mut self, ip: IpAddr) -> bool {
-        self.bans.remove(&address_key(ip)).is_some()
+    /// Lifts the bans of an address, or of the player with that name. False: there were none.
+    pub fn remove(&mut self, who: &str) -> bool {
+        self.expire(Instant::now());
+        let before = self.bans.len();
+        match who.parse::<IpAddr>() {
+            Ok(ip) => self.bans.retain(|b| b.ip != Some(address_key(ip))),
+            Err(_) => self.bans.retain(|b| b.name.to_lowercase() != who.to_lowercase()),
+        }
+        self.bans.len() < before
     }
 
     /// What a banned player is told, None: not banned.
-    pub fn check(&mut self, ip: IpAddr) -> Option<String> {
+    pub fn check(&mut self, ip: Option<IpAddr>, key: Option<&str>) -> Option<String> {
         let now = Instant::now();
-        self.bans.retain(|_, b| b.until > now);
-        self.bans.get(&address_key(ip)).map(|b| {
+        self.expire(now);
+        let ip = ip.map(address_key);
+        let hits = |b: &&Ban| (ip.is_some() && b.ip == ip) || (key.is_some() && b.key.as_deref() == key);
+        self.bans.iter().filter(hits).max_by_key(|b| b.until).map(|b| {
             let reason = if b.reason.is_empty() { String::new() } else { format!(": {}", b.reason) };
             format!("You are banned from this server for another {}{reason}", describe_duration(b.until - now))
         })
@@ -165,14 +182,21 @@ impl Bans {
 
     pub fn list(&mut self) -> Vec<String> {
         let now = Instant::now();
-        self.bans.retain(|_, b| b.until > now);
+        self.expire(now);
         let mut lines: Vec<String> = self
             .bans
             .iter()
-            .map(|(ip, b)| format!("  {ip}  {}  another {}  {}", b.name, describe_duration(b.until - now), b.reason).trim_end().to_string())
+            .map(|b| {
+                let ip = b.ip.map_or("-".to_string(), |ip| ip.to_string());
+                format!("  {ip}  {}  another {}  {}", b.name, describe_duration(b.until - now), b.reason).trim_end().to_string()
+            })
             .collect();
         lines.sort();
         lines
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.bans.retain(|b| b.until > now);
     }
 }
 
@@ -405,13 +429,35 @@ mod tests {
     #[test]
     fn bans_by_address() {
         let mut b = Bans::default();
-        b.add(ip("203.0.113.7"), Duration::from_secs(3600), "Carl", "blocks the line");
-        assert_eq!(b.check(ip("::ffff:203.0.113.7")).as_deref(), Some("You are banned from this server for another 60 min: blocks the line"));
-        assert!(b.check(ip("203.0.113.8")).is_none());
+        b.add(Some(ip("203.0.113.7")), None, Duration::from_secs(3600), "Carl", "blocks the line");
+        assert_eq!(
+            b.check(Some(ip("::ffff:203.0.113.7")), None).as_deref(),
+            Some("You are banned from this server for another 60 min: blocks the line")
+        );
+        assert!(b.check(Some(ip("203.0.113.8")), Some("k")).is_none() && b.check(None, None).is_none());
         assert!(b.list().len() == 1 && b.list()[0].contains("Carl"));
-        assert!(b.remove(ip("203.0.113.7")) && !b.remove(ip("203.0.113.7")));
-        b.add(ip("203.0.113.9"), Duration::ZERO, "Dora", "");
-        assert!(b.check(ip("203.0.113.9")).is_none() && b.list().is_empty(), "over");
+        assert!(b.remove("203.0.113.7") && !b.remove("203.0.113.7"));
+        b.add(Some(ip("203.0.113.9")), None, Duration::ZERO, "Dora", "");
+        assert!(b.check(Some(ip("203.0.113.9")), None).is_none() && b.list().is_empty(), "over");
+    }
+
+    #[test]
+    fn bans_by_key() {
+        let hour = Duration::from_secs(3600);
+        let mut b = Bans::default();
+        b.add(Some(ip("203.0.113.7")), Some("abc"), hour, "Carl", "");
+        assert!(b.check(Some(ip("203.0.113.8")), Some("abc")).is_some(), "a new address doesn't help");
+        assert!(b.check(Some(ip("203.0.113.7")), Some("new")).is_some(), "nor a new key");
+        assert!(b.check(Some(ip("203.0.113.8")), Some("new")).is_none());
+        b.add(None, Some("lan"), hour, "Dora", "");
+        assert!(b.check(None, Some("lan")).is_some() && b.check(None, Some("other")).is_none(), "by the key alone");
+        assert!(b.check(Some(ip("192.168.0.2")), None).is_none() && b.list().iter().any(|l| l.starts_with("  -  Dora")));
+        assert!(b.remove("dora") && b.check(None, Some("lan")).is_none(), "lifted by name");
+        assert!(b.remove("Carl") && b.list().is_empty());
+        // the longest one counts
+        b.add(None, Some("abc"), 2 * hour, "Carl", "long");
+        b.add(Some(ip("203.0.113.7")), None, hour, "-", "short");
+        assert!(b.check(Some(ip("203.0.113.7")), Some("abc")).unwrap().ends_with("long"));
     }
 
     #[test]

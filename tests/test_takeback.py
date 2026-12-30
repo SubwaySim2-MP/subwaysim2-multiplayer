@@ -155,6 +155,23 @@ def main():
         check(tid is not None and not take_over(keyless, tid) and "sent no player key" in (keyless.ev("tfp.msgs[1]") or ""),
               "without a key no take-over")
 
+        print("== ban by the key")
+        def tags(name):
+            return {l.rsplit("#", 1)[1].strip() for l in server.lines if f"{name} is player #" in l}
+
+        check(len(tags("Someone else")) == 1 and tags("Someone else") <= tags("Bert"), "the log shows it is the same player")
+        server.command("ban Anna 1h griefing")
+        check(H.run(clients, 5, lambda: a.ev("MP_Session.role") is None), "Anna is banned, though her address is local")
+        a.ex("MP_Session.playerName = 'Annabel'; MP_Session:join()")
+        H.run(clients, 8, lambda: said("Annabel joined") and a.ev("MP_Session.role") is None)
+        check("You are banned" in (a.ev("MP_Session.lastStopReason") or "") and a.ev("MP_Session.role") is None,
+              "a new name doesn't help")
+        check(c.ev("MP_Session.state") == "connected", "the others at that address stay")
+        server.command("unban Anna")
+        check(said("Anna may join again"), "unban by name")
+        a.ex("MP_Session:join()")
+        check(H.run(clients, 10, lambda: a.ev("MP_Session.state") == "connected"), "and she is back")
+
         print("== nothing to take")
         unknown = 65000
         server.command(f"takeback {unknown}")

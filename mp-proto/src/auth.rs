@@ -44,6 +44,12 @@ pub fn verify(password: &str, nonce: &str, proof: &str) -> bool {
     }
 }
 
+/// A short name for a player's key, for the host: tells the same player under any name,
+/// without giving the key away.
+pub fn key_tag(key: &str) -> String {
+    hex(&<Sha256 as sha2::Digest>::digest(key.as_bytes())[..3])
+}
+
 /// A nonce from 32 random bytes.
 pub fn nonce_from(bytes: &[u8; 32]) -> String {
     hex(bytes)

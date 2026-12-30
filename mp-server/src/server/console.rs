@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 
+use mp_proto::auth::key_tag;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::meter::Meter;
@@ -10,7 +11,7 @@ use crate::moderation::{self, address_key, describe_duration, is_local, parse_du
 use crate::world::{fmt_g, weather_name, weather_names, weather_preset};
 
 pub(super) const HELP: &str = "Commands: say <text> | players | status | net | trains | time | timescale <x> | weather <preset> | remove <train> | \
-                    takeback <train> [30m, 2h, 7d] [reason] | kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address> | bans | quit";
+                    takeback <train> [30m, 2h, 7d] [reason] | kick <player> [reason] | ban <player or address> [30m, 2h, 7d] [reason] | unban <address or name> | bans | quit";
 
 impl Server {
     /// The player with this id or name (case ignored), or why there is none.
@@ -45,30 +46,30 @@ impl Server {
             None => (moderation::BAN_DEFAULT, rest),
         };
         let reason = sanitize(reason, MAX_CHAT_LENGTH);
-        let (ip, name) = match who.parse::<IpAddr>() {
-            Ok(ip) => (ip, "-".to_string()),
+        let (ip, key, name) = match who.parse::<IpAddr>() {
+            Ok(ip) => (Some(ip), None, "-".to_string()),
             Err(_) => {
                 let addr = match self.find_player(who) {
                     Ok(addr) => addr,
                     Err(e) => return log(e),
                 };
-                let (Some(ip), Some(name)) = (self.ip_of(addr), self.peers.get(&addr).map(|p| p.name.clone())) else { return };
-                if is_local(ip) {
-                    return log(format!(
-                        "{name} comes from {ip}, the address of this network or of a proxy: a ban would keep out everybody behind it. \
-                         Use kick, or 'ban {ip}' if you mean all of them. (For a web server's proxy, see trusted_proxies in the config)"
-                    ));
+                let Some((name, key)) = self.peers.get(&addr).map(|p| (p.name.clone(), p.key.clone())) else { return };
+                // a local address says nothing about who it is
+                let ip = self.ip_of(addr).filter(|&ip| !is_local(ip));
+                if ip.is_none() && key.is_none() {
+                    return log(format!("{name} has sent no player key and no address of their own: use kick"));
                 }
-                (ip, name)
+                (ip, key, name)
             }
         };
-        self.bans.add(ip, duration, &name, &reason);
-        log(format!("Banned {} ({name}) for {}, until the server restarts at most", address_key(ip), describe_duration(duration)));
-        let text = self.bans.check(ip).unwrap_or_default();
-        let banned: Vec<PeerAddr> =
-            self.peer_addrs().into_iter().filter(|&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).collect();
-        for addr in banned {
-            self.kick(addr, &text, true);
+        self.bans.add(ip, key.as_deref(), duration, &name, &reason);
+        let whom = ip.map_or_else(|| format!("{name} by the player key"), |ip| format!("{} ({name})", address_key(ip)));
+        log(format!("Banned {whom} for {}, until the server restarts at most", describe_duration(duration)));
+        for addr in self.peer_addrs() {
+            let (ip, key) = (self.ip_of(addr), self.peers.get(&addr).and_then(|p| p.key.clone()));
+            if let Some(text) = self.bans.check(ip, key.as_deref()) {
+                self.kick(addr, &text, true);
+            }
         }
     }
 
@@ -106,8 +107,9 @@ impl Server {
         peers.sort_by_key(|p| p.id);
         for p in peers {
             let pending = self.channels.get(&p.addr).map(|c| c.pending.len()).unwrap_or(0);
+            let tag = p.key.as_deref().map_or_else(String::new, |k| format!("#{}", key_tag(k)));
             lines.push(format!(
-                "  {:3} {:20} {}  rtt {} ms, {pending} unacked{}",
+                "  {:3} {:20} {tag:7} {}  rtt {} ms, {pending} unacked{}",
                 p.id,
                 p.name,
                 self.describe(p.addr),
@@ -173,11 +175,10 @@ impl Server {
             "takeback" if self.world.is_some() && !arg.is_empty() => self.console_takeback(arg),
             "kick" if !arg.is_empty() => self.console_kick(arg),
             "ban" if !arg.is_empty() => self.console_ban(arg),
-            "unban" if !arg.is_empty() => log(match arg.parse::<IpAddr>() {
-                Ok(ip) if self.bans.remove(ip) => format!("{} may join again", address_key(ip)),
-                Ok(ip) => format!("{ip} is not banned"),
-                Err(_) => "unban <address> (see bans)".to_string(),
-            }),
+            "unban" if !arg.is_empty() => {
+                let who = split_word(arg).0;
+                log(if self.bans.remove(who) { format!("{who} may join again") } else { format!("{who} is not banned") });
+            }
             "bans" => {
                 let list = self.bans.list();
                 log(if list.is_empty() { "Nobody is banned".to_string() } else { list.join("\n") });

@@ -85,24 +85,28 @@ Console commands: `say <text>`, `players`, `status`, `net` (messages and bytes p
 `net`), `trains`, `time`,
 `timescale <x>`, `weather <preset>`, `remove <train>` (takes a stuck train off the map; it comes back
 for a later run), `takeback <train> [30m, 2h, 7d] [reason]`, `kick <player> [reason]`,
-`ban <player or address> [30m, 2h, 7d] [reason]`, `unban <address>`, `bans`, `quit`.
+`ban <player or address> [30m, 2h, 7d] [reason]`, `unban <address or name>`, `bans`, `quit`.
 Ctrl+C (or SIGTERM) stops it.
 
 `takeback` takes a train from the player who drives it: the AI drives on, and the player stays on
 the server, is told why if you give a reason, and can't take over a train for `strike_pause`
 (10 minutes) or the time you name. The pause counts for the [player key](#player-key).
 
-A player is named by the id (see `players`) or the name, in quotes if it has spaces. A ban
-is for the address (of IPv6 the /64 network), 24 hours if you name no time, on this server
-only and until it restarts. Players who come through a proxy all have its address, unless the
-server [knows the proxy](#behind-a-reverse-proxy): it then refuses to ban a player, `kick` still works.
+A player is named by the id (see `players`) or the name, in quotes if it has spaces.
+
+A ban of a player counts for their [player key](#player-key) and their address (of IPv6 the /64 network),
+so neither a new name nor a new address helps. It lasts 24 hours if you name no time, on this server only
+and until it restarts. On your LAN, or behind a proxy the server
+[doesn't know](#behind-a-reverse-proxy), an address says nothing about who it is: there the ban counts
+for the key only. `ban <address>` keeps out everybody at that address.
 
 #### Player key
 
 The mod saves a random key on the player's PC (`Documents\My Games\SubwaySim 2\MP_Key.lua`) and sends it
 to every server it joins. It tells a server that a player is the same one, also under another name; it is
-no login, and a player who deletes the file gets a new one. The pauses of `takeback` and
-[strikes](#config-file) count for it. Mods older than 0.9.35, which send no key, can't join.
+no login, and a player who deletes the file gets a new one. Bans, and the pauses of `takeback` and
+[strikes](#config-file), count for it. The log and `players` show a short tag of it (`#a1b2c3`). Mods older
+than 0.9.35, which send no key, can't join.
 
 ### Config file
 
