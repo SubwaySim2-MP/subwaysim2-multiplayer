@@ -67,7 +67,9 @@ The release pak is built in the SubwaySim 2 modding kit and attached to the GitH
 **Protocol changes:** bump `PROTOCOL_VERSION` in `Lua/MP_Config.lua`, and
 change `mp-proto` in the same commit. `cargo test` compares the two.
 
-**Versions:** give every pak you hand out a new version, in `Lua/mod.lua`, `Lua/MP_Config.lua`
+**Versions:** raise the mod's version for a breaking change (or anything a server should be able
+to insist on), and once for every release to players, also when it only fixes bugs. Not for single
+commits, bugfixes or test paks in between. It is in `Lua/mod.lua`, `Lua/MP_Config.lua`
 (`MOD_VERSION`) and `SWS2_Multiplayer.uplugin` (`cargo test` checks that they agree). The
 game sends it when it joins, and the server turns down mods that are too old.
 
