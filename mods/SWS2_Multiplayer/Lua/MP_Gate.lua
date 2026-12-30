@@ -6,7 +6,9 @@
 -- The mod stays inactive unless the MP launcher started the game. Inactive means: no
 -- update listeners, no debug keys, no network socket, no changes to the game; only a
 -- look at MP_Launch.lua every few seconds while the main menu is shown, and its own settings,
--- hidden among the game's, so that saving doesn't drop them (MP_Settings).
+-- hidden among the game's, so that saving doesn't drop them (MP_Settings); and the
+-- "Multiplayer" tile in the main menu (Patches/MainMenu). Its server list only searches while it
+-- is open; joining a server there makes the mod active (MP_ServerBrowser).
 --
 -- Active when, at script load (the Lua VM restarts with every map, so this is decided
 -- again each time):
@@ -66,7 +68,7 @@ function MP_Gate.freshLaunch()
 	return launch;
 end;
 
---- The game's own state file: { launchDone = "<id>", reconnect = { time, port, name } }.
+--- The game's own state file: { launchDone = "<id>", reconnect = { time, port, name, server, menu } }.
 function MP_Gate.loadState()
 	return MP_Gate.loadSettings("MP_State") or {};
 end;
@@ -77,8 +79,9 @@ function MP_Gate.saveState(state)
 	end;
 	local reconnect = state.reconnect;
 	local text = string.format("return { launchDone = %q, reconnect = %s };", tostring(state.launchDone or ""),
-		reconnect == nil and "nil" or string.format("{ time = %d, port = %d, name = %q }",
-			tonumber(reconnect.time) or 0, tonumber(reconnect.port) or 0, tostring(reconnect.name or "")));
+		reconnect == nil and "nil" or string.format("{ time = %d, port = %d, name = %q, server = %q, menu = %s }",
+			tonumber(reconnect.time) or 0, tonumber(reconnect.port) or 0, tostring(reconnect.name or ""),
+			tostring(reconnect.server or ""), tostring(reconnect.menu == true)));
 	return (pcall(File.saveSettings, "MP_State", text));
 end;
 
@@ -95,9 +98,11 @@ end;
 --- Writes the reconnect marker (port and player name of the session), or clears it.
 ---@param port number|nil nil clears the marker
 ---@param name string|nil
-function MP_Gate.writeReconnect(port, name)
+---@param server string|nil the server's name: several may answer in the local network
+---@param menu boolean|nil joined from the main menu's server list, not by the launcher
+function MP_Gate.writeReconnect(port, name, server, menu)
 	local state = MP_Gate.loadState();
-	state.reconnect = port ~= nil and { time = os.time(), port = port, name = name } or nil;
+	state.reconnect = port ~= nil and { time = os.time(), port = port, name = name, server = server, menu = menu } or nil;
 	return MP_Gate.saveState(state);
 end;
 

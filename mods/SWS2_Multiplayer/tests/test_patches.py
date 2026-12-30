@@ -18,6 +18,8 @@ KNOWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "patched_game_c
 
 # patch file -> the game's functions it replaces (the engine's native ones aren't in the Lua)
 PATCHED = {
+    "MainMenu": "SSB_MainMenu.new",
+    "TrackPlan": "SSB_TrackPlanWidget.onPaint",
     "ControlCenter": "ControlCenter._spawnTrainForTimetableAsync ControlCenter.onRouteSectionPendingClearance "
                      "ControlCenter.hasTrainDeparted ControlCenter.getNextDepartures "
                      "ControlCenter.findTrainCompositionByTimetable ControlCenter.getAutomaticCourseNumber "

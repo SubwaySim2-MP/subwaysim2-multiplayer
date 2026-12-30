@@ -14,6 +14,8 @@
 -- The broadcast may not even reach the relay on the same PC (Windows sends it through one
 -- network adapter: a VPN's, or an inactive one). The relay then calls the game's socket with
 -- a DISCOVER of its own, and the client answers it with its DISCOVER, without a broadcast.
+-- The main menu's server list (MP_ServerBrowser) searches in the same way, but goes on for as long
+-- as it is open (browse) and joins the server the player picks (joinFound).
 --
 --
 -- Author:	divadsn
@@ -23,7 +25,7 @@
 
 MP_Session = MP_Session or {};
 
-MP_Session.role			= MP_Session.role or nil;		-- nil or "client"
+MP_Session.role			= MP_Session.role or nil;		-- nil, "client" or "browser" (searching for the server list)
 MP_Session.SERVER_ID	= 0;							-- player id of chat messages from the server
 
 local function nowMs()
@@ -154,7 +156,9 @@ end;
 ---------------------------------------------------------------------------------------
 -- start / stop
 
-function MP_Session:join()
+---@param serverName string|nil the server to join if several answer; nil: any
+function MP_Session:join(serverName)
+	self:stopBrowsing();
 	if self.role ~= nil then
 		MP_Session.notify("Already connected or connecting.");
 		return false;
@@ -167,6 +171,8 @@ function MP_Session:join()
 
 	self.role			= "client";
 	self.state			= "scanning";
+	self.wantedServer	= serverName ~= "" and serverName or nil;
+	self.fromMenu		= false;	-- joined from the main menu's server list: "Leave server" goes back there
 	self.foundServers	= {};		-- connection -> SERVER_INFO data
 	self.calledBy		= {};		-- connection -> true: relays that called, see onMessage
 	self.scanNonce		= makeNonce();
@@ -179,6 +185,87 @@ function MP_Session:join()
 
 	MP_Session.notify("Searching for servers (UDP port %d)...", MP_Config.PORT);
 	return true;
+end;
+
+--- Searches for servers in the local network until stopBrowsing or joinFound; foundServers
+--- holds the ones that answer.
+---@return boolean browsing
+function MP_Session:browse()
+	if self.role ~= nil then
+		return self.role == "browser";
+	end;
+	MP_Config.PORT = MP_Config.LAN_PORT;
+	if not MP_Net:open(MP_Config.PORT) then
+		return false;
+	end;
+	self.role			= "browser";
+	self.state			= "browsing";
+	self.foundServers	= {};		-- connection -> SERVER_INFO data, seenAt
+	self.scanNonce		= makeNonce();
+	self.discoveryTimer	= 0;
+	self.server			= nil;
+	MP_Net:setHandler(self);
+	return true;
+end;
+
+function MP_Session:stopBrowsing()
+	if self.role ~= "browser" then
+		return;
+	end;
+	MP_Net:setHandler(nil);
+	MP_Net:close();
+	self.role, self.state = nil, nil;
+	self.foundServers = {};
+end;
+
+function MP_Session:updateBrowsing(dt)
+	if self.role ~= "browser" then
+		return;
+	end;
+	self.discoveryTimer = self.discoveryTimer - dt;
+	if self.discoveryTimer <= 0 then
+		self.discoveryTimer = MP_Config.DISCOVERY_INTERVAL;
+		MP_Net:broadcast(MP_Msg.DISCOVER, { nonce = self.scanNonce, version = MP_Config.PROTOCOL_VERSION });
+	end;
+	local now = MP_Net.now();
+	for connection, info in pairs(self.foundServers) do
+		if now - info.seenAt > MP_Config.BROWSE_TIMEOUT then
+			self.foundServers[connection] = nil;
+		end;
+	end;
+end;
+
+--- Joins a server of the list; from here on as after a search (MP_MenuDialog shows how it goes).
+---@return boolean joining
+function MP_Session:joinFound(connection)
+	local info = self.role == "browser" and self.foundServers[connection] or nil;
+	if info == nil then
+		return false;
+	end;
+	self.role		= "client";
+	self.fromMenu	= true;
+	self.players	= {};
+	self.clock		= nil;
+	self:beginJoin(connection, info);
+	return true;
+end;
+
+--- The server to join after a search: the wanted one, or the only one, or any if none is wanted.
+---@return any connection
+---@return table|nil info
+function MP_Session:pickServer()
+	if self.wantedServer ~= nil then
+		for connection, info in pairs(self.foundServers) do
+			if info.serverName == self.wantedServer then
+				return connection, info;
+			end;
+		end;
+		local first = next(self.foundServers);
+		if first ~= nil and next(self.foundServers, first) ~= nil then
+			return nil;
+		end;
+	end;
+	return next(self.foundServers);
 end;
 
 function MP_Session:stop(reason)
@@ -217,7 +304,12 @@ function MP_Session:onMessage(connection, msgType, data)
 	end;
 
 	if msgType == MP_Msg.SERVER_INFO then
-		if self.state == "scanning" and data.nonce == self.scanNonce and self.foundServers[connection] == nil then
+		if self.state == "browsing" then
+			if data.nonce == self.scanNonce then
+				data.seenAt = MP_Net.now();
+				self.foundServers[connection] = data;
+			end;
+		elseif self.state == "scanning" and data.nonce == self.scanNonce and self.foundServers[connection] == nil then
 			self.foundServers[connection] = data;
 			MP_Session.notify("Found server '%s' (%d/%d players, map %s, protocol %d).",
 				data.serverName, data.players, data.maxPlayers, data.mapName ~= "" and data.mapName or "-", data.version);
@@ -225,7 +317,9 @@ function MP_Session:onMessage(connection, msgType, data)
 
 	elseif msgType == MP_Msg.DISCOVER then
 		-- a relay on this PC calls: the broadcast didn't get to it, or its answer not here
-		if self.state == "scanning" and next(self.foundServers) == nil then
+		if self.state == "browsing" then
+			MP_Net:send(connection, MP_Msg.DISCOVER, { nonce = self.scanNonce, version = MP_Config.PROTOCOL_VERSION });
+		elseif self.state == "scanning" and next(self.foundServers) == nil then
 			if not self.calledBy[connection] then
 				self.calledBy[connection] = true;
 				self.scanEnd = MP_Net.now() + MP_Config.DISCOVERY_DURATION;		-- time for the server's answer
@@ -361,7 +455,7 @@ function MP_Session:update(dt)
 		end;
 
 		if now >= self.scanEnd then
-			local connection, info = next(self.foundServers);
+			local connection, info = self:pickServer();
 			if connection == nil then
 				self:stop("no server found (is the server or the MP launcher running?)");
 			elseif info.version ~= MP_Config.PROTOCOL_VERSION then
@@ -485,7 +579,7 @@ function MP_Session:checkLaunch(dt)
 		return;
 	end;
 	self.launchTimer = MP_Session.LAUNCH_CHECK_INTERVAL;
-	if self.role ~= nil or g_scenario ~= nil then
+	if self.role == "client" or g_scenario ~= nil then
 		return;
 	end;
 
@@ -502,7 +596,8 @@ function MP_Session:checkLaunch(dt)
 			MP_Session.playerName = nil;
 		end;
 		MP_Session.notify("Reconnecting to the server.");
-		self:join();
+		self:join(reconnect.server);
+		self.fromMenu = reconnect.menu == true;
 		return;
 	end;
 
@@ -541,6 +636,7 @@ function MP_Session:updateNoPause(dt)
 	if self.role == "client" then
 		self:update(dt);
 	else
+		self:updateBrowsing(dt);
 		self:checkLaunch(dt);
 	end;
 end;

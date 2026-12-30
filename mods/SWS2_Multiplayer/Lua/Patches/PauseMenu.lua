@@ -44,7 +44,7 @@ function MP_GameMode.installPauseMenu()
 		if not MP_GameMode.isMultiplayerScenario(g_scenario) then
 			return onMainMenu(menu, ...);
 		end;
-		menu:showPopup(SSB_DialogueBox):init(MP_GameMode.LEAVE_QUESTION, { "$ui_Generic_Yes", "$ui_Generic_No" }, {
+		menu:showPopup(SSB_DialogueBox):init(MP_GameMode.leaveQuestion(), { "$ui_Generic_Yes", "$ui_Generic_No" }, {
 			function()
 				MP_GameMode.leaveServer();
 			end,

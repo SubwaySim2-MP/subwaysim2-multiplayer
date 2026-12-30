@@ -8,8 +8,8 @@
 -- thing (taking over and handing over a service, ...), the mod uses the sandbox's
 -- ("$SSB_FreePlay_..."), so those come in every language of the game. Languages here:
 -- English and German; any other falls back to English (Localisation.setLanguage).
--- Added only once the multiplayer mode starts (MP_GameMode), so an inactive mod changes
--- nothing.
+-- Added once the main menu shows the mod's tile (Patches/MainMenu), at the latest when the
+-- multiplayer mode starts (MP_GameMode).
 --
 --
 -- Author:	divadsn
@@ -51,6 +51,28 @@ MP_Texts.en = {
 	MP_Pause_Reconnect			= "Reconnect",
 	MP_Pause_ConfirmLeave		= "Do you want to leave the server? The game closes.",
 	MP_Pause_ConfirmReconnect	= "Do you want to reconnect to the server? The session starts again.",
+	MP_Pause_ConfirmLeaveMenu	= "Do you want to leave the server and return to the main menu?",
+	-- main menu: the tile and the server list (MP_ServerBrowser)
+	MP_MainMenu_Tile			= "Multiplayer",
+	MP_Browser_Title			= "Multiplayer - Servers",
+	MP_Browser_Join				= "Join",
+	MP_Browser_Searching		= "Searching for Servers",
+	MP_Browser_Hint				= "Servers on this PC and in your local network appear here on their own.\n\nTo join a server on the internet or one with a password, pick it in the MP launcher and press Play there: the game joins it by itself.",
+	MP_Browser_NoNetwork		= "No Network",
+	MP_Browser_NoNetworkInfo	= "The game could not open its network connection, so it can't search for servers.",
+	MP_Browser_Details			= "Map: %s\nPlayers: %d of %d",
+	MP_Browser_NotPossible		= "You can't join this server.",
+	MP_Browser_Full				= "This server is full.",
+	MP_Browser_NoMap			= "The map \"%s\" of this server isn't installed.",
+	MP_Browser_ModTooOld		= "Your multiplayer mod is too old for this server. Install the current one.",
+	MP_Browser_ServerTooOld		= "This server is older than your multiplayer mod and has to be updated.",
+	-- main menu: dialog while connecting (MP_MenuDialog)
+	MP_Connect_TheServer		= "the server",
+	MP_Connect_TheMap			= "the map",
+	MP_Connect_Searching		= "Multiplayer\n\nConnecting to the server%s",
+	MP_Connect_Joining			= "Multiplayer\n\nJoining '%s'%s",
+	MP_Connect_Starting			= "Multiplayer\n\nConnected to '%s'.\nStarting %s%s",
+	MP_Connect_Failed			= "Multiplayer\n\nCould not join the server:\n%s.",
 	-- sitting down in a train (MP_Seats); the first two are the key's in the game's settings, "Take a Seat" is the game's
 	ui_Settings_input_MP_SitDown_title	= "Sit Down / Stand Up",
 	ui_Settings_input_MP_SitDown_desc	= "Multiplayer: takes a free seat in a train as a passenger, and gets up again.",
@@ -97,6 +119,26 @@ MP_Texts.de = {
 	MP_Pause_Reconnect			= "Neu verbinden",
 	MP_Pause_ConfirmLeave		= "Möchtest du den Server verlassen? Das Spiel wird beendet.",
 	MP_Pause_ConfirmReconnect	= "Möchtest du dich neu mit dem Server verbinden? Die Sitzung startet neu.",
+	MP_Pause_ConfirmLeaveMenu	= "Möchtest du den Server verlassen und zum Hauptmenü zurückkehren?",
+	MP_MainMenu_Tile			= "Mehrspieler",
+	MP_Browser_Title			= "Mehrspieler - Server",
+	MP_Browser_Join				= "Beitreten",
+	MP_Browser_Searching		= "Suche nach Servern",
+	MP_Browser_Hint				= "Server auf diesem PC und in deinem lokalen Netzwerk erscheinen hier von selbst.\n\nEinen Server im Internet oder mit Passwort wählst du im MP-Launcher aus und drückst dort auf Play: Das Spiel tritt ihm dann von selbst bei.",
+	MP_Browser_NoNetwork		= "Kein Netzwerk",
+	MP_Browser_NoNetworkInfo	= "Das Spiel konnte seine Netzwerkverbindung nicht öffnen und kann deshalb nicht nach Servern suchen.",
+	MP_Browser_Details			= "Karte: %s\nSpieler: %d von %d",
+	MP_Browser_NotPossible		= "Du kannst diesem Server nicht beitreten.",
+	MP_Browser_Full				= "Dieser Server ist voll.",
+	MP_Browser_NoMap			= "Die Karte \"%s\" dieses Servers ist nicht installiert.",
+	MP_Browser_ModTooOld		= "Deine Mehrspieler-Mod ist zu alt für diesen Server. Installiere die aktuelle Version.",
+	MP_Browser_ServerTooOld		= "Dieser Server ist älter als deine Mehrspieler-Mod und muss aktualisiert werden.",
+	MP_Connect_TheServer		= "Server",
+	MP_Connect_TheMap			= "Karte",
+	MP_Connect_Searching		= "Mehrspieler\n\nVerbinde mit dem Server%s",
+	MP_Connect_Joining			= "Mehrspieler\n\nTrete '%s' bei%s",
+	MP_Connect_Starting			= "Mehrspieler\n\nVerbunden mit '%s'.\nStarte %s%s",
+	MP_Connect_Failed			= "Mehrspieler\n\nBeitritt zum Server nicht möglich:\n%s.",
 	ui_Settings_input_MP_SitDown_title	= "Hinsetzen / Aufstehen",
 	ui_Settings_input_MP_SitDown_desc	= "Mehrspieler: setzt dich im Zug als Fahrgast auf einen freien Platz und lässt dich wieder aufstehen.",
 	ui_Settings_system_General				= "Allgemein",

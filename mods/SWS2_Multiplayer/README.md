@@ -11,9 +11,15 @@ The server, the relay and the launcher are in the same repository, see its
 ## Players
 
 Install the launcher and the mod's pak from the releases, pick a server and press Play.
-The launcher checks the mod and starts the game, which joins by itself. The mod does
-nothing unless the launcher started the game: no network, no keys, no changes to the game
-(`Lua/MP_Gate.lua`). Single-player is untouched, also with the mod installed.
+The launcher checks the mod and starts the game, which joins by itself. Unless the launcher
+started the game, the mod only adds the **Multiplayer** tile to the main menu: no network, no
+keys, no other changes to the game (`Lua/MP_Gate.lua`). Single-player is untouched, also with
+the mod installed.
+
+The **Multiplayer** tile lists the servers on this PC and in the local network that have no
+password, with their map and players; pick one to join it. The others see your career profile's
+name. Servers on the internet and ones with a password aren't in the list: the game can only
+reach them through the launcher (Play in the launcher also works while the game is running).
 
 In the game you start on foot at a station, in Hamburg at Barmbek. To take over a train, sit down in its cab
 while it stands at a platform with open doors and confirm, as in the sandbox. You drive it
@@ -26,7 +32,7 @@ Service** lets the game's AI drive it for you, until you take control again: **T
 Control** in the sandbox menu, or sit down in its cab (while the train stands). **Release
 Train** gives it back to the server. Pass a red signal and the screen goes dark for a
 moment: your train is back in front of it. In the pause menu, **Leave Server** closes the game
-and **Reconnect** joins the same server again.
+(back to the main menu if you joined from its server list) and **Reconnect** joins the same server again.
 
 You can join without the DLCs the server's trains are from. You then see the game's own stand-ins for those
 trains: they run where everybody else sees them, but you can't board or drive them. Trips on the U4 can only
@@ -36,6 +42,9 @@ DLC is missing.
 Other players appear as their career driver character (the one picked in the game's
 career profile) with their name above them, within 500 m of you. In a train they ride
 along in their car; in a cab they are the driver you see through the window.
+
+The track plan shows the other players too: a train with the names of its driver and passengers,
+a person with the name for those on foot. Drivers show on the whole map, the others within 500 m.
 
 To ride along as a passenger, look at a free seat in a train and click on it, as on the
 driver's seat. **F** (gamepad: D-pad down) gets up again; it also sits down on the seat in

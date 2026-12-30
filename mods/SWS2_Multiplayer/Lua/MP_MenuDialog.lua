@@ -84,23 +84,23 @@ end;
 
 local function serverName()
 	local server = MP_Session.server;
-	return server ~= nil and server.serverName ~= nil and server.serverName ~= "" and server.serverName or "the server";
+	return server ~= nil and server.serverName ~= nil and server.serverName ~= "" and server.serverName or MP_Texts.get("$MP_Connect_TheServer");
 end;
 
 function MP_MenuDialog:progressText()
 	local dots = string.rep(".", self.dots + 1);
 	local state = MP_Session.state;
 	if state == "scanning" then
-		return "Multiplayer\n\nConnecting to the server" .. dots;
+		return MP_Texts.get("$MP_Connect_Searching", dots);
 	elseif state == "joining" then
-		return string.format("Multiplayer\n\nJoining '%s'%s", serverName(), dots);
+		return MP_Texts.get("$MP_Connect_Joining", serverName(), dots);
 	elseif state == "connected" then
 		local map = MP_Session.server ~= nil and MP_Session.server.mapName or "";
 		local mapTable = map ~= "" and g_contentManager ~= nil and g_contentManager:getDataTable("map", "", map) or nil;
-		return string.format("Multiplayer\n\nConnected to '%s'.\nStarting %s%s", serverName(),
-			mapTable ~= nil and mapTable.title or (map ~= "" and map or "the map"), dots);
+		return MP_Texts.get("$MP_Connect_Starting", serverName(),
+			mapTable ~= nil and mapTable.title or (map ~= "" and map or MP_Texts.get("$MP_Connect_TheMap")), dots);
 	end;
-	return "Multiplayer\n\nConnecting" .. dots;
+	return MP_Texts.get("$MP_Connect_Searching", dots);
 end;
 
 function MP_MenuDialog:updateNoPause(dt)
@@ -112,6 +112,7 @@ function MP_MenuDialog:updateNoPause(dt)
 		end;
 		return;
 	end;
+	MP_Texts.install();
 
 	if MP_Session.role == "client" then
 		self.dotTimer = self.dotTimer + dt;
@@ -132,7 +133,7 @@ function MP_MenuDialog:updateNoPause(dt)
 			self.cancelled = false;
 			self:close();
 		else
-			self:show("result", string.format("Multiplayer\n\nCould not join the server:\n%s.",
+			self:show("result", MP_Texts.get("$MP_Connect_Failed",
 				MP_Session.lastStopReason or "the connection ended"), "$ui_Generic_OK");
 		end;
 

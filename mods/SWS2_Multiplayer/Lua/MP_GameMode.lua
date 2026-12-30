@@ -19,7 +19,8 @@
 --   * off: snapshots, random vehicle faults, coupling and uncoupling (blockCoupling); server
 --     trains are taken over via MP_Takeover
 --   * pause menu: "Main menu" becomes "Leave server" (closes the game: the launcher
---     starts it again for the next session), "Restart" becomes "Reconnect" (ends the
+--     starts it again for the next session; back to the main menu if the player joined from
+--     its server list), "Restart" becomes "Reconnect" (ends the
 --     scenario and joins the same server again, MP_Gate's reconnect marker)
 --
 -- Start: MP_GameMode starts the session on its own when the client is connected in the
@@ -103,6 +104,7 @@ local function defineScenarioClass()
 		self.freePlay:onScenarioStarted();
 		MP_GameMode.installTakeover(self.freePlay);
 		MP_GameMode.installPauseMenu();
+		MP_GameMode.installTrackPlan();
 
 		local station = MP_GameMode.pickSpawnStation(self.map, self.gameConfig.station);
 		if station ~= nil then
@@ -347,11 +349,23 @@ end;
 MP_GameMode.LEAVE_TEXT			= "$MP_Pause_LeaveServer";
 MP_GameMode.RECONNECT_TEXT		= "$MP_Pause_Reconnect";
 MP_GameMode.LEAVE_QUESTION		= "$MP_Pause_ConfirmLeave";
+MP_GameMode.LEAVE_MENU_QUESTION	= "$MP_Pause_ConfirmLeaveMenu";
 MP_GameMode.RECONNECT_QUESTION	= "$MP_Pause_ConfirmReconnect";
 MP_GameMode.QUIT_DELAY			= 0.5;		-- s for the goodbye to the server to go out
 
---- Says goodbye to the server and closes the game shortly after (updateNoPause).
+function MP_GameMode.leaveQuestion()
+	return MP_Session.fromMenu and MP_GameMode.LEAVE_MENU_QUESTION or MP_GameMode.LEAVE_QUESTION;
+end;
+
+--- Says goodbye to the server and closes the game shortly after (updateNoPause), or goes back to
+--- the main menu if the player joined from there.
 function MP_GameMode.leaveServer()
+	if MP_Session.fromMenu then
+		MP_Net.log("Leaving the server: back to the main menu");
+		MP_Session:stop("left the server");
+		g_scenario:onEndPlay();
+		return;
+	end;
 	MP_Net.log("Leaving the server: closing the game");
 	MP_Session:stop("left the server");
 	MP_GameMode.quitAt = MP_Net.now() + MP_GameMode.QUIT_DELAY;
@@ -361,7 +375,8 @@ end;
 --- menu, MP_Gate wakes on the reconnect marker and MP_Session joins.
 function MP_GameMode.reconnect()
 	MP_Net.log("Reconnecting to the server");
-	MP_Gate.writeReconnect(MP_Config.PORT, MP_Session.getPlayerName());
+	MP_Gate.writeReconnect(MP_Config.PORT, MP_Session.getPlayerName(),
+		MP_Session.server ~= nil and MP_Session.server.serverName or nil, MP_Session.fromMenu);
 	MP_Session:stop("reconnecting");
 	g_scenario:onEndPlay();
 end;

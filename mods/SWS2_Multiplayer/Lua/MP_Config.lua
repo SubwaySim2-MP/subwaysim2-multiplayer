@@ -18,6 +18,8 @@ MP_Config.MOD_VERSION			= "0.9.33";	-- the same as in mod.lua and the .uplugin; 
 MP_Config.PACKET_HEADER			= 180;		-- first byte of every packet of this mod (the engine's own ids are 199-255)
 MP_Config.PORT					= 47820;	-- UDP; server and clients bind the same port (broadcast goes to it)
 
+MP_Config.LAN_PORT				= 47820;	-- UDP: servers in the local network answer here (PORT may be the launcher's relay)
+
 MP_Config.PLAYER_NAME			= nil;		-- nil: "Player" + random number
 MP_Config.MAX_NAME_LENGTH		= 32;
 MP_Config.MAX_CHAT_LENGTH		= 200;
@@ -28,6 +30,7 @@ MP_Config.SPAWN_PLATFORM		= nil;		-- platform number as text; nil: the station's
 
 MP_Config.DISCOVERY_INTERVAL	= 1.0;		-- s between discovery broadcasts
 MP_Config.DISCOVERY_DURATION	= 3.0;		-- s to collect server answers before joining
+MP_Config.BROWSE_TIMEOUT		= 5.0;		-- s without an answer until the server list drops a server
 MP_Config.JOIN_RETRY_INTERVAL	= 1.0;		-- s between join requests
 MP_Config.JOIN_GIVE_UP			= 10.0;		-- s until a join attempt fails
 MP_Config.PING_INTERVAL			= 1.0;		-- s between heartbeats

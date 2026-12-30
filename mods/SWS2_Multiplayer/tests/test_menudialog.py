@@ -65,8 +65,9 @@ def check(cond, text):
 def main():
     L = lj.LuaRuntime(unpack_returned_tuples=True)
     L.execute(STUBS)
-    with open(os.path.join(LUA_DIR, "MP_MenuDialog.lua"), encoding="utf-8") as f:
-        L.execute(f.read())
+    for name in ("MP_Texts.lua", "MP_MenuDialog.lua"):
+        with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
+            L.execute(f.read())
     ev, ex = L.eval, L.execute
 
     def tick(n=1, dt=0.1):
