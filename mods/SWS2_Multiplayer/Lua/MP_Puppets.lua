@@ -818,6 +818,7 @@ function MP_PuppetController:drive(dt)
 	self:checkPlace(state);
 	self:updateCargo(state);
 	self:updateParked(state);
+	self:lightOnArrival(state);
 	self:keepEmpty(dt);
 	self:watchDeparture(state);
 
@@ -1374,13 +1375,34 @@ end;
 
 --- The lights inside are automatic again whenever the train is done with a stop, as with the game's
 --- AI (TrainAIController.updateCloseDoors). Trains without that automatic have them on from then on
---- (LightManager.setInteriorLightState); by day nothing else switches them on. Such a train may be
---- dark from when its bodies first appear (their scripts switch the lights by the time of day) to its
---- next stop, in singleplayer too. Not in a train a player drives, nor a parked one.
+--- (LightManager.setInteriorLightState); by day only lightOnArrival switches them on before that.
+--- Not in a train a player drives, nor a parked one.
 function MP_PuppetController:resetInteriorLights(state)
 	if state.driverId == nil and self.parkedAt == nil then
 		self.trainComposition:callEvent("setInteriorLightState", EInteriorLightState.Auto);
 	end;
+end;
+
+--- Trains without that automatic arrive lit: the lights go on as soon as the train has bodies here, or
+--- the AI has it back from a player. Not as in singleplayer, on purpose: there the bodies' scripts
+--- switch them off when they first appear by day, and the train is dark until it is done with a stop.
+--- After an idea from PaiinzZ's fork.
+function MP_PuppetController:lightOnArrival(state)
+	if self.trainComposition.isVirtual or state.driverId ~= nil or self.parkedAt ~= nil then
+		self.arrivesLit = nil;
+		return;
+	end;
+	if self.arrivesLit then
+		return;
+	end;
+	self.arrivesLit = true;
+	self.trainComposition:foreachVehicle(function(vehicle)
+		local lightManager = vehicle:getComponent(LightManager);
+		if lightManager ~= nil and lightManager.automaticPassengerLight == false
+				and lightManager:getInteriorLightState() == EInteriorLightState.Off then
+			lightManager:setInteriorLightState(EInteriorLightState.Auto);
+		end;
+	end);
 end;
 
 --- A train that opens no doors at its stop: nobody tells the clients when it leaves, it moves off.

@@ -1554,7 +1554,7 @@ def main():
     close_again = "for _, v in ipairs(MP_Puppets.puppets[10].composition.vehicles) do v.dm.closeCalls = 0 end; "
     arrive = "t.speed = 0; t.stopIndex = t.stopIndex + 1; t.atStop = t.stopIndex; t.departed = false; "
     leaves = 't.doors = "closing"; t.departed = true; t.speed = 5'
-    check(lit(4) == [], "appeared between two stops: nothing until its first stop, as in singleplayer")
+    check(lit(4) == [], "appeared between two stops: trains with an automatic light are left to the game")
     check(lit(8, arrive + 't.doors = "open"') == [] and L.eval(phase) == "open", "doors open: nothing yet")
     check(lit(1.5, close_again + 't.doors = "closing"; t.departed = true') == [], "nor during the closing warning")
     told = lit(4, "t.speed = 5")
@@ -1567,7 +1567,7 @@ def main():
     check(lit(8, arrive + 't.doors = "open"') == [] and L.eval(phase) == "open", "at a stop, doors open")
     check(lit(6, close_again + "t.driverId = 9; " + leaves) == [] and L.eval(phase) == "closed", "doors closed by a player: their light switch counts")
     check(lit(8, arrive + 't.doors = "closed"') == [] and lit(4, "t.departed = true; t.speed = 5") == [], "nor when they leave without opening them")
-    check(lit(4, "t.driverId = nil") == [], "handed back on the way: as the player left it, as in singleplayer")
+    check(lit(4, "t.driverId = nil") == [], "handed back on the way: the game's event not before its next stop")
     lit(8, arrive + 't.doors = "open"')
     told = lit(6, close_again + leaves)
     check(told != [] and set(told) == {auto}, f"automatic from its next stop on ({told})")
@@ -1580,7 +1580,48 @@ def main():
     check(lit(4) == [], "and stays dark")
     told = lit(4, "t.departed = true; t.speed = 5")
     check(told != [] and set(told) == {auto}, f"until it leaves ({told})")
-    L.execute("MP_World.trains[10] = nil; table.remove(timetableList); table.remove(timetableList); MP_Puppets.timetableIndex = nil")
+
+    print("   trains without an automatic light arrive lit (by choice, not as in singleplayer)")
+    L.execute('''LightManager = {}
+      function hk() return MP_Puppets.puppets[10].composition end
+      function lightsOf(automatic)
+        for _, v in ipairs(hk().vehicles) do
+          -- as the game's LightManager: Auto is Permanent without the automatic
+          v.lm = { automaticPassengerLight = automatic, interiorLightState = 1,
+            getInteriorLightState = function(lm) return lm.interiorLightState end,
+            setInteriorLightState = function(lm, s) lm.interiorLightState = (s == 3 and not lm.automaticPassengerLight) and 2 or s end }
+          v.getComponent = function(self, class) if class == LightManager then return self.lm end return Vehicle.getComponent(self, class) end
+        end
+      end
+      -- the bodies appear: by day the HK's cab script switches the lights off the first time
+      function appear() hk().isVirtual = false; for _, v in ipairs(hk().vehicles) do v.lm.interiorLightState = 1 end end
+      function shown() local t = {} for _, v in ipairs(hk().vehicles) do t[#t + 1] = v.lm.interiorLightState end return table.concat(t, ",") end
+      lightsOf(false)''')
+    lit(1)
+    check(L.eval("shown()") == "1,1", "without bodies here: nothing to light")
+    lit(0.1, "appear()")
+    check(L.eval("shown()") == "2,2", "its bodies appear on the way: lit in every car")
+    L.execute("hk().vehicles[1].lm.interiorLightState = 1")
+    lit(1)
+    check(L.eval("shown()") == "1,2", "once, not over and over")
+    lit(1, "hk().isVirtual = true")
+    lit(0.1, "appear()")
+    check(L.eval("shown()") == "2,2", "and again when they come back")
+    lit(1, "t.driverId = 9; appear()")
+    check(L.eval("shown()") == "1,1", "a player drives it: as they have it")
+    lit(0.1, "t.driverId = nil")
+    check(L.eval("shown()") == "2,2", "handed back with the light off: lit at once")
+    L.execute("lightsOf(true); hk().isVirtual = true")
+    lit(0.1)
+    lit(1, "appear()")
+    check(L.eval("shown()") == "1,1", "a train with an automatic light: left to the game")
+    L.execute("lightsOf(false); hk().isVirtual = true")
+    lit(10, 't.speed = 0; t.tripKey = "Siding"; t.stopIndex, t.atStop, t.departed, t.doors = 1, 1, false, "closed"')
+    lit(1, "appear()")
+    check(L.eval("MP_Puppets.puppets[10].controller.parkedAt") is not None and L.eval("shown()") == "1,1", "parked: dark, also when it appears")
+    lit(1, "t.departed = true; t.speed = 5")
+    check(L.eval("shown()") == "2,2", "lit when it leaves")
+    L.execute("LightManager = nil; MP_World.trains[10] = nil; table.remove(timetableList); table.remove(timetableList); MP_Puppets.timetableIndex = nil")
     run(0.5)
 
     print("== a train at its stop: at the platform, where the server has it")
