@@ -28,6 +28,8 @@ function MP_World:reset()
 								-- doors: "closed", "open" (stopped, doors released) or "closing"; load: percent of the seats
 								-- delays: how late it departs from the stops ahead (TRAIN_DELAY), for the departure boards
 	self.delayIndex	= nil;
+	self.cancelled	= {};		-- runs no train will make (RUNS_CANCELLED): { tripKey, tripDay, stopIndex }
+	self.cancelledIndex	= nil;
 	self.trainCount	= 0;
 	self.routes		= {};		-- "trainId:signal" -> { trainId, signal, route, target, receivedAt }: signal routes set by the server
 	self.routeCount	= 0;
@@ -329,6 +331,13 @@ function MP_World:onReliableMessage(msgType, data)
 		end;
 		return true;
 
+	elseif msgType == MP_Msg.RUNS_CANCELLED then
+		for _, run in ipairs(data.runs or {}) do
+			table.insert(self.cancelled, run);
+		end;
+		self.cancelledIndex	= nil;
+		return true;
+
 	elseif msgType == MP_Msg.TRAIN_DELAY then
 		local train = self.trains[data.trainId];
 		if train ~= nil then
@@ -593,6 +602,26 @@ function MP_World:lateness(timetable, stopIndex)
 	return seconds / 60;
 end;
 
+--- Will no train make the departure from this stop of the timetable? Not if a train runs
+--- it after all.
+function MP_World:isCancelled(timetable, stopIndex)
+	if timetable == nil or stopIndex == nil or MP_Puppets == nil or #self.cancelled == 0 then
+		return false;
+	end;
+	local time = MP_Net.now();
+	if self.cancelledIndex == nil or time > self.cancelledIndexAt + DELAY_INDEX_TIME then
+		self.cancelledIndex, self.cancelledIndexAt = {}, time;
+		for _, run in ipairs(self.cancelled) do
+			local found = MP_Puppets:findTimetable(run.tripKey, run.tripDay);
+			if found ~= nil then
+				self.cancelledIndex[found] = math.min(run.stopIndex, self.cancelledIndex[found] or run.stopIndex);
+			end;
+		end;
+	end;
+	local from = self.cancelledIndex[timetable];
+	return from ~= nil and stopIndex >= from and self:trainForTimetable(timetable) == nil;
+end;
+
 --- Is a late train of this station and platform (nil, "" or "0": any) expected, at least
 --- this many minutes late? For the delay announcements.
 function MP_World:hasLateDeparture(station, platform, minutes)
@@ -607,7 +636,7 @@ function MP_World:hasLateDeparture(station, platform, minutes)
 end;
 
 --- ControlCenter:getNextDepartures with the server trains at the platforms first, late trains
---- at their expected time and `delay` (min) on them.
+--- at their expected time and `delay` (min) on them, without the runs no train will make.
 ---@param getPlanned function the game's list
 function MP_World:nextDepartures(station, getPlanned)
 	return self:onBoards(self.listDepartures, self, station, getPlanned);
@@ -628,7 +657,7 @@ function MP_World:listDepartures(station, getPlanned)
 	end;
 	local order = {};
 	for _, info in ipairs(planned) do
-		if not listed[info.timetable] then
+		if not listed[info.timetable] and not self:isCancelled(info.timetable, info.stopIndex) then
 			table.insert(result, info);
 		end;
 	end;

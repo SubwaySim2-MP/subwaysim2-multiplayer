@@ -137,6 +137,8 @@ pub struct Traffic {
     pub trains: BTreeMap<u16, Train>,
     /// trains waiting to spawn, by spawn time
     pub pending: Vec<Train>,
+    /// runs no train will make (forecast.rs)
+    cancelled: Vec<forecast::Cancelled>,
     loaded_days: Vec<i64>,
     /// trips in the longest day plan loaded
     list_length: i64,
@@ -204,6 +206,7 @@ impl Traffic {
             next_id: 1,
             trains: BTreeMap::new(),
             pending: Vec::new(),
+            cancelled: Vec::new(),
             loaded_days: Vec::new(),
             list_length: 0,
             day_plans: true,

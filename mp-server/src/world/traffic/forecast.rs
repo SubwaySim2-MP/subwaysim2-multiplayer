@@ -6,6 +6,9 @@
 //! they may and wait at the platform, so their runs say how long each one takes, on any map.
 //! Under way a train is also taken where it is: it can't arrive before the rest of the way is
 //! driven, so one that is held or dawdles between stations shows before it is overdue.
+//!
+//! The boards also leave out the runs no train will make: those of a train that was removed as
+//! stuck until it comes back, and a trip no train could be placed for.
 
 use std::collections::HashMap;
 
@@ -20,6 +23,7 @@ const GROWN: f64 = 10.0 / 60.0; // min: from this late a delay that grows is tol
 const AHEAD: f64 = 90.0; // min: trips that start later than this are left out
 const EVERY: f64 = 5.0 / 60.0; // min between two looks
 const MOST: usize = 32; // entries of one message
+const CANCELLED_AT_ONCE: usize = 64; // runs of one message
 const RUN_SHARE: f64 = 0.75; // of the timetable's time: a run no train has made yet
 const RUN_LEAST: f64 = 0.3; // of the timetable's time: less than this was not the run
 
@@ -43,6 +47,18 @@ pub struct Late {
     pub seconds: u16,
     /// the train is held: it grows with the clock
     pub grows: bool,
+}
+
+/// A run no train will make.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cancelled {
+    trip: String,
+    /// day index its times count from
+    day: i64,
+    /// 1-based index in the trip's stop list, as the game counts: from this stop on
+    stop: usize,
+    /// the minute of its last departure, after which nobody needs to hear of it
+    over: f64,
 }
 
 fn steps(late: f64) -> u16 {
@@ -180,6 +196,42 @@ impl Traffic {
         Data::new().with("trainId", train.id).with("delays", delays)
     }
 
+    /// From stop `from` of a train on, up to (not including) its trip `until`, no train runs.
+    pub(super) fn cancel_runs(&mut self, train: &Train, from: StopKey, until: usize) {
+        let now = self.clock.minutes;
+        self.cancelled.retain(|c| c.over > now);
+        let known = self.cancelled.len();
+        for t in from.trip..until.min(train.chain.len()) {
+            let trip = &train.chain[t];
+            let real = if t == from.trip { from.real } else { 0 };
+            if real >= trip.real.len() {
+                continue;
+            }
+            let over = train.stop_departure(StopKey { trip: t, real: trip.real.len() - 1 });
+            if over > now {
+                let stop = if real == 0 { 1 } else { trip.real[real] + 1 };
+                self.cancelled.push(Cancelled { trip: trip.game_key(), day: train.day_of(t), stop, over });
+            }
+        }
+        for d in self.cancelled_messages(known) {
+            self.emit(msg::RUNS_CANCELLED, d);
+        }
+    }
+
+    /// RUNS_CANCELLED: the cancelled runs from this one on (0: all, for a client that joins).
+    pub fn cancelled_messages(&self, from: usize) -> Vec<Data> {
+        self.cancelled[from..]
+            .chunks(CANCELLED_AT_ONCE)
+            .map(|chunk| {
+                let runs: Vec<Data> = chunk
+                    .iter()
+                    .map(|c| Data::new().with("tripKey", c.trip.clone()).with("tripDay", self.clock.date_of_day(c.day)).with("stopIndex", c.stop.min(255)))
+                    .collect();
+                Data::new().with("runs", runs)
+            })
+            .collect()
+    }
+
     /// Tells the clients the delays that changed.
     pub(super) fn tell_delays(&mut self) {
         let now = self.clock.minutes;
@@ -209,6 +261,7 @@ impl Traffic {
 mod tests {
     use super::*;
     use super::super::testing::berlin;
+    use super::super::RemoveReason;
     use std::collections::HashMap;
 
     fn run(tr: &mut Traffic, minutes: f64, told: &mut HashMap<i64, Data>) {
@@ -384,6 +437,38 @@ mod tests {
         }
         let delays = tr.delays(&tr.trains[&id]);
         assert!(delays.first().is_some_and(|l| l.grows && l.seconds >= 30), "{delays:?}");
+    }
+
+    /// A train removed as stuck: the boards hear which runs are not made until it comes back.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn runs_of_a_stuck_train_are_cancelled() {
+        let Some(mut tr) = berlin(12.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        run(&mut tr, 10.0, &mut HashMap::new());
+        let id = tr
+            .trains
+            .values()
+            .find(|t| t.state == State::Running && t.stop_index > 0 && t.trip_index + 3 < t.chain.len())
+            .expect("a train with trips ahead")
+            .id;
+        let mut train = tr.trains.remove(&id).unwrap();
+        tr.events.clear();
+        tr.remove(&mut train, RemoveReason::Stuck);
+        let told: Vec<Data> = tr.events.iter().filter(|e| e.0 == msg::RUNS_CANCELLED).flat_map(|e| e.1.list("runs").to_vec()).collect();
+        let back = (train.trip_index + 1..train.chain.len())
+            .find(|&i| tr.pending.iter().any(|p| p.chain[0].id == train.chain[i].id && p.day_of(0) == train.day_of(i)))
+            .expect("it comes back");
+        let cancelled: Vec<String> = told.iter().map(|d| d.str("tripKey").to_string()).collect();
+        let left_out: Vec<String> = (train.trip_index..back).map(|i| train.chain[i].game_key()).collect();
+        assert_eq!(cancelled, left_out);
+        assert_eq!(told[0].int("stopIndex"), train.trip().unwrap().real[train.stop_index] as i64 + 1);
+        assert!(told[1..].iter().all(|d| d.int("stopIndex") == 1));
+        // a client that joins hears the same
+        let joining: Vec<Data> = tr.cancelled_messages(0).iter().flat_map(|m| m.list("runs").to_vec()).collect();
+        assert!(told.iter().all(|d| joining.contains(d)));
     }
 
     /// Trains on time are not mentioned.

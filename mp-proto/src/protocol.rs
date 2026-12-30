@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 27;
+pub const PROTOCOL_VERSION: u16 = 28;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -46,6 +46,7 @@ pub mod msg {
     pub const AVATARS: u8 = 43;
     pub const TRAIN_MOTION: u8 = 44;
     pub const TRAIN_USE: u8 = 45;
+    pub const RUNS_CANCELLED: u8 = 46;
     pub const TAKEOVER_REQUEST: u8 = 50;
     pub const TAKEOVER_REPLY: u8 = 51;
     pub const HANDBACK: u8 = 52;
@@ -90,6 +91,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::AVATARS, "AVATARS"),
     (msg::TRAIN_MOTION, "TRAIN_MOTION"),
     (msg::TRAIN_USE, "TRAIN_USE"),
+    (msg::RUNS_CANCELLED, "RUNS_CANCELLED"),
     (msg::TAKEOVER_REQUEST, "TAKEOVER_REQUEST"),
     (msg::TAKEOVER_REPLY, "TAKEOVER_REPLY"),
     (msg::HANDBACK, "HANDBACK"),
@@ -201,6 +203,9 @@ const AVATAR_ITEM: &[Field] = &[
 /// v26: from this stop of a trip on the train departs this many seconds late
 const LATE: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("late", U16), ("growing", U8)];
 
+/// v28: no train runs this trip from this stop on
+const RUN: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8)];
+
 /// The schema of a message type, None for unknown types (and the RELIABLE wrapper).
 pub fn schema(t: u8) -> Option<&'static [Field]> {
     Some(match t {
@@ -283,6 +288,7 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::ROUTE_CANCEL => &[("trainId", U16), ("signal", Str)],
         msg::TRAIN_PLATFORM => &[("trainId", U16), ("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("platform", Str)],
         msg::TRAIN_DELAY => &[("trainId", U16), ("delays", List(LATE))],
+        msg::RUNS_CANCELLED => &[("runs", List(RUN))],
         msg::TAKEOVER_REQUEST => &[("trainId", U16)],
         msg::TAKEOVER_REPLY => &[("trainId", U16), ("ok", U8), ("reason", Str)],
         msg::HANDBACK => &[("trainId", U16)],

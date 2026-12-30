@@ -240,6 +240,16 @@ def main():
     L.execute('send("TRAIN_REMOVE", { trainId = 1, reason = 0 }) railway = 600; clock = clock + 2')
     check(ev("MP_World:lateness(first, 2)") == 0, "no delay left over")
 
+    print("== a run no train will make")
+    L.execute('railway = 600; clock = clock + 2')
+    check(ev("listText()") == "first 3 -, second 6 -", "listed while nothing says otherwise: " + ev("listText()"))
+    L.execute('send("RUNS_CANCELLED", { runs = { { tripKey = "first", tripDay = 0, stopIndex = 3 } } })')
+    check(ev("listText()") == "first 3 -, second 6 -", "cancelled only further on: " + ev("listText()"))
+    L.execute('send("RUNS_CANCELLED", { runs = { { tripKey = "first", tripDay = 0, stopIndex = 1 } } })')
+    check(ev("listText()") == "second 6 -", ev("listText()"))
+    L.execute('spawn(3, "first") clock = clock + 2')
+    check(ev("listText()") == "first 3 -, second 6 -", "a train runs it after all: " + ev("listText()"))
+
     print(f"{len(fails)} failed" if fails else "all ok")
     sys.exit(1 if fails else 0)
 

@@ -224,9 +224,11 @@ impl Traffic {
     /// A train that was removed because it was stuck comes back for the first of its runs that it
     /// can still start on time; the runs until then are left out. Without that the line would be
     /// a train short until the next day.
-    fn bring_back(&mut self, stuck: &Train) {
+    ///
+    /// The index of that run in its chain; None if it doesn't come back.
+    fn bring_back(&mut self, stuck: &Train) -> Option<usize> {
         if !self.day_plans {
-            return;
+            return None;
         }
         let now = self.clock.minutes;
         let on_time = |i: &usize| {
@@ -235,7 +237,7 @@ impl Traffic {
         };
         let mut left = (stuck.trip_index + 1..stuck.chain.len()).filter(on_time);
         // where passengers get on: a run between two of them starts at a platform others need
-        let Some(next) = left.clone().find(|&i| !stuck.chain[i].is_service_run && !stuck.chain[i].is_parking).or_else(|| left.next()) else { return };
+        let next = left.clone().find(|&i| !stuck.chain[i].is_service_run && !stuck.chain[i].is_parking).or_else(|| left.next())?;
         let mut train = self.new_train(stuck.chain[next..].to_vec(), stuck.day_of(next), stuck.course);
         train.days = (next..stuck.chain.len()).map(|i| stuck.day_of(i)).collect();
         train.places = stuck.places.get(next..).map_or(vec![], <[i64]>::to_vec);
@@ -245,6 +247,7 @@ impl Traffic {
         self.log.push(format!("{}: train {} comes back as train {} for {}, in {:.0} min", self.clock, stuck.id, train.id, train.describe(), Self::spawn_minute(&train) - now));
         self.pending.push(train);
         self.sort_pending();
+        Some(next)
     }
 
     fn spawn_minute(train: &Train) -> f64 {
@@ -362,6 +365,7 @@ impl Traffic {
         } else {
             self.stats.spawn_skipped += 1;
             self.problems.push(format!("{}: could not place {}, skipped", self.clock, train.describe()));
+            self.cancel_runs(train, StopKey { trip: train.trip_index, real: 0 }, train.trip_index + 1);
         }
         train.trip_index += 1;
         train.stop_index = 0;
@@ -656,7 +660,8 @@ impl Traffic {
         }
         self.emit(msg::TRAIN_REMOVE, Data::new().with("trainId", train.id).with("reason", reason as i64));
         if reason == RemoveReason::Stuck {
-            self.bring_back(train);
+            let back = self.bring_back(train).unwrap_or(train.chain.len());
+            self.cancel_runs(train, train.stop_key(), back);
         }
     }
 }
