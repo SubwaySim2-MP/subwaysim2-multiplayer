@@ -135,7 +135,7 @@ impl World {
         weather: u8,
     ) -> Self {
         let clock = WorldClock::new(start_day, start_minute, timescale);
-        let seed = 1;
+        let seed = rand::random(); // other trains and car numbers after every restart
         Self {
             traffic: Traffic::new(map, data, clock, density, seed, off_map),
             weather,
