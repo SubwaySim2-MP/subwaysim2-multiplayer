@@ -61,12 +61,13 @@ impl Server {
         }
     }
 
-    /// Removes a player and tells why; its connection is closed.
-    pub(super) fn kick(&mut self, addr: PeerAddr, reason: &str) {
+    /// Removes a player and tells why; its connection is closed. `banned`: the player
+    /// can't join again, and isn't offered to.
+    pub(super) fn kick(&mut self, addr: PeerAddr, reason: &str, banned: bool) {
         let Some(nonce) = self.peers.get(&addr).map(|p| p.nonce) else { return };
         // the player's channel goes with the player: not reliable, so three times
         for _ in 0..3 {
-            self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", reason));
+            self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", reason).with("final", banned as i64));
         }
         self.remove_peer(addr, &format!("removed: {reason}"), false);
         if let PeerAddr::Ws(id) = addr {
@@ -88,7 +89,7 @@ impl Server {
             let warning = AFK_WARNING.min(limit / 2.0);
             if idle >= limit {
                 let time = describe_duration(Duration::from_secs_f64(limit));
-                self.kick(addr, &format!("You did nothing for {time} and were removed to make room for others. You can join again"));
+                self.kick(addr, &format!("You did nothing for {time} and were removed to make room for others. You can join again"), false);
             } else if idle >= limit - warning && !peer.loading && !std::mem::replace(&mut peer.afk_warned, true) {
                 log(format!("{} seems to be away", peer.name));
                 let time = describe_duration(Duration::from_secs_f64(warning));

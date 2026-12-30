@@ -181,6 +181,7 @@ function MP_Session:join(serverName)
 	self.server			= nil;
 	self.players		= {};
 	self.clock			= nil;
+	self.lost			= nil;
 	MP_Net:setHandler(self);
 
 	MP_Session.notify("Searching for servers (UDP port %d)...", MP_Config.PORT);
@@ -292,12 +293,26 @@ function MP_Session:stop(reason, mapGoes)
 	MP_Net:setHandler(nil);
 	MP_Net:close();
 
+	self.lost		= nil;
 	self.role		= nil;
 	self.state		= nil;
 	self.server		= nil;
 	self.loading	= false;
 	self.players	= {};
 	MP_World:reset();
+end;
+
+--- The server ended the session, or is gone. A player on its map is asked what now
+--- (MP_GameMode:updateLost); after the player's own leave or reconnect nobody asks.
+---@param reason string for stop
+---@param text string what happened, for the player: "$MP_..." or the server's own words
+---@param final boolean|nil joining again doesn't help
+function MP_Session:lose(reason, text, final)
+	local wasConnected = self.state == "connected";
+	self:stop(reason);
+	if wasConnected then
+		self.lost = { text = text, final = final };
+	end;
 end;
 
 ---------------------------------------------------------------------------------------
@@ -343,6 +358,7 @@ function MP_Session:onMessage(connection, msgType, data)
 			self.state				= "connected";
 			self.server.playerId	= data.playerId;
 			self.server.serverName	= data.serverName;
+			self.lastServerName		= data.serverName;		-- for "Reconnect" after the session
 			self.server.mapName		= data.mapName;
 			self.pingTimer			= 0;
 			self.pingSeq			= 0;
@@ -357,9 +373,8 @@ function MP_Session:onMessage(connection, msgType, data)
 		if self.state == "joining" and fromServer and data.nonce == self.server.nonce then
 			self:stop("join rejected (" .. data.reason .. ")");
 		elseif self.state == "connected" and fromServer and data.nonce == self.server.nonce then
-			-- turned down later: the map has loaded and is not the server's (MP_MapCheck)
-			self:stop(data.reason);
-			MP_GameMode.showText("Multiplayer\n\n" .. data.reason .. ".");
+			-- removed: kicked, banned, away, or the loaded map is not the server's (MP_MapCheck)
+			self:lose(data.reason, data.reason, data.final == 1);
 		end;
 
 	elseif msgType == MP_Msg.PONG then
@@ -376,7 +391,7 @@ function MP_Session:onMessage(connection, msgType, data)
 
 	elseif msgType == MP_Msg.LEAVE then
 		if fromServer then
-			self:stop("server closed");
+			self:lose("server closed", "$MP_Lost_ServerClosed");
 		end;
 	end;
 end;
@@ -505,7 +520,7 @@ function MP_Session:update(dt)
 		end;
 
 		if now - self.server.lastRecv > (self.loading and MP_Config.LOADING_TIMEOUT or MP_Config.TIMEOUT) then
-			self:stop("connection to the server timed out");
+			self:lose("connection to the server timed out", "$MP_Lost_Timeout");
 		end;
 	end;
 end;

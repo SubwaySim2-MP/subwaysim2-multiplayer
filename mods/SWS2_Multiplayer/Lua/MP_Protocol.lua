@@ -81,7 +81,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.JOIN_REQUEST]	= { {"nonce", "u32"}, {"version", "u16"}, {"playerName", "str"}, {"mapName", "str"}, {"modVersion", "str"},
 								{"mapCheck", "str"} },	-- fingerprint of the own map's timetables (MP_MapCheck)
 	[MP_Msg.JOIN_ACCEPT]	= { {"nonce", "u32"}, {"playerId", "u16"}, {"serverName", "str"}, {"mapName", "str"}, {"worldTime", "u32"} },
-	[MP_Msg.JOIN_REJECT]	= { {"nonce", "u32"}, {"reason", "str"} },
+	[MP_Msg.JOIN_REJECT]	= { {"nonce", "u32"}, {"reason", "str"},
+								{"final", "u8"} },	-- 1: joining again doesn't help (a ban, another map)
 	[MP_Msg.PING]			= { {"seq", "u16"}, {"clientTime", "u32"}, {"rtt", "u16"} },
 	[MP_Msg.PONG]			= { {"seq", "u16"}, {"clientTime", "u32"}, {"serverTime", "u32"} },
 	[MP_Msg.LEAVE]			= {},

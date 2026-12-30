@@ -215,11 +215,15 @@ def password_checks():
         check("needs a password" in out.stdout, "launcher without a password stops before starting anything")
 
         print("== console: kick and ban")
+        # what a player on the map would be asked with (MP_Session:lose)
+        c3.ex("""local lose = MP_Session.lose
+          function MP_Session:lose(reason, text, final) LOST = { text = text, final = final }; return lose(self, reason, text, final) end""")
         server.command('kick nobody')
         check(H.wait(3, lambda: server.has("No player 'nobody'"), [c3, c4]), "unknown player")
         server.command('kick "right" blocks the line')      # the name, case ignored
         check(H.run([c3, c4], 5, lambda: c3.ev("MP_Session.role") is None), "kicked player is out")
         check(c3.ev("MP_Session.lastStopReason") == "You were removed from this server: blocks the line", "and told why")
+        check(c3.ev("LOST.final") is False, "offered to reconnect")
         check(H.wait(5, lambda: r3.has("session closed"), [c3, c4]) and c4.ev("MP_Session.state") == "connected",
               "its connection is closed, the other player stays")
         c3.ex("MP_Session:join()")
@@ -229,6 +233,7 @@ def password_checks():
               and c3.ev("MP_Session.state") == "connected", "no ban of a player with a local address")
         server.command("ban 127.0.0.1 2h spam")
         check(H.run([c3, c4], 5, lambda: c3.ev("MP_Session.role") is None), "banned address is out")
+        check(c3.ev("LOST.final") is True, "not offered to reconnect")
         c3.ex("MP_Session:join()")
         H.run([c3, c4], 10, lambda: c3.ev("MP_Session.role") is None)
         reason = c3.ev("MP_Session.lastStopReason") or ""
@@ -246,6 +251,11 @@ def password_checks():
         got = len(H.chats(c4, "x"))
         check(12 <= got <= 15, f"a flood of 40 messages is cut ({got} arrived)")
         check(len(H.chats(c3, "You are writing too fast")) == 1, "the writer is told once")
+
+        print("== the server is closed")
+        server.command("quit")
+        check(H.run([c3, c4], 5, lambda: c3.ev("MP_Session.role") is None), "the player is told")
+        check(c3.ev("LOST.text") == "$MP_Lost_ServerClosed" and c3.ev("LOST.final") is None, "offered to reconnect")
         for c in (c3, c4):
             c.ex("MP_Session:stop('test')")
     finally:

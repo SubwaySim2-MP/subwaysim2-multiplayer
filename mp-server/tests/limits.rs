@@ -190,6 +190,7 @@ async fn absent_players_make_room() {
     assert!(t == msg::CHAT && data.str("text").contains("Are you still there?"), "{data:?}");
     let (t, data) = next(&mut away, 2.5).await.expect("removed");
     assert!(t == msg::JOIN_REJECT && data.str("reason").contains("You did nothing for"), "{data:?}");
+    assert_eq!(data.int("final"), 0, "may join again");
     assert!((2.8..4.0).contains(&asked.elapsed().as_secs_f64()), "after {:?}", asked.elapsed());
 
     assert!(next(&mut loading, 0.5).await.is_none(), "who loads the map isn't absent");

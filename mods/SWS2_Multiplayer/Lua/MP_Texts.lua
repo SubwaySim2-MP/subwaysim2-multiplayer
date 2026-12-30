@@ -52,6 +52,10 @@ MP_Texts.en = {
 	MP_Pause_ConfirmLeave		= "Do you want to leave the server? The game closes.",
 	MP_Pause_ConfirmReconnect	= "Do you want to reconnect to the server? The session starts again.",
 	MP_Pause_ConfirmLeaveMenu	= "Do you want to leave the server and return to the main menu?",
+	-- the session ended (MP_GameMode:updateLost)
+	MP_Lost_Timeout				= "The connection to the server timed out",
+	MP_Lost_ServerClosed		= "The server was closed",
+	MP_Lost_LeaveCloses			= "If you leave the server, the game closes.",
 	-- main menu: the tile and the server list (MP_ServerBrowser)
 	MP_MainMenu_Tile			= "Multiplayer",
 	MP_Browser_Title			= "Multiplayer - Servers",
@@ -120,6 +124,9 @@ MP_Texts.de = {
 	MP_Pause_ConfirmLeave		= "Möchtest du den Server verlassen? Das Spiel wird beendet.",
 	MP_Pause_ConfirmReconnect	= "Möchtest du dich neu mit dem Server verbinden? Die Sitzung startet neu.",
 	MP_Pause_ConfirmLeaveMenu	= "Möchtest du den Server verlassen und zum Hauptmenü zurückkehren?",
+	MP_Lost_Timeout				= "Zeitüberschreitung bei der Verbindung zum Server",
+	MP_Lost_ServerClosed		= "Der Server wurde beendet",
+	MP_Lost_LeaveCloses			= "Wenn du den Server verlässt, wird das Spiel beendet.",
 	MP_MainMenu_Tile			= "Mehrspieler",
 	MP_Browser_Title			= "Mehrspieler - Server",
 	MP_Browser_Join				= "Beitreten",

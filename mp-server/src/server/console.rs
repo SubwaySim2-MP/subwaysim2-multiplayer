@@ -31,7 +31,7 @@ impl Server {
         match self.find_player(who) {
             Ok(addr) => {
                 let reason = if reason.is_empty() { String::new() } else { format!(": {}", sanitize(reason, MAX_CHAT_LENGTH)) };
-                self.kick(addr, &format!("You were removed from this server{reason}"));
+                self.kick(addr, &format!("You were removed from this server{reason}"), false);
             }
             Err(e) => log(e),
         }
@@ -68,7 +68,7 @@ impl Server {
         let banned: Vec<PeerAddr> =
             self.peer_addrs().into_iter().filter(|&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).collect();
         for addr in banned {
-            self.kick(addr, &text);
+            self.kick(addr, &text, true);
         }
     }
 

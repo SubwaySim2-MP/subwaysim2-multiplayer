@@ -238,7 +238,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
             ("mapName", Str),
             ("worldTime", U32),
         ],
-        msg::JOIN_REJECT => &[("nonce", U32), ("reason", Str)],
+        // final: 1 if joining again doesn't help (a ban, another map)
+        msg::JOIN_REJECT => &[("nonce", U32), ("reason", Str), ("final", U8)],
         msg::PING => &[("seq", U16), ("clientTime", U32), ("rtt", U16)],
         msg::PONG => &[("seq", U16), ("clientTime", U32), ("serverTime", U32)],
         msg::LEAVE => &[],

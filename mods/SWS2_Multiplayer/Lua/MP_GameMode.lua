@@ -335,14 +335,6 @@ function MP_GameMode.showServerInfo(freePlay)
 	freePlay:_showPopup(MP_GameMode.getServerInfoText(), { "$ui_Generic_OK" });
 end;
 
---- Shows a text in the multiplayer scenario in the game's dialogue box (one OK button).
-function MP_GameMode.showText(text)
-	local freePlay = MP_GameMode.isMultiplayerScenario(g_scenario) and g_scenario.freePlay or nil;
-	if freePlay ~= nil and freePlay._showPopup ~= nil then
-		pcall(freePlay._showPopup, freePlay, text, { "$ui_Generic_OK" });
-	end;
-end;
-
 ---------------------------------------------------------------------------------------
 -- pause menu: leave the server, reconnect
 
@@ -375,8 +367,7 @@ end;
 --- menu, MP_Gate wakes on the reconnect marker and MP_Session joins.
 function MP_GameMode.reconnect()
 	MP_Net.log("Reconnecting to the server");
-	MP_Gate.writeReconnect(MP_Config.PORT, MP_Session.getPlayerName(),
-		MP_Session.server ~= nil and MP_Session.server.serverName or nil, MP_Session.fromMenu);
+	MP_Gate.writeReconnect(MP_Config.PORT, MP_Session.getPlayerName(), MP_Session.lastServerName, MP_Session.fromMenu);
 	MP_Session:stop("reconnecting");
 	g_scenario:onEndPlay();
 end;
@@ -390,6 +381,62 @@ function MP_GameMode.checkQuit()
 		quit();
 	elseif g_scenario ~= nil then
 		g_scenario:onEndPlay();		-- no quit here: at least to the main menu
+	end;
+end;
+
+---------------------------------------------------------------------------------------
+-- the session ended without the player's doing (MP_Session:lose): reconnect or leave?
+
+--- The game's dialogue box, as in the pause menu (Patches/PauseMenu).
+---@param lost table MP_Session.lost
+local function askLost(lost)
+	local text = "Multiplayer\n\n" .. MP_Texts.get(lost.text);
+	if text:find("[%.!%?]$") == nil then
+		text = text .. ".";
+	end;
+	if not MP_Session.fromMenu then
+		text = text .. "\n\n" .. MP_Texts.get("$MP_Lost_LeaveCloses");
+	end;
+	local function choose(action)
+		return function()
+			MP_Session.lost = nil;
+			action();
+		end;
+	end;
+	-- the game gives the last button the focus: not the one that may close the game
+	local buttons, callbacks = { MP_GameMode.LEAVE_TEXT }, { choose(MP_GameMode.leaveServer) };
+	if not lost.final then
+		table.insert(buttons, MP_GameMode.RECONNECT_TEXT);
+		table.insert(callbacks, choose(MP_GameMode.reconnect));
+	end;
+	local popup = g_GUI:showPopup(SSB_DialogueBox);
+	popup:init(text, buttons, callbacks);
+	lost.popup = popup;
+end;
+
+--- Asks once the map runs (a session may end while it loads); Escape is "Leave".
+function MP_GameMode.updateLost()
+	local lost = MP_Session.lost;
+	if lost == nil then
+		return;
+	end;
+	if not MP_GameMode.isMultiplayerScenario(g_scenario) then
+		MP_Session.lost = nil;		-- in the main menu MP_MenuDialog says it
+		return;
+	end;
+	if lost.popup == nil then
+		if not MP_GameMode.isRunning() then
+			return;
+		end;
+		local ok, err = pcall(askLost, lost);
+		if not ok then
+			MP_Net.log("Cannot ask after the session: %s", tostring(err));
+			MP_Session.lost = nil;		-- the pause menu has both
+		end;
+	elseif g_inputMapper ~= nil and g_inputMapper:getKeyDown("Escape") then
+		MP_Session.lost = nil;
+		pcall(g_GUI.closePopup, g_GUI, lost.popup);
+		MP_GameMode.leaveServer();
 	end;
 end;
 
@@ -534,6 +581,7 @@ function MP_GameMode:updateNoPause(dt)
 	if MP_GameMode.originalSetIsPaused ~= nil then
 		MP_GameMode.keepRunning();
 	end;
+	MP_GameMode.updateLost();
 
 	if MP_Session.state ~= "connected" or MP_World.clock == nil then
 		self.startedFor, self.loadingFor = nil, nil;

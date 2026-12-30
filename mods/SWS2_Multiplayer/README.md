@@ -33,6 +33,8 @@ Control** in the sandbox menu, or sit down in its cab (while the train stands). 
 Train** gives it back to the server. Pass a red signal and the screen goes dark for a
 moment: your train is back in front of it. In the pause menu, **Leave Server** closes the game
 (back to the main menu if you joined from its server list) and **Reconnect** joins the same server again.
+If the session ends without you (the server closes, the connection is lost, you are kicked), a dialog
+says why and offers both; after a ban or with another version of the map only Leave Server.
 
 You can join without the DLCs the server's trains are from. You then see the game's own stand-ins for those
 trains: they run where everybody else sees them, but you can't board or drive them. Trips on the U4 can only

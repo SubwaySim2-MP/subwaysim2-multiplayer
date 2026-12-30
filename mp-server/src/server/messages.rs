@@ -90,18 +90,19 @@ impl Server {
         if !allowed {
             return; // the game asks again
         }
-        let reject = |s: &mut Self, reason: String| {
-            s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
+        // hopeless: asking again won't help
+        let reject = |s: &mut Self, reason: String, hopeless: bool| {
+            s.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason).with("final", hopeless as i64));
             log(format!("Rejected join from {}: {reason}", s.describe(addr)));
         };
         let ip = self.ip_of(addr);
         if let Some(reason) = ip.and_then(|ip| self.bans.check(ip)) {
-            reject(self, reason);
+            reject(self, reason, true);
             return;
         }
         let protocol = data.int("version");
         if protocol != PROTOCOL_VERSION as i64 {
-            reject(self, format!("Protocol version {protocol}, server has {PROTOCOL_VERSION}"));
+            reject(self, format!("Protocol version {protocol}, server has {PROTOCOL_VERSION}"), true);
             return;
         }
         let mod_version = sanitize(data.str("modVersion"), MAX_NAME_LENGTH);
@@ -113,12 +114,13 @@ impl Server {
                     if mod_version.is_empty() { "unknown version" } else { &mod_version },
                     self.cfg.min_mod_version
                 ),
+                true,
             );
             return;
         }
         match self.cfg.map_check.as_ref().map(|c| c.check_join(&sanitize(data.str("mapCheck"), 64))) {
             Some(Verdict::Reject(reason)) => {
-                reject(self, reason);
+                reject(self, reason, true);
                 return;
             }
             Some(Verdict::Warn(text)) => log(format!("Join from {}: {text}", self.describe(addr))),
@@ -128,14 +130,14 @@ impl Server {
             self.remove_peer(addr, "reconnecting", true);
         }
         if self.peers.len() >= self.cfg.max_players {
-            reject(self, "Server is full".into());
+            reject(self, "Server is full".into(), false);
             return;
         }
         let per_address = self.cfg.rules.max_players_per_address;
         if let Some(ip) = ip.filter(|&ip| per_address > 0 && !is_local(ip)) {
             let same = self.peers.keys().filter(|&&a| self.ip_of(a).is_some_and(|other| address_key(other) == address_key(ip))).count();
             if same >= per_address {
-                reject(self, format!("Too many players from your address, this server allows {per_address}"));
+                reject(self, format!("Too many players from your address, this server allows {per_address}"), false);
                 return;
             }
         }
@@ -274,7 +276,7 @@ impl Server {
                         log(format!("{pname} has another track: {segments}, {:.1} m", data.num("length")));
                         // the player's channel goes with the player: not reliable, so three times
                         for _ in 0..3 {
-                            self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason));
+                            self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason).with("final", 1));
                         }
                         self.remove_peer(addr, "removed: the map mod is not the server's", false);
                     }
