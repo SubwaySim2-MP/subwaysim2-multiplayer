@@ -1372,6 +1372,17 @@ function MP_PuppetController:readyForDeparture()
 	end);
 end;
 
+--- The lights inside are automatic again whenever the train is done with a stop, as with the game's
+--- AI (TrainAIController.updateCloseDoors). Trains without that automatic have them on from then on
+--- (LightManager.setInteriorLightState); by day nothing else switches them on. Such a train may be
+--- dark from when its bodies first appear (their scripts switch the lights by the time of day) to its
+--- next stop, in singleplayer too. Not in a train a player drives, nor a parked one.
+function MP_PuppetController:resetInteriorLights(state)
+	if state.driverId == nil and self.parkedAt == nil then
+		self.trainComposition:callEvent("setInteriorLightState", EInteriorLightState.Auto);
+	end;
+end;
+
 --- A train that opens no doors at its stop: nobody tells the clients when it leaves, it moves off.
 function MP_PuppetController:watchDeparture(state)
 	if state.driverId ~= nil or self.doorPhase ~= "closed" then
@@ -1379,6 +1390,7 @@ function MP_PuppetController:watchDeparture(state)
 	elseif state.doors == "closed" and self:standsAtStop(state) then
 		self.leavesWithoutDoors = true;
 	elseif self.leavesWithoutDoors and math.abs(self.lastSpeed) >= 0.1 then
+		self:resetInteriorLights(state);
 		self:readyForDeparture();
 	end;
 end;
@@ -1415,6 +1427,7 @@ function MP_PuppetController:updateDoors(state, dt)
 		if self.newTripAt ~= nil and self.doorPhase == "open" and now() - self.newTripAt > NEW_TRIP_WAIT
 				and self.cabChangeAt == nil and self.trainComposition:getActiveCab() ~= nil then
 			self.newTripAt = nil;
+			self:resetInteriorLights(state);
 			self:readyForDeparture();		-- the trip before is over
 			self:unlockDoors(state, true);
 		end;
@@ -1434,6 +1447,7 @@ function MP_PuppetController:updateDoors(state, dt)
 		self.closeTimer	= self.closeTimer - dt;
 		if self.closeTimer <= 0 then
 			self.closeTimer = 1;
+			self:resetInteriorLights(state);
 			foreachDoorManager(self.trainComposition, function(vehicle, doorManager)
 				doorManager:closeDoors();
 			end);

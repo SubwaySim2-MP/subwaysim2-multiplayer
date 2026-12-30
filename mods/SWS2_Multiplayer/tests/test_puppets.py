@@ -105,6 +105,7 @@ function Composition:destroy() self.killPending = true end
 function Composition:foreachVehicle(f) for _, v in ipairs(self.vehicles) do f(v) end end
 function Composition:isPlayerInside() return true end
 function readyCalls() local e = puppet().vehicles[1].events; return e and e.onAIReadyForDeparture or 0 end
+EInteriorLightState = { Off = 1, Permanent = 2, Auto = 3 }
 function Composition:callEvent(name) self.events[name] = (self.events[name] or 0) + 1 end
 function Composition:allDoorsClosed()
   for _, v in ipairs(self.vehicles) do if v.dm.closed ~= true then return false end end
@@ -1477,7 +1478,7 @@ def main():
     check(L.eval("puppet().pisOf") is not None, "the next passenger trip is shown again")
 
     print("== parked trains are dark, works trains get their cargo")
-    L.execute('''EInteriorLightState = { Off = 1, Auto = 3 }; CargoManager = {}; lights, cargo, untilDeparture = {}, {}, 60
+    L.execute('''CargoManager = {}; lights, cargo, untilDeparture = {}, {}, 60
       parkedTT = setmetatable({ id = "26-12-16_Park", isParking = function() return parkedTT.parks end, parks = true,
         getTimeUntilDeparture = function() return untilDeparture end,
         getStop = function(_, i) return { index = i, cargoState = ({ [2] = "SleepersAll", [5] = "UnloadedAll" })[i] } end }, getmetatable(before))
@@ -1526,7 +1527,60 @@ def main():
     L.execute("MP_Puppets.puppets[8].controller.cargoTimetable = nil; cargo = {}; MP_World.trains[8].stopIndex = 4; MP_World.trains[8].departed = true")
     parked(1)
     check(L.eval("#cargo == 1 and cargo[1] == 'SleepersAll'"), "a train that appears under way has the cargo of the last stop with one")
-    L.execute("MP_World.trains[8] = nil; EInteriorLightState = nil; CargoManager = nil; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
+    L.execute("MP_World.trains[8] = nil; CargoManager = nil; table.remove(timetableList); MP_Puppets.timetableIndex = nil")
+    run(0.5)
+
+    print("== the lights inside at every stop, as the game's AI (HK trains have no automatic of their own)")
+    L.execute('''lights = {}
+      runTT = setmetatable({ id = "26-12-16_Run" }, getmetatable(before))
+      sidingTT = setmetatable({ id = "26-12-16_Siding", isParking = function() return true end, getTimeUntilDeparture = function() return 60 end }, getmetatable(before))
+      table.insert(timetableList, runTT); table.insert(timetableList, sidingTT); MP_Puppets.timetableIndex = nil
+      MP_World.trains[10] = { id = 10, line = "U3", composition = "Berlin_HK_2x", hidden = false, load = 20, doors = "closed", tripKey = "Run",
+        tripDay = 20803, stopIndex = 4, segment = 1, distance = 500, speed = 5, updatedAt = clock }''')
+
+    def lit(seconds, change=""):
+        """the light switches the train's cars were told in that time"""
+        L.execute("lights = {}; local t = MP_World.trains[10]; " + change)
+        for _ in range(int(seconds / dt)):
+            g.clock = g.clock + dt
+            L.execute("local t = MP_World.trains[10]; t.updatedAt = clock; t.distance = t.distance + t.speed * %f; MP_Puppets:updateNoPause(%f)" % (dt, dt))
+            L.execute('''local p = MP_Puppets.puppets[10]; if p then
+              p.composition.callEvent = function(c, name, v) if name == "setInteriorLightState" then table.insert(lights, v) end end
+              p.composition:step(%f) end''' % dt)
+        return list(g.lights.values())
+
+    phase = "MP_Puppets.puppets[10].controller.doorPhase"
+    off, auto = 1, 3
+    close_again = "for _, v in ipairs(MP_Puppets.puppets[10].composition.vehicles) do v.dm.closeCalls = 0 end; "
+    arrive = "t.speed = 0; t.stopIndex = t.stopIndex + 1; t.atStop = t.stopIndex; t.departed = false; "
+    leaves = 't.doors = "closing"; t.departed = true; t.speed = 5'
+    check(lit(4) == [], "appeared between two stops: nothing until its first stop, as in singleplayer")
+    check(lit(8, arrive + 't.doors = "open"') == [] and L.eval(phase) == "open", "doors open: nothing yet")
+    check(lit(1.5, close_again + 't.doors = "closing"; t.departed = true') == [], "nor during the closing warning")
+    told = lit(4, "t.speed = 5")
+    check(told != [] and set(told) == {auto} and L.eval(phase) == "closed", f"automatic when its doors close ({told})")
+    check(lit(4) == [], "and left alone on the way")
+    check(lit(8, arrive + 't.doors = "closed"') == [], "a stop without doors: nothing while it stands")
+    check(lit(4, "t.departed = true; t.speed = 5") == [auto], "automatic once when it leaves")
+
+    print("   a player drives it")
+    check(lit(8, arrive + 't.doors = "open"') == [] and L.eval(phase) == "open", "at a stop, doors open")
+    check(lit(6, close_again + "t.driverId = 9; " + leaves) == [] and L.eval(phase) == "closed", "doors closed by a player: their light switch counts")
+    check(lit(8, arrive + 't.doors = "closed"') == [] and lit(4, "t.departed = true; t.speed = 5") == [], "nor when they leave without opening them")
+    check(lit(4, "t.driverId = nil") == [], "handed back on the way: as the player left it, as in singleplayer")
+    lit(8, arrive + 't.doors = "open"')
+    told = lit(6, close_again + leaves)
+    check(told != [] and set(told) == {auto}, f"automatic from its next stop on ({told})")
+
+    print("   its next trip")
+    check(lit(14, arrive + 't.doors = "open"') == [] and L.eval(phase) == "open", "at the terminus, doors open")
+    check(lit(4, 'MP_Puppets.puppets[10].controller.trip = "old"; t.stopIndex, t.atStop = 1, 1') == [auto], "begins with the doors open: the stop before is done")
+    told = lit(6, close_again + 't.tripKey = "Siding"; t.doors = "closing"')
+    check(told == [off] and L.eval(phase) == "closed", f"is a stand in a siding: dark, also once its doors close ({told})")
+    check(lit(4) == [], "and stays dark")
+    told = lit(4, "t.departed = true; t.speed = 5")
+    check(told != [] and set(told) == {auto}, f"until it leaves ({told})")
+    L.execute("MP_World.trains[10] = nil; table.remove(timetableList); table.remove(timetableList); MP_Puppets.timetableIndex = nil")
     run(0.5)
 
     print("== a train at its stop: at the platform, where the server has it")
