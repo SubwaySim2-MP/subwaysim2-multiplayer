@@ -9,13 +9,8 @@ const german = document.documentElement.lang === "de";
 /** The text in the language of the page. */
 const text = (de, en) => german ? de : en;
 
-// Changing the language stays at the same question or section, and is remembered for the hint (see lang.js).
-for (const a of document.querySelectorAll(".lang a, .hint a")) {
-  a.addEventListener("click", () => {
-    a.hash = location.hash;
-    try { localStorage.setItem("lang", a.lang); } catch {}
-  });
-}
+// Changing the language stays at the same question or section.
+for (const a of document.querySelectorAll(".lang a")) a.addEventListener("click", () => { a.hash = location.hash; });
 
 // -- small helpers ----------------------------------------------------------------------
 

@@ -18,9 +18,6 @@ strong{font-weight:600}
 img{display:block;max-width:100%;height:auto}
 button{font:inherit;cursor:pointer}
 
-.hint{display:none;padding:8px var(--side);background:var(--slate)}
-html.other .hint{display:block}
-.hint a{color:#fff}
 
 .top{display:flex;flex-wrap:wrap;align-items:center;padding:10px var(--side);border-bottom:1px solid var(--sky)}
 .top a{display:flex;align-items:center;min-height:44px;color:#fff;font-size:20px;font-weight:500;text-decoration:none}
