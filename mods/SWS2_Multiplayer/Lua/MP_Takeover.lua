@@ -183,6 +183,10 @@ local T = function(...)
 end;
 
 local function doorsOpen(composition)
+	if composition.isVirtual and MP_Takeover.isDrivingComposition(composition) and MP_Takeover.isStanding(composition) then
+		-- the bodies are gone, and allDoorsClosed sees no door without them
+		return MP_Doors.openWithoutBodies(MP_Takeover.driving);
+	end;
 	return composition.allDoorsClosed ~= nil and not composition:allDoorsClosed();
 end;
 
@@ -288,6 +292,7 @@ function MP_Takeover:startDriving(pending)
 	self.driving = { trainId = trainId, composition = composition, freePlay = pending.freePlay,
 		service = train.service, reportTimer = 0 };
 	MP_Debriefing.startRecord(pending.freePlay.scenario);
+	MP_Takeover.watchBodies(self.driving);
 	log("Took over train %d (%s)", trainId, tostring(train.service));
 	if not self:startPlayer(pending.freePlay, timetable, stopIndex) then
 		self:startLocalAI(timetable, stopIndex, true);
@@ -1018,7 +1023,7 @@ function MP_Takeover:report()
 	if segment == nil then
 		return;
 	end;
-	local doors = composition.allDoorsClosed ~= nil and not composition:allDoorsClosed();
+	local doors = doorsOpen(composition);
 	driving.lastReport = {
 		trainId		= driving.trainId,
 		segment		= segment,

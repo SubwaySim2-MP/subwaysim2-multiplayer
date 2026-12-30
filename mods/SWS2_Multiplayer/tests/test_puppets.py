@@ -275,6 +275,7 @@ function freePlay.scenario.tasks:generateFromTimetable(tt, count, direction, sto
 end
 function freePlay.scenario.tasks:getTask() return { timetable = self.generated.timetable, stopIndex = self.generated.stopIndex } end
 function Composition:getFirstVehicle() return self.vehicles[1] end
+function Composition:getVehicles() return self.vehicles end
 function freePlay:_clearPlayerTasks() self.cleared = (self.cleared or 0) + 1 end
 function freePlay:_clearService() self.service = nil end
 function freePlay:_getDriverCab() if cab.currentUser ~= nil then return cab end end
@@ -488,6 +489,7 @@ occupies, plainStop, doorsShut, activeService = Composition.occupiesSection, TT.
 function cabs(stop, active, cab, lies)
   local c = puppet()
   MP_Takeover.driving.mode = "player"
+  c.isVirtual = false          -- its driver is near: it has bodies
   c:setIsAIControlled(false)
   freePlay.getActiveService = function() return c, c.timetable, 3 end
   MP_Takeover.driving.playerStop, g_scenario.currentTask = nil, nil
@@ -500,7 +502,7 @@ function cabs(stop, active, cab, lies)
 end
 function cabsBack()
   Composition.occupiesSection, TT.getStop, Composition.allDoorsClosed, freePlay.getActiveService = occupies, plainStop, doorsShut, activeService
-  puppet().activeDirection, puppet().activeCab = 1, "cab1"
+  puppet().activeDirection, puppet().activeCab, puppet().isVirtual = 1, "cab1", true
 end
 '''
 

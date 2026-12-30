@@ -37,7 +37,8 @@ PATCHED = {
     "TrainComposition": "TrainComposition.assignTimetable TrainComposition.destroy TrainComposition.isPlayerInside "
                         "TrainComposition.onPassedStopSignal TrainComposition.onIllegalTurnaroundDetected "
                         "TrainComposition.onCollided TrainComposition.onDerailed TrainAIController.update "
-                        "TrainAIController.onTimetableCompleted Timetable.shouldRunForCurrentDensity",
+                        "TrainAIController.onTimetableCompleted Timetable.shouldRunForCurrentDensity "
+                        "TrainComposition.despawnVehicles TrainComposition.spawnVehicles",
     "TaskStack": "SSB_TaskStack.addGenericTasks SSB_TaskStack.generateFromTimetable",
     "RandomDraws": "MultipleUnit.drawRandomNumber MultipleUnit.getFreeNumberCount VehicleNumber.drawRandomNumber "
                    "Utils.drawRandom SSB_KMCounter._drawStartKm Player.getRandomDriverCharacter",

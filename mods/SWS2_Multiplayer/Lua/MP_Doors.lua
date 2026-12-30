@@ -25,6 +25,12 @@
 -- a body): passengers on the receiving side may still open a door of an unlocked side by
 -- themselves. What the player there does with a door goes to the driver's game: MP_Use.
 --
+-- A driver who goes far from their standing train: the game takes its bodies, and the doors
+-- with them (the unlocked sides stay, in DoorManager), and builds the cars anew with closed
+-- doors. The doors as they were are kept meanwhile, sent as before, and opened again when
+-- the bodies are back (keep, kept, restore; hooked in Patches/TrainComposition.lua).
+-- PaiinzZ's fork (https://github.com/PaiinzZ) found and first fixed this; written anew here.
+--
 --
 -- Author:	divadsn
 -- Date:	19/12/2026
@@ -105,7 +111,8 @@ local function doorWantsOpen(door)
 end;
 
 --- The doors of a composition, in the frame of its front: { segment, distance, cars }.
-function MP_Doors.capture(composition)
+---@param kept table|nil the doors kept for a composition without bodies (MP_Doors.kept)
+function MP_Doors.capture(composition, kept)
 	local segment, distance = ends(composition);
 	local out = { segment = segment, distance = distance, cars = {} };
 	for i, car in ipairs(MP_Doors.layout(composition, 1)) do
@@ -125,6 +132,13 @@ function MP_Doors.capture(composition)
 				end;
 			end;
 		end;
+		if composition.isVirtual then
+			-- no doors, or only those of the cars built so far (spread spawning): as they were
+			local was = kept ~= nil and kept.cars[car.vehicle] or nil;
+			for _, side in ipairs({ LEFT, RIGHT }) do
+				masks[side] = was ~= nil and was.masks[side * car.o] or 0;
+			end;
+		end;
 		out.cars[i] = { unlocked = unlocked, left = masks[LEFT], right = masks[RIGHT] };
 	end;
 	return out;
@@ -139,12 +153,126 @@ local function stateKey(state)
 end;
 
 ---------------------------------------------------------------------------------------
+-- the driver's train without bodies
+
+--- Keeps the doors of the train the player drives, right before its bodies go. Per car,
+--- sides as the vehicle's own: unlocked, the doors' masks and the open doors by their index
+--- (-> whether they stay open, or close by themselves).
+function MP_Doors.keep(driving)
+	local kept = { cars = {}, cabDoorOpen = false };
+	for _, car in ipairs(MP_Doors.layout(driving.composition, 1)) do
+		local dm = car.doorManager;
+		if dm ~= nil then
+			local was = { unlocked = {}, masks = { [LEFT] = 0, [RIGHT] = 0 }, open = {} };
+			for _, side in ipairs({ LEFT, RIGHT }) do
+				was.unlocked[side] = dm.doorsUnlocked ~= nil and dm.doorsUnlocked[side] or nil;
+			end;
+			for side, list in pairs(car.sides) do
+				for k, entry in ipairs(list) do
+					if k <= MP_Doors.MAX_DOORS and doorWantsOpen(entry.door) then
+						was.masks[side * car.o] = was.masks[side * car.o] + 2 ^ (k - 1);
+					end;
+				end;
+			end;
+			for index, door in ipairs(dm.passengerDoors or {}) do
+				if doorWantsOpen(door) then
+					was.open[index] = { side = door.side or LEFT, stays = door.autoCloseEnabled == false };
+				end;
+			end;
+			-- a cab door that keeps the train from moving counts as an open door (allDoorsClosed);
+			-- the game builds it closed again, as in singleplayer
+			for _, door in ipairs(dm.cabDoors or {}) do
+				if door.canPreventTraction ~= nil and door:canPreventTraction()
+					and not door:isInStatus(ERVDM_DoorStatus.Closed) then
+					kept.cabDoorOpen = true;
+				end;
+			end;
+			kept.cars[car.vehicle] = was;
+		end;
+	end;
+	driving.keptDoors = kept;
+end;
+
+--- What is kept of the driver's doors, or nil. A side locked since (the local AI leaving a
+--- stop) stays locked with its doors shut; a train that moves since has nothing kept.
+function MP_Doors.kept(driving)
+	local kept = driving.keptDoors;
+	if kept == nil then
+		return nil;
+	end;
+	if not MP_Takeover.isStanding(driving.composition) then
+		driving.keptDoors = nil;
+		return nil;
+	end;
+	for vehicle, was in pairs(kept.cars) do
+		local dm = vehicle:getComponent(DoorManager);
+		for _, side in ipairs({ LEFT, RIGHT }) do
+			if was.unlocked[side] and not dm.doorsUnlocked[side] then
+				was.unlocked[side], was.masks[side] = nil, 0;
+				for index, door in pairs(was.open) do
+					if door.side == side then
+						was.open[index] = nil;
+					end;
+				end;
+			end;
+		end;
+	end;
+	return kept;
+end;
+
+--- Whether the standing train without bodies has doors released or open: PLAYER_TRAIN's
+--- "doors", which with bodies is `not allDoorsClosed()`.
+function MP_Doors.openWithoutBodies(driving)
+	for _, vehicle in ipairs(driving.composition:getVehicles()) do
+		local dm = vehicle:getComponent(DoorManager);
+		if dm ~= nil and dm.doorsUnlocked ~= nil and (dm.doorsUnlocked[LEFT] or dm.doorsUnlocked[RIGHT]) then
+			return true;
+		end;
+	end;
+	local kept = MP_Doors.kept(driving);
+	if kept == nil then
+		return false;
+	end;
+	for _, was in pairs(kept.cars) do
+		if next(was.open) ~= nil then
+			return true;		-- open although not released
+		end;
+	end;
+	return kept.cabDoorOpen;
+end;
+
+--- The bodies are back: the sides and doors as they were.
+function MP_Doors.restore(driving, kept)
+	driving.keptDoors = nil;
+	for vehicle, was in pairs(kept.cars) do
+		local dm = vehicle:getComponent(DoorManager);
+		for _, side in ipairs({ LEFT, RIGHT }) do
+			if was.unlocked[side] and not dm.doorsUnlocked[side] then
+				dm:unlockDoors(side * (vehicle:getOrientation() or 1));
+			end;
+		end;
+		for index, open in pairs(was.open) do
+			local door = dm.passengerDoors[index];
+			if door ~= nil and not doorWantsOpen(door) then
+				-- open at once and without its sound, as if it had been there all along
+				local before = door.animTimeCurrent;
+				door.animTimeCurrent = 1;
+				door:openDoor(open.stays);
+				if not doorWantsOpen(door) then
+					door.animTimeCurrent = before;		-- it may not open
+				end;
+			end;
+		end;
+	end;
+end;
+
+---------------------------------------------------------------------------------------
 -- the driver's side
 
 --- Sends the doors of the train the player drives when they changed, else every
 --- REPEAT_INTERVAL: send(data, changed). `driving` is MP_Takeover's { trainId, composition }.
 function MP_Doors.report(driving, send)
-	local state = MP_Doors.capture(driving.composition);
+	local state = MP_Doors.capture(driving.composition, MP_Doors.kept(driving));
 	if state.segment == nil then
 		return;
 	end;

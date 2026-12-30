@@ -3,11 +3,13 @@
 -- SubwaySim 2 Multiplayer
 -- Module Patches/TrainComposition.lua
 --
--- Server trains: the game neither removes them nor plans their routes.
+-- Server trains: the game neither removes them nor plans their routes. The one the player
+-- drives keeps its open doors while the game has taken its bodies (MP_Doors).
 --
 -- Patched game code, to be checked after a game update:
 --   RailVehicle/TrainComposition.lua: assignTimetable, destroy, isPlayerInside, onPassedStopSignal,
---     onIllegalTurnaroundDetected, onCollided, onDerailed
+--     onIllegalTurnaroundDetected, onCollided, onDerailed, despawnVehicles, spawnVehicles (the
+--     only way the bodies of a composition go and come back, also spread over frames)
 --   TrainAIController: update, onTimetableCompleted; Timetable: shouldRunForCurrentDensity
 --   Overridden on the instances.
 --
@@ -82,9 +84,44 @@ function MP_Takeover:guard(ai, timetable)
 	end;
 end;
 
+--- Far from the player the game takes a train's bodies (updateVisibility), and its doors
+--- with them: those of the standing train the player drives are kept from right before that
+--- until right after the bodies are back.
+function MP_Takeover.watchBodies(driving)
+	local composition = driving.composition;
+	composition.despawnVehicles, composition.spawnVehicles = nil, nil;		-- the class's
+	local despawn, spawn = composition.despawnVehicles, composition.spawnVehicles;
+	local function safely(what, ...)
+		local ok, result = pcall(what, ...);
+		if not ok then
+			log("Train %d: its doors while far away: %s", driving.trainId, tostring(result));
+		end;
+		return ok and result or nil;
+	end;
+	composition.despawnVehicles = function(c, ...)
+		-- (not virtual: all bodies are there; else a spread spawn ends, what is kept stays)
+		if not c.isVirtual and MP_Takeover.isStanding(c) then
+			safely(MP_Doors.keep, driving);
+		end;
+		return despawn(c, ...);
+	end;
+	composition.spawnVehicles = function(c, ...)
+		if not c.isVirtual then
+			return spawn(c, ...);		-- every frame while the player sits in the cab
+		end;
+		local kept = safely(MP_Doors.kept, driving);	-- now: what was locked meanwhile stays so
+		spawn(c, ...);
+		if kept ~= nil then
+			safely(MP_Doors.restore, driving, kept);
+		end;
+	end;
+end;
+
 function MP_Takeover.unguard(composition)
 	if composition ~= nil then
 		rawset(composition, "assignTimetable", nil);		-- keepFromControlCenter
+		rawset(composition, "despawnVehicles", nil);		-- watchBodies
+		rawset(composition, "spawnVehicles", nil);
 	end;
 	if composition ~= nil and composition.mpDestroyGuard then
 		rawset(composition, "destroy", nil);		-- the class's again
