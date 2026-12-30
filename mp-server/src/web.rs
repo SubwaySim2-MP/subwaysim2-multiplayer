@@ -7,7 +7,8 @@
 //!   {"type": "map"}   the track network, once
 //!   {"type": "live"}  clock, trains, signals and players; the page asks again after each
 //!                     answer, so a slow browser never piles up messages here
-//! A server with a password wants the usual login (mp_proto::auth) first.
+//! A server with a password wants the usual login (mp_proto::auth) first. The page connects to
+//! the very address it was loaded from, so it also works in a folder of a reverse proxy.
 //!
 //! Coordinates are metres, x to the east and y to the south (Unreal's axes).
 

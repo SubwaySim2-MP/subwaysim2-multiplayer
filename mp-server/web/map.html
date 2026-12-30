@@ -113,7 +113,8 @@ function hmac(key,text){
 const ask=type=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(typeof type==="string"?{type}:type))};
 function note(t){$("note").hidden=!t;$("note").textContent=t||""}
 function connect(){
-  const u=new URL(".",location.href);u.protocol=u.protocol==="https:"?"wss:":"ws:";
+  // the page's own address, not its folder: a proxy may have the server at /berlin-1, without a / at the end
+  const u=new URL(location.href);u.search=u.hash="";u.protocol=u.protocol==="https:"?"wss:":"ws:";
   ws=new WebSocket(u);
   ws.onopen=()=>{retry=1000;ask("info")};
   ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}receive(m)};
