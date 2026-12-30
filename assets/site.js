@@ -4,21 +4,18 @@ const SERVERS = "/data/servers.json";
 
 // -- language ---------------------------------------------------------------------------
 
-const langButtons = document.querySelectorAll("[data-set]");
-const title = document.querySelector("title");
+const german = document.documentElement.lang === "de";
 
-function setLang(lang) {
-  document.documentElement.lang = lang;
-  document.title = title.dataset[lang];
-  for (const b of langButtons) b.setAttribute("aria-pressed", b.dataset.set === lang);
-}
-for (const b of langButtons) {
-  b.addEventListener("click", () => {
-    setLang(b.dataset.set);
-    try { localStorage.setItem("lang", b.dataset.set); } catch {}
+/** The text in the language of the page. */
+const text = (de, en) => german ? de : en;
+
+// Changing the language stays at the same question or section, and is remembered for the hint (see lang.js).
+for (const a of document.querySelectorAll(".lang a, .hint a")) {
+  a.addEventListener("click", () => {
+    a.hash = location.hash;
+    try { localStorage.setItem("lang", a.lang); } catch {}
   });
 }
-setLang(document.documentElement.lang);
 
 // -- small helpers ----------------------------------------------------------------------
 
@@ -26,17 +23,6 @@ function el(tag, props = {}, ...children) {
   const e = Object.assign(document.createElement(tag), props);
   e.append(...children);
   return e;
-}
-
-/** A text in both languages; the style sheet shows the one of the page. */
-function both(de, en) {
-  const f = document.createDocumentFragment();
-  for (const [lang, text] of [["de", de], ["en", en]]) {
-    const s = el("span", { lang }, text);
-    s.dataset.l = lang;
-    f.append(s);
-  }
-  return f;
 }
 
 async function load(url) {
@@ -48,24 +34,24 @@ async function load(url) {
 function failed(box, e) {
   console.error(e);
   box.replaceChildren(el("p", {},
-    both("Die Daten konnten nicht geladen werden. Lade die Seite neu oder frag uns auf ", "This could not be loaded. Reload the page or ask on "),
+    text("Die Daten konnten nicht geladen werden. Lade die Seite neu oder frag uns auf ", "This could not be loaded. Reload the page or ask on "),
     el("a", { href: "https://discord.gg/mBQ6WxHJAp" }, "Discord"), "."));
 }
 
 // -- downloads --------------------------------------------------------------------------
 
 function showDownloads(box, d) {
-  const file = (f, de, en) => el("li", {},
-    el("div", {}, el("h3", {}, both(de, en)), el("code", {}, f.file), " ",
+  const file = (f, name) => el("li", {},
+    el("div", {}, el("h3", {}, name), el("code", {}, f.file), " ",
       el("span", {}, f.size || "")),
-    el("a", { className: "get", href: f.url }, both("Herunterladen", "Download")));
-  box.replaceChildren(file(d.mod, "Mod", "Mod"), file(d.launcher, "Launcher", "Launcher"));
+    el("a", { className: "get", href: f.url }, text("Herunterladen", "Download")));
+  box.replaceChildren(file(d.mod, "Mod"), file(d.launcher, "Launcher"));
 }
 
 function showVersion(d) {
-  const day = (lang) => new Date(`${d.date}T12:00`).toLocaleDateString(lang, { day: "numeric", month: "long", year: "numeric" });
+  const day = new Date(`${d.date}T12:00`).toLocaleDateString(text("de-DE", "en-GB"), { day: "numeric", month: "long", year: "numeric" });
   for (const e of document.querySelectorAll("[data-version]")) {
-    e.replaceChildren(both(`Version ${d.version} vom ${day("de-DE")}`, `Version ${d.version}, ${day("en-GB")}`));
+    e.textContent = text(`Version ${d.version} vom ${day}`, `Version ${d.version}, ${day}`);
   }
 }
 
@@ -79,26 +65,26 @@ if (downloads || document.querySelector("[data-version]")) {
 // -- servers ----------------------------------------------------------------------------
 
 function copyButton(address) {
-  const b = el("button", { type: "button", className: "copy" }, both("Kopieren", "Copy"));
+  const b = el("button", { type: "button", className: "copy" }, text("Kopieren", "Copy"));
   b.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(address);
-      b.replaceChildren(both("Kopiert", "Copied"));
+      b.replaceChildren(text("Kopiert", "Copied"));
     } catch {
-      b.replaceChildren(both("Bitte manuell kopieren", "Please copy by hand"));
+      b.replaceChildren(text("Bitte manuell kopieren", "Please copy by hand"));
     }
-    setTimeout(() => b.replaceChildren(both("Kopieren", "Copy")), 2000);
+    setTimeout(() => b.replaceChildren(text("Kopieren", "Copy")), 2000);
   });
   return b;
 }
 
 function showServers(box, d) {
   box.replaceChildren(...d.maps.map((m) => {
-    const info = el("p", {}, both(`${m.slots} Plätze pro Server`, `${m.slots} slots per server`));
-    if (m.mod) info.append(both(", benötigt die Karten-Mod ", ", requires the map mod "), el("a", { href: m.mod.url }, m.mod.file));
+    const info = el("p", {}, text(`${m.slots} Plätze pro Server`, `${m.slots} slots per server`));
+    if (m.mod) info.append(text(", benötigt die Karten-Mod ", ", requires the map mod "), el("a", { href: m.mod.url }, m.mod.file));
     const rows = m.servers.map((s) => {
       const row = el("li", {}, el("strong", {}, s.name), el("code", {}, s.address), copyButton(s.address));
-      if (s.liveMap) row.append(el("a", { href: s.liveMap }, both("Live-Karte", "Live map")));
+      if (s.liveMap) row.append(el("a", { href: s.liveMap }, text("Live-Karte", "Live map")));
       return row;
     });
     return el("div", { className: "map" },

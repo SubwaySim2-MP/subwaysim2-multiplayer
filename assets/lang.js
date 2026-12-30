@@ -1,8 +1,8 @@
-// Runs in <head>, before the page is drawn: ?lang=de / ?lang=en, else the last choice, else the browser's language.
+// Runs in <head>, before the page is drawn. Every page has a line that leads to the other language. It is shown when the
+// visitor prefers that one: the language picked last, else the browser's. Nobody is redirected.
 (() => {
-  let saved = null;
-  try { saved = localStorage.getItem("lang"); } catch {}
-  const wanted = new URLSearchParams(location.search).get("lang") || saved || navigator.language || "en";
-  document.documentElement.lang = /^de/i.test(wanted) ? "de" : "en";
-  document.documentElement.classList.add("js");
+  let wanted = null;
+  try { wanted = localStorage.getItem("lang"); } catch {}
+  const german = /^de/i.test(wanted || navigator.language || "en");
+  if (german !== (document.documentElement.lang === "de")) document.documentElement.classList.add("other");
 })();

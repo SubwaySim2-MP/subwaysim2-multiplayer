@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Help: SubwaySim 2 Multiplayer</title>
+<meta name="description" content="Help with SubwaySim 2 Multiplayer: answers to common questions and fixes for error messages when installing, connecting and playing.">
+<link rel="canonical" href="https://subwaysim2mp.net/en/faq">
+<link rel="alternate" hreflang="de" href="https://subwaysim2mp.net/faq">
+<link rel="alternate" hreflang="en" href="https://subwaysim2mp.net/en/faq">
+<link rel="alternate" hreflang="x-default" href="https://subwaysim2mp.net/en/faq">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="SubwaySim 2 Multiplayer">
+<meta property="og:url" content="https://subwaysim2mp.net/en/faq">
+<meta property="og:title" content="Help: SubwaySim 2 Multiplayer">
+<meta property="og:description" content="Help with SubwaySim 2 Multiplayer: answers to common questions and fixes for error messages when installing, connecting and playing.">
+<meta property="og:locale" content="en_GB">
+<meta property="og:locale:alternate" content="de_DE">
+<meta property="og:image" content="https://subwaysim2mp.net/assets/img/share.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Subway train at Warschauer Straße station with the SubwaySim 2 Multiplayer logo below">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="stylesheet" href="/assets/site.css">
+<script src="/assets/lang.js"></script>
+<script src="/assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+<a class="home" href="/en">SubwaySim 2 Multiplayer</a>
+<nav aria-label="Navigation">
+<a href="/en/download">Download</a>
+<a href="/en/servers">Servers</a>
+<a href="/en/faq" aria-current="page">Help</a>
+<a href="https://discord.gg/mBQ6WxHJAp">Discord</a>
+<a href="https://github.com/SubwaySim2-MP/subwaysim2-multiplayer">GitHub</a>
+</nav>
+<div class="lang" role="group" aria-label="Language">
+<a href="/faq" hreflang="de" lang="de" aria-label="Deutsch">DE</a>
+<a href="/en/faq" hreflang="en" lang="en" aria-label="English" aria-current="true">EN</a>
+</div>
+</header>
+<p class="hint"><a href="/faq" hreflang="de" lang="de">Diese Seite auf Deutsch</a></p>
+
+<main>
+<div class="title">
+<h1>Help</h1>
+<p>Common questions and error messages</p>
+</div>
+
+<section class="part" id="connect">
+<h2>Installation and connection</h2>
+<details id="windows-warning">
+<summary>Windows warns about the launcher</summary>
+<p>The launcher is not signed, so Windows doesn’t know it. Click “More info”, then “Run anyway”. Only download it from this site. If the Windows firewall asks, allow it.</p>
+</details>
+<details id="mod-missing">
+<summary>“the mod is not installed”</summary>
+<p>The launcher can’t find the mod. Check that:</p>
+<ul>
+<li>the file is in the folder the message names. That is <code>My Games\SubwaySim 2\Mods</code> in your documents. If your documents are in OneDrive, it is there.</li>
+<li>it is directly in <code>Mods</code>, not in a subfolder.</li>
+<li>it is called <code>SWS2_Multiplayer_v1.pak</code>, not for example <code>SWS2_Multiplayer_v1.pak.crdownload</code> (then the download isn’t finished).</li>
+</ul>
+</details>
+<details id="play-greyed-out">
+<summary>“Play” can’t be clicked</summary>
+<p>Enter your name at the top right and click a server in the list. If the server has a password, type it into the field next to “Play”.</p>
+</details>
+<details id="no-answer">
+<summary>“no answer” or “connection refused”</summary>
+<p>The launcher can’t reach the server.</p>
+<ul>
+<li>Compare the address with the <a href="/en/servers">server list</a>. The number after the colon is part of it.</li>
+<li>Open the server’s live map in your browser. If it doesn’t load either, the server is down or your network blocks it. Try another server.</li>
+<li>Networks at work, at school or in hotels often block the ports 47820 to 47831 (TCP).</li>
+</ul>
+</details>
+<details id="not-joining">
+<summary>The game starts but doesn’t join</summary>
+<ol>
+<li>Stay in the main menu and don’t pick a scenario.</li>
+<li>Keep the launcher open. The game talks to the server only through it.</li>
+<li>Click “Stop” in the launcher, then “Play” again. The game can keep running.</li>
+<li>Allow SubwaySim 2 and <code>mp-launcher.exe</code> in the Windows firewall.</li>
+<li>Switch off your VPN as a test.</li>
+</ol>
+<p>If that doesn’t help, send us the <a href="#report-a-bug">log files</a>.</p>
+</details>
+<details id="udp-port">
+<summary>“Could not open UDP port …”</summary>
+<p>Usually a second launcher is already running. Close all its windows. If you can’t see one, end <code>mp-launcher.exe</code> in the Task Manager and start it again.</p>
+</details>
+<details id="version">
+<summary>“Your multiplayer mod is too old” or “Protocol version …”</summary>
+<p>Your version doesn’t match the server’s. Download the <a href="/en/download">mod and the launcher</a> again, replace both files and restart the game.</p>
+<p>Still the same message? Check whether there is a folder <code>Mods\SWS2_Multiplayer</code>. It comes from an early beta and replaces parts of the new mod. Delete it and keep only the <code>.pak</code> file.</p>
+</details>
+<details id="map-mod">
+<summary>“This server’s map needs the mod …” or “Your version of the map mod …”</summary>
+<p>The “U-Bahn Sim Berlin Gesamt” servers run on a map mod. Download <code>UBahnSimBerlin_Gesamt.pak</code> from <a href="https://www.u7-trainz.de/downloads">u7-trainz.de</a> and put it into the <code>Mods</code> folder too. You need the same version as the server.</p>
+<p>You already have the latest one? Then the server may not be updated yet. Tell us on <a href="https://discord.gg/mBQ6WxHJAp">Discord</a>. Berlin and Hamburg need no map mod.</p>
+</details>
+<details id="connection-lost">
+<summary>The connection drops during the game</summary>
+<p>Check that the launcher is still running and pick “Reconnect” in the pause menu. If that fails, close the game and click “Play” in the launcher again. If it keeps happening, please <a href="#report-a-bug">report it</a> with the time.</p>
+</details>
+</section>
+
+<section class="part" id="playing">
+<h2>While playing</h2>
+<details id="cannot-take-over">
+<summary>I can’t take over a train</summary>
+<ul>
+<li>It only works at a platform while the doors are open.</li>
+<li>You can have one train at a time. Release the old one first.</li>
+<li>If somebody else drives it, look for another one.</li>
+<li>Some trains are always driven by the AI, in Berlin for example the U2, the S-Bahn and depot runs.</li>
+<li>Trains and lines from a DLC need that DLC.</li>
+</ul>
+</details>
+<details id="train-taken">
+<summary>The AI or the server took my train</summary>
+<p>A train that stands although its signal is clear and its departure is due holds up everybody behind it. After a warning, the AI takes over after about three minutes. You can take control again while the train stands. If it still doesn’t get on, the server takes the train back. If that happens three times in half an hour, you wait ten minutes for your next train.</p>
+</details>
+<details id="red-signal">
+<summary>My train is suddenly back in front of the signal</summary>
+<p>You passed a red signal. The server then puts the train back in front of it so that nothing collides. Wait until the signal clears.</p>
+</details>
+<details id="removed">
+<summary>I was removed from the server</summary>
+<p>Players who don’t touch a key, the mouse or a controller for 20 minutes make room for others. There is a warning two minutes before. You can join again right away.</p>
+</details>
+<details id="world">
+<summary>Can I change the time and weather or place trains?</summary>
+<p>No. The server sets the time, the weather and the trains, so that everybody sees the same.</p>
+</details>
+<details id="friends">
+<summary>How do I play with friends?</summary>
+<p>Join the same server and meet at a station. There is no chat in the game yet; use Discord, for example. To play among yourselves, run <a href="https://github.com/SubwaySim2-MP/subwaysim2-multiplayer#running">your own server</a> with a password.</p>
+</details>
+<details id="dlc">
+<summary>Do I need the DLCs?</summary>
+<p>No, you can join without them. Trains from a DLC you don’t own appear as stand-ins, and you can’t drive them.</p>
+</details>
+<details id="privacy">
+<summary>Who can see my name?</summary>
+<p>Everybody on the server and everybody who opens its live map. It is the name you enter in the launcher, so use a nickname if you don’t want to show your real one.</p>
+</details>
+</section>
+
+<section class="part" id="maintenance">
+<h2>Updates, single player, reporting bugs</h2>
+<details id="update">
+<summary>How do I update?</summary>
+<p>Close the game and the launcher, download <a href="/en/download">both files</a> again and replace the old ones. New versions are announced on <a href="https://discord.gg/mBQ6WxHJAp">Discord</a>.</p>
+</details>
+<details id="singleplayer">
+<summary>Does the mod change single player?</summary>
+<p>No. Start the game without the launcher and you play on your own as usual. The mod can stay installed.</p>
+</details>
+<details id="uninstall">
+<summary>How do I uninstall it?</summary>
+<p>Delete <code>SWS2_Multiplayer_v1.pak</code> from the <code>Mods</code> folder, and <code>mp-launcher.exe</code>. The launcher’s settings are in <code>%APPDATA%\SWS2_Multiplayer</code>.</p>
+</details>
+<details id="report-a-bug">
+<summary>How do I report a bug?</summary>
+<p>Preferably <a href="https://github.com/SubwaySim2-MP/subwaysim2-multiplayer/issues/new/choose">on GitHub</a>, otherwise on <a href="https://discord.gg/mBQ6WxHJAp">Discord</a>. Say what happened, on which server and at what in-game time. Copy these files <strong>before you start the game again</strong>, because it overwrites its log:</p>
+<ul>
+<li><code>Documents\My Games\SubwaySim 2\log.txt</code></li>
+<li><code>%APPDATA%\SWS2_Multiplayer\launcher.log</code></li>
+</ul>
+<p>GitHub is public. The logs can contain your player name, your Windows user name and server addresses. Remove them first if you don’t want to share them.</p>
+</details>
+<p style="margin-top:24px">For other questions, ask on <a href="https://discord.gg/mBQ6WxHJAp">Discord</a>.</p>
+</section>
+</main>
+
+<footer>
+<p>SubwaySim 2 and its content belong to their respective owners.</p>
+<nav aria-label="Links">
+<a href="https://discord.gg/mBQ6WxHJAp">Discord</a>
+<a href="https://github.com/SubwaySim2-MP/subwaysim2-multiplayer">GitHub</a>
+<a href="https://www.u7-trainz.de">U-Bahn Sim Berlin</a>
+<a href="https://www.u7-trainz.de/datenschutz-impressum">Privacy &amp; imprint</a>
+</nav>
+</footer>
+</body>
+</html>
