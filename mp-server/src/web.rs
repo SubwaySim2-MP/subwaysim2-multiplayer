@@ -30,9 +30,9 @@ const MAX_HEAD: usize = 16 * 1024;
 
 // -- HTTP ------------------------------------------------------------------------------
 
-/// What a new connection on the WebSocket port wants. Only looks at the request, so the
-/// WebSocket handshake can still read it. None: gone, or not a request.
-pub async fn is_websocket(stream: &TcpStream) -> Option<bool> {
+/// The head of the request on a new connection. Only looks at it, so the WebSocket handshake
+/// can still read it. None: gone, or not a request.
+pub async fn request_head(stream: &TcpStream) -> Option<String> {
     let mut buf = vec![0u8; MAX_HEAD];
     let mut seen = 0;
     loop {
@@ -42,7 +42,7 @@ pub async fn is_websocket(stream: &TcpStream) -> Option<bool> {
             return None;
         }
         if let Some(end) = head_end(&buf[..n]) {
-            return Some(wants_websocket(&String::from_utf8_lossy(&buf[..end])));
+            return Some(String::from_utf8_lossy(&buf[..end]).into_owned());
         }
         if n == buf.len() {
             return None;
@@ -59,7 +59,8 @@ fn head_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn wants_websocket(head: &str) -> bool {
+/// Does it ask for a WebSocket connection, or for a page?
+pub fn wants_websocket(head: &str) -> bool {
     head.lines().skip(1).any(|l| {
         l.split_once(':').is_some_and(|(k, v)| {
             k.trim().eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket")
@@ -83,7 +84,17 @@ fn respond(request_line: &str, enabled: bool) -> (&'static str, &'static str, &'
 }
 
 /// Answer a plain HTTP request and close the connection.
-pub async fn serve(mut stream: TcpStream, enabled: bool) -> std::io::Result<()> {
+pub async fn serve(stream: TcpStream, enabled: bool) -> std::io::Result<()> {
+    answer(stream, |line| respond(line, enabled)).await
+}
+
+/// Turn down a request, for a page or a WebSocket: too many connections. Behind a proxy a
+/// connection that is only closed would look like a server that is down.
+pub async fn refuse(stream: TcpStream) -> std::io::Result<()> {
+    answer(stream, |_| ("429 Too Many Requests", "text/plain; charset=utf-8", "Too many connections from your address\n")).await
+}
+
+async fn answer(mut stream: TcpStream, respond: impl Fn(&str) -> (&'static str, &'static str, &'static str)) -> std::io::Result<()> {
     let mut head = Vec::new();
     let mut buf = [0u8; 2048];
     while head_end(&head).is_none() && head.len() < MAX_HEAD {
@@ -95,7 +106,7 @@ pub async fn serve(mut stream: TcpStream, enabled: bool) -> std::io::Result<()> 
     }
     let head = String::from_utf8_lossy(&head);
     let line = head.lines().next().unwrap_or("");
-    let (status, content_type, body) = respond(line, enabled);
+    let (status, content_type, body) = respond(line);
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\

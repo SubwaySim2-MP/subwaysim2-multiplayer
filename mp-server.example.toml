@@ -35,6 +35,16 @@ max_players = 16
 # track layout, which is derived game content. With a password, visitors have to enter it.
 web_map = false
 
+# Reverse proxies (Caddy, nginx) in front of this server, as addresses or networks. All their
+# players come from the proxy's address; from the proxies named here, the server takes the
+# player's own from X-Forwarded-For, so that bans, limits and wrong passwords count for one
+# player and not for everybody. Name only your proxies: whoever connects from one of these
+# addresses can claim any other. --trusted-proxies on the command line overrides it. Examples:
+#   ["127.0.0.1"]                  a proxy on this PC
+#   ["172.30.0.2", "fd00:30::2"]   a proxy in another container, with fixed addresses
+#   ["10.0.5.0/24"]                a network with nothing but proxies
+# trusted_proxies = []
+
 # The oldest version of the multiplayer mod that may join (the version in its mod.lua).
 # Older ones get told to update. Set it when you hand out a new pak and everybody has to
 # use it. The server has a minimum of its own; this can only raise it.

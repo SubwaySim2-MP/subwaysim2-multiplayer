@@ -173,7 +173,7 @@ impl Server {
                 if let Some(p) = self.ws.remove(&id) {
                     let error = json!({"type": "error", "error": "this server needs a password"});
                     let _ = p.send(Message::Text(error.to_string().into()));
-                    log(format!("Closed WebSocket {id} from {}: game traffic without logging in", p.addr));
+                    log(format!("Closed WebSocket {id} from {}: game traffic without logging in", p.from));
                 }
                 false
             }

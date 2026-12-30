@@ -9,6 +9,7 @@
 //! max_players_per_address = 4  # from one address on the internet, 0: any number
 //! afk_kick = 20                # min without any input until a player is removed, 0: never
 //! web_map = true               # live map for browsers on the WebSocket port
+//! trusted_proxies = ["127.0.0.1", "172.18.0.0/16"]  # reverse proxies whose X-Forwarded-For counts
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
 //! check_map_mod = false        # let players with another version of the map's mod in
 //! idle_takeover = 180          # s until the AI drives for a player who stands at a clear signal, 0: never
@@ -39,6 +40,7 @@ use mp_proto::version;
 
 use crate::gamedata::GameData;
 use crate::moderation::Rules;
+use crate::proxy::TrustedProxies;
 use crate::world::fmt_g;
 use crate::world::traffic::{Repaints, Traffic, IDLE_GRACE, IDLE_TAKEOVER, STRAY_TIME};
 
@@ -59,6 +61,8 @@ pub struct FileConfig {
     pub afk_kick: Option<u32>,
     /// serve the live map on the WebSocket port (default: no)
     pub web_map: bool,
+    /// addresses and networks of reverse proxies whose `X-Forwarded-For` counts (default: none)
+    pub trusted_proxies: Vec<String>,
     /// oldest mod that may join, if newer than the one the server needs anyway
     pub min_mod_version: Option<String>,
     /// turn down players whose map mod is not the one of the export (default: yes)
@@ -105,6 +109,10 @@ impl FileConfig {
     /// The password, if one is set (an empty one means none).
     pub fn password(&self) -> Option<String> {
         self.password.clone().filter(|p| !p.is_empty())
+    }
+
+    pub fn trusted_proxies(&self) -> Result<TrustedProxies, String> {
+        TrustedProxies::parse(&self.trusted_proxies)
     }
 
     /// The oldest mod that may join: `min_mod_version`, but never older than the server needs.
@@ -265,6 +273,7 @@ mod tests {
         let keys = ["max_players_per_address", "afk_kick", "strikes", "strike_pause", "idle_takeover", "idle_take_back", "wrong_way_take_back", "keep_apart"];
         let c = FileConfig::parse(&keys.map(line).concat()).unwrap();
         assert_eq!(format!("{:?}", c.rules()), format!("{:?}", Rules::default()));
+        assert!(FileConfig::parse(&line("trusted_proxies")).unwrap().trusted_proxies().unwrap().is_empty());
         assert_eq!(
             (c.idle_takeover, c.idle_take_back, c.wrong_way_take_back, c.keep_apart),
             (Some(IDLE_TAKEOVER as u32), Some(IDLE_GRACE as u32), Some(STRAY_TIME as u32), Some(true))
@@ -303,6 +312,11 @@ web_map = true
         assert_eq!(min("min_mod_version = \"0.1\"").as_deref(), Ok(version::MIN_MOD_VERSION), "not below the server's own");
         assert_eq!(min("min_mod_version = \"99.1\"").as_deref(), Ok("99.1"));
         assert!(min("min_mod_version = \"newest\"").is_err());
+        assert!(c.trusted_proxies().unwrap().is_empty(), "nobody, unless the config names them");
+        let proxies = |text: &str| FileConfig::parse(text).unwrap().trusted_proxies();
+        assert_eq!(proxies("trusted_proxies = [\"127.0.0.1\", \"fd00::/8\"]").unwrap().to_string(), "127.0.0.1, fd00::/8");
+        assert!(proxies("trusted_proxies = [\"caddy\"]").unwrap_err().contains("\"caddy\""));
+        assert!(FileConfig::parse("trusted_proxies = \"127.0.0.1\"").is_err(), "a list");
         let (t, w) = c.repaint_table(None);
         assert_eq!(t.len(), 1);
         assert_eq!(t["A3L92_2x"], vec![("A3L92_2x".to_string(), 3.0), ("mods.R.A3L92_2x_Red".to_string(), 1.0)]);

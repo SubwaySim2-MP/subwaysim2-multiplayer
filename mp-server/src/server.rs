@@ -54,6 +54,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::MapCheck;
 use crate::moderation::{Bans, Bucket, PasswordLock, RefusedSenders, Rules, Strikes};
+use crate::proxy::{Origin, TrustedProxies};
 use crate::world::states::Viewer;
 use crate::world::World;
 
@@ -131,7 +132,7 @@ pub enum Event {
 /// The server's end of a WebSocket connection.
 pub struct WsPeer {
     tx: UnboundedSender<Message>,
-    addr: SocketAddr,
+    from: Origin,
     /// messages in `tx` that are not written to the connection yet
     queued: Arc<AtomicUsize>,
     joins: Bucket,
@@ -204,6 +205,8 @@ pub struct Config {
     pub password: Option<String>,
     /// serve the live map (see `web`) on the WebSocket port
     pub web_map: bool,
+    /// reverse proxies that say whom they pass on
+    pub trusted_proxies: TrustedProxies,
     /// players with an older mod are turned down
     pub min_mod_version: String,
     /// for a mod's map: what the players' map must be like
@@ -258,7 +261,7 @@ impl Server {
         match addr {
             PeerAddr::Udp(a) => a.to_string(),
             PeerAddr::Ws(id) => match self.ws.get(&id) {
-                Some(p) => format!("{} (WebSocket {id})", p.addr),
+                Some(p) => format!("{} (WebSocket {id})", p.from),
                 None => format!("WebSocket {id}"),
             },
         }
@@ -267,7 +270,7 @@ impl Server {
     fn ip_of(&self, addr: PeerAddr) -> Option<IpAddr> {
         match addr {
             PeerAddr::Udp(a) => Some(a.ip()),
-            PeerAddr::Ws(id) => self.ws.get(&id).map(|p| p.addr.ip()),
+            PeerAddr::Ws(id) => self.ws.get(&id).map(|p| p.from.ip()),
         }
     }
 
@@ -378,7 +381,10 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         if cfg.web_map {
             log(format!("Live map for browsers on http://{ws_addr}/"));
         }
-        tokio::spawn(accept_ws(listener, tx.clone(), cfg.web_map));
+        if !cfg.trusted_proxies.is_empty() {
+            log(format!("Trusted proxies: {} (players count by the address in their X-Forwarded-For)", cfg.trusted_proxies));
+        }
+        tokio::spawn(accept_ws(listener, tx.clone(), cfg.web_map, cfg.trusted_proxies.clone()));
     }
     tokio::spawn(recv_udp(udp.clone(), tx.clone()));
     spawn_console(tx.clone());

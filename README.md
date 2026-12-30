@@ -80,7 +80,7 @@ mp-server --map Berlin --name "My server"
 Options: `--config <file>`, `--port` (UDP, default 47820), `--ws-port` (TCP for relays,
 default 47820, 0 = off), `--bind`, `--name`, `--max-players`, `--date YYYY-MM-DD`,
 `--time HH:MM`, `--timescale`, `--density 1..4`, `--weather <preset>`, `--no-traffic`, `--web-map`,
-`--map-file`, `--data-file`.
+`--trusted-proxies <list>`, `--map-file`, `--data-file`.
 Console commands: `say <text>`, `players`, `status`, `net` (messages and bytes per type since the last
 `net`), `trains`, `time`,
 `timescale <x>`, `weather <preset>`, `remove <train>` (takes a stuck train off the map; it comes back
@@ -90,8 +90,8 @@ Ctrl+C (or SIGTERM) stops it.
 
 A player is named by the id (see `players`) or the name, in quotes if it has spaces. A ban
 is for the address (of IPv6 the /64 network), 24 hours if you name no time, on this server
-only and until it restarts. Players who come through a proxy all have its address: the
-server then refuses to ban a player, `kick` still works.
+only and until it restarts. Players who come through a proxy all have its address, unless the
+server [knows the proxy](#behind-a-reverse-proxy): it then refuses to ban a player, `kick` still works.
 
 ### Config file
 
@@ -163,7 +163,7 @@ trains with their delay, course and car numbers and what holds them up, and whic
 drives what. It is off
 by default, because it shows the players' names and trains and sends the track layout
 (derived game content) to every visitor. A server with a password asks for it. Over plain `http` the page and the traffic are not encrypted (the password
-itself is never sent); for `https`, use the same reverse proxy as for `wss://`.
+itself is never sent); for `https`, use the same [reverse proxy](#behind-a-reverse-proxy) as for `wss://`.
 
 ### Players on the same LAN
 
@@ -187,8 +187,7 @@ mp-relay --server ws://my-server.example.org:47820 [--password <password>]
 The relay holds UDP port 47820 on the player's PC, so the game finds it. The game can only search
 with a broadcast, which a VPN or an inactive network adapter may swallow. On Windows the launcher then finds
 the game itself and has its relay call it over 127.0.0.1; the plain relay only waits for the broadcast. The players need
-no open ports. For TLS, put a reverse proxy (Caddy, nginx) in front of the WebSocket port
-and use `wss://`.
+no open ports. For TLS (`wss://`), put the server [behind a reverse proxy](#behind-a-reverse-proxy).
 
 A server and a relay on the same PC both need UDP 47820: start that server with another
 `--port`.
@@ -225,6 +224,122 @@ docker run -d --name mp-server -p 47820:47820/tcp \
 ```
 
 Players need only the TCP port. UDP is for games on the server's own LAN: don't open it to the internet.
+
+## Behind a reverse proxy
+
+Caddy or nginx in front of the server gives it TLS, and several servers one domain:
+`wss://my-server.example.org/berlin-1` in the launcher, `https://my-server.example.org/berlin-1`
+for the live map. The proxy passes on only TCP; the game's UDP port stays on the LAN.
+
+The server sees only the proxy's address. Name it in `trusted_proxies`, and the server takes each
+player's address from `X-Forwarded-For`:
+
+```toml
+trusted_proxies = ["127.0.0.1"]    # addresses or networks; or --trusted-proxies 127.0.0.1
+```
+
+Without it, all players count as one: five wrong passwords lock everybody out for a minute, the
+limits per address are off, and no player can be banned by name. The log says so when it sees
+such a proxy, with the address to enter. To check it, join and type `players` in the console: it shows
+`<your address> via <proxy>`.
+
+**Name only your proxies.** Whoever connects from one of these addresses can claim any other.
+So the players must not reach the server's own port: close 47820 in the firewall, or start the
+server with `--bind 127.0.0.1` if the proxy runs on the same machine.
+
+### Caddy
+
+Several servers by path, on ports of their own (`--port` and `--ws-port`). Caddy gets the certificate by itself
+and sets `X-Forwarded-For`.
+
+```
+(mp) {
+	@{args[0]} path /{args[0]} /{args[0]}/*
+	handle @{args[0]} {
+		uri strip_prefix /{args[0]}
+		reverse_proxy {args[1]} {
+			stream_close_delay 24h
+		}
+	}
+}
+
+my-server.example.org {
+	import mp berlin-1 127.0.0.1:47820
+	import mp berlin-2 127.0.0.1:47821
+	respond 404
+}
+```
+
+For a single server without a path, `reverse_proxy 127.0.0.1:47820 { ... }` alone is enough. Without
+`stream_close_delay`, every reload of Caddy's config throws the players out.
+
+### nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name my-server.example.org;
+    ssl_certificate     /etc/letsencrypt/live/my-server.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/my-server.example.org/privkey.pem;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+    location / { return 404; }
+    location ~ ^/berlin-1(/|$) {
+        rewrite ^/berlin-1/?(.*)$ /$1 break;
+        proxy_pass http://127.0.0.1:47820;
+    }
+    location ~ ^/berlin-2(/|$) {
+        rewrite ^/berlin-2/?(.*)$ /$1 break;
+        proxy_pass http://127.0.0.1:47821;
+    }
+}
+```
+
+- **Don't leave out the `X-Forwarded-For` line:** nginx would pass on what the client wrote there, and anybody could
+  pretend to be somebody else.
+- A `proxy_set_header` inside a `location` switches off all those of the `server` block for it.
+- Don't redirect `/berlin-1` to `/berlin-1/`: the launcher doesn't follow redirects. Both work as they are.
+- nginx's time limits can stay as they are: the server pings every connection every 20 seconds.
+
+### Proxy in another Docker container
+
+Give the proxy a fixed address and trust only that one, not the whole network: Docker's gateway is in it, and
+some connections from outside seem to come from there. The game servers publish no ports.
+
+```yaml
+services:
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data"]
+    networks: { mp: { ipv4_address: 172.30.0.2 } }
+  berlin-1:
+    image: mp-server
+    command: ["--map", "Berlin", "--name", "Berlin #1", "--web-map", "--trusted-proxies", "172.30.0.2"]
+    volumes: ["./data:/data:ro"]
+    networks: [mp]
+networks:
+  mp: { ipam: { config: [{ subnet: 172.30.0.0/24, ip_range: 172.30.0.128/25 }] } }
+volumes: { caddy_data: {} }
+```
+
+In the Caddyfile the server is then `berlin-1:47820`. If only the server is in a container and the proxy on
+the host, publish the port as `127.0.0.1:47820:47820/tcp`, and trust the address the server's log names.
+If `players` shows a `172.` address for players from the internet, Docker hides their address from the proxy
+(often with IPv6, when the Docker network has none).
+
+### What has been tried
+
+With Caddy 2.11.9 and nginx 1.30.9 on Windows, on local ports with a self-signed certificate: paths, the live map,
+`X-Forwarded-For`, a minute of silence, and the launcher's messages for errors. **Not tried:** the
+launcher over `wss://` with a real certificate, Caddy's automatic certificates, the Docker example, and
+a game played through either.
 
 ## Checks
 

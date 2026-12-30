@@ -1,20 +1,22 @@
 //! WebSocket connections: accepting and writing, login, and what launchers and the live map
 //! ask for.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use mp_proto::PROTOCOL_VERSION;
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{bucket, log, Event, Peer, PeerAddr, Server, WsPeer, LIMIT_DATAGRAMS, LIMIT_JOINS, LIMIT_QUERIES};
-use crate::moderation::{Bucket, Connections};
+use crate::moderation::{is_local, Bucket, Connections, OpenConnection};
+use crate::proxy::{self, Forwarded, Origin, TrustedProxies};
 use crate::web;
 use crate::world::traffic::State;
 use crate::world::weather_name;
@@ -85,7 +87,7 @@ impl Server {
         let Some(password) = self.cfg.password.clone() else {
             return json!({"type": "auth", "ok": true}); // open server: nothing to check
         };
-        let Some(ip) = self.ws.get(&id).map(|p| p.addr.ip()) else {
+        let Some(ip) = self.ws.get(&id).map(|p| p.from.ip()) else {
             return json!({"type": "auth", "ok": false, "error": "connection closed"});
         };
         if self.password_lock.is_locked(ip) {
@@ -162,10 +164,69 @@ impl Server {
     }
 }
 
-pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: bool) {
+/// Who may connect, and whom a connection is from.
+struct Door {
+    proxies: TrustedProxies,
+    connections: Connections,
+    /// lines in the log about those turned away
+    refusals: Mutex<Bucket>,
+    /// said once: a proxy that isn't in trusted_proxies, and one that doesn't say whom it passes on
+    unknown_proxy: AtomicBool,
+    silent_proxy: AtomicBool,
+}
+
+impl Door {
+    fn new(proxies: TrustedProxies) -> Door {
+        Door {
+            proxies,
+            connections: Connections::default(),
+            refusals: Mutex::new(Bucket::new(0.1, 5.0)),
+            unknown_proxy: AtomicBool::new(false),
+            silent_proxy: AtomicBool::new(false),
+        }
+    }
+
+    fn open(&self, from: Origin) -> Option<OpenConnection> {
+        let open = self.connections.open(from.ip(), MAX_CONNECTIONS);
+        if open.is_none() && self.refusals.lock().unwrap().take() {
+            log(format!("Refused a connection from {from}: this address has {MAX_CONNECTIONS} open"));
+        }
+        open
+    }
+
+    /// Whom a connection of a trusted proxy is from, by the head of its request.
+    fn client(&self, proxy: SocketAddr, head: &str) -> Origin {
+        let forwarded = self.proxies.client(proxy.ip(), head);
+        let what = match forwarded {
+            Forwarded::Client(_) => None,
+            Forwarded::Missing => Some("no X-Forwarded-For"),
+            Forwarded::Broken(_) => Some("an X-Forwarded-For that can't be read"),
+        };
+        if let Some(what) = what.filter(|_| !self.silent_proxy.swap(true, Ordering::Relaxed)) {
+            log(format!("The proxy {proxy} sent {what}: whoever comes through it like that counts as one address (logged once)"));
+        }
+        Origin::through(proxy, forwarded)
+    }
+
+    /// A proxy the config doesn't name: its players all have one address.
+    fn check_unknown_proxy(&self, peer: SocketAddr, head: &str) {
+        if is_local(peer.ip()) && proxy::is_forwarded(head) && !self.unknown_proxy.swap(true, Ordering::Relaxed) {
+            let ip = peer.ip().to_canonical();
+            log(format!(
+                "{ip} looks like a reverse proxy. Its players all count as this one address: if it is yours, add it to trusted_proxies (logged once)"
+            ));
+        }
+    }
+}
+
+/// Turn down a connection, with an answer.
+async fn refuse(stream: TcpStream) {
+    let _ = tokio::time::timeout(Duration::from_secs(10), web::refuse(stream)).await;
+}
+
+pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>, web_map: bool, proxies: TrustedProxies) {
     let mut next_id: u64 = 1;
-    let connections = Connections::default();
-    let mut refusals = Bucket::new(0.1, 5.0); // lines about it in the log
+    let door = Arc::new(Door::new(proxies));
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(v) => v,
@@ -175,32 +236,41 @@ pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>,
                 continue;
             }
         };
-        let Some(open) = connections.open(addr.ip(), MAX_CONNECTIONS) else {
-            if refusals.take() {
-                log(format!("Refused a connection from {}: it has {MAX_CONNECTIONS} open", addr.ip()));
-            }
-            continue;
+        // counted at once, before it has sent anything; a trusted proxy's when it has said whom it is for
+        let open = if door.proxies.contains(addr.ip()) {
+            None
+        } else {
+            let Some(open) = door.open(Origin::direct(addr)) else { continue };
+            Some(open)
         };
         let id = next_id;
         next_id += 1;
-        let tx = tx.clone();
+        let (tx, door) = (tx.clone(), door.clone());
         tokio::spawn(async move {
-            let _open = open; // counts until the connection is over
             let _ = stream.set_nodelay(true);
-            match tokio::time::timeout(Duration::from_secs(10), web::is_websocket(&stream)).await {
-                Ok(Some(true)) => {}
-                Ok(Some(false)) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(30), web::serve(stream, web_map)).await;
-                    return;
+            let Ok(Some(head)) = tokio::time::timeout(Duration::from_secs(10), web::request_head(&stream)).await else { return };
+            // `_open` counts until the connection is over
+            let (from, _open) = match open {
+                Some(open) => {
+                    door.check_unknown_proxy(addr, &head);
+                    (Origin::direct(addr), open)
                 }
-                _ => return,
+                None => {
+                    let from = door.client(addr, &head);
+                    let Some(open) = door.open(from) else { return refuse(stream).await };
+                    (from, open)
+                }
+            };
+            if !web::wants_websocket(&head) {
+                let _ = tokio::time::timeout(Duration::from_secs(30), web::serve(stream, web_map)).await;
+                return;
             }
             let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
             let accept = tokio_tungstenite::accept_async_with_config(stream, Some(limits));
             let ws = match tokio::time::timeout(Duration::from_secs(10), accept).await {
                 Ok(Ok(ws)) => ws,
                 Ok(Err(e)) => {
-                    log(format!("WebSocket handshake with {addr} failed: {e}"));
+                    log(format!("WebSocket handshake with {from} failed: {e}"));
                     return;
                 }
                 Err(_) => return,
@@ -208,7 +278,7 @@ pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>,
             let (sink, mut stream) = ws.split();
             let (otx, orx) = mpsc::unbounded_channel::<Message>();
             let queued = Arc::new(AtomicUsize::new(0));
-            if tx.send(Event::WsOpen(id, WsPeer { tx: otx, addr, queued: queued.clone(), joins: bucket(LIMIT_JOINS) })).is_err() {
+            if tx.send(Event::WsOpen(id, WsPeer { tx: otx, from, queued: queued.clone(), joins: bucket(LIMIT_JOINS) })).is_err() {
                 return;
             }
             // of its own, so that a slow connection does not keep what the player sends waiting
@@ -220,7 +290,7 @@ pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>,
                     m = stream.next() => match m {
                         Some(Ok(Message::Binary(b))) => {
                             if !datagrams.take() {
-                                log(format!("Closed WebSocket {id} from {addr}: too many messages"));
+                                log(format!("Closed WebSocket {id} from {from}: too many messages"));
                                 break;
                             }
                             if tx.send(Event::Datagram(PeerAddr::Ws(id), b.to_vec())).is_err() {
@@ -229,7 +299,7 @@ pub(super) async fn accept_ws(listener: TcpListener, tx: UnboundedSender<Event>,
                         }
                         Some(Ok(Message::Text(t))) => {
                             if !queries.take() {
-                                log(format!("Closed WebSocket {id} from {addr}: too many queries"));
+                                log(format!("Closed WebSocket {id} from {from}: too many queries"));
                                 break;
                             }
                             if tx.send(Event::WsText(id, t.to_string())).is_err() {
@@ -287,7 +357,8 @@ mod tests {
     async fn waiting_messages_are_counted() {
         let (tx, rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        let peer = WsPeer { tx, addr: "127.0.0.1:1".parse().unwrap(), queued: queued.clone(), joins: bucket(LIMIT_JOINS) };
+        let from = Origin::direct("127.0.0.1:1".parse().unwrap());
+        let peer = WsPeer { tx, from, queued: queued.clone(), joins: bucket(LIMIT_JOINS) };
         for i in 0..100 {
             peer.send(Message::Text(i.to_string().into())).unwrap();
         }

@@ -21,6 +21,7 @@ pub mod mapcheck;
 pub mod mapdata;
 pub mod maps;
 pub mod moderation;
+pub mod proxy;
 pub mod recording;
 pub mod server;
 pub mod settings;

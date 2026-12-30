@@ -90,8 +90,8 @@ pub fn address_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// An address that says nothing about who it is: this PC, the LAN, or a proxy (docker's or a
-/// web server's) that all players may come through.
+/// An address that says nothing about who it is: this PC, the LAN, or a proxy (docker's, or a
+/// web server's that isn't in `trusted_proxies`) that all players may come through.
 pub fn is_local(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified(),

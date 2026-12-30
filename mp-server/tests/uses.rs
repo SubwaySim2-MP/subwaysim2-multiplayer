@@ -348,6 +348,7 @@ fn serve_train(t: Test) -> (String, u16) {
         map_name: String::new(),
         password: None,
         web_map: false,
+        trusted_proxies: Default::default(),
         min_mod_version: "0.9.0".into(),
         map_check: None,
     };

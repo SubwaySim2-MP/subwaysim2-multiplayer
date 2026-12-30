@@ -56,7 +56,7 @@ impl Server {
                 if is_local(ip) {
                     return log(format!(
                         "{name} comes from {ip}, the address of this network or of a proxy: a ban would keep out everybody behind it. \
-                         Use kick, or 'ban {ip}' if you mean all of them"
+                         Use kick, or 'ban {ip}' if you mean all of them. (For a web server's proxy, see trusted_proxies in the config)"
                     ));
                 }
                 (ip, name)

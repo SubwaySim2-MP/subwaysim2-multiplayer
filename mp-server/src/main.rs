@@ -33,6 +33,7 @@ use mp_server::config::FileConfig;
 use mp_server::gamedata::GameData;
 use mp_server::mapcheck::MapCheck;
 use mp_server::mapdata::MapData;
+use mp_server::proxy::TrustedProxies;
 use mp_server::server::{log, serve, Config};
 use mp_server::world::{fmt_g, weather_names, weather_preset, World};
 use mp_server::{dates, maps};
@@ -88,6 +89,10 @@ struct Args {
     /// live map for browsers on the WebSocket port (or web_map = true in the config file)
     #[arg(long)]
     web_map: bool,
+    /// reverse proxies whose X-Forwarded-For counts, as addresses or networks with commas between
+    /// them (default: from the config file, else none)
+    #[arg(long, value_name = "LIST")]
+    trusted_proxies: Option<String>,
     /// no world simulation (chat only)
     #[arg(long)]
     no_traffic: bool,
@@ -220,6 +225,10 @@ async fn main_async(args: Args) -> Result<(), String> {
             FileConfig::default()
         }
     };
+    let trusted_proxies = match &args.trusted_proxies {
+        Some(list) => TrustedProxies::parse(&list.split(',').collect::<Vec<_>>())?,
+        None => file.trusted_proxies()?,
+    };
     let weather = weather_preset(&args.weather)
         .ok_or_else(|| format!("unknown weather {:?}; one of {}", args.weather, weather_names()))?;
     let wanted = args.map.clone().or_else(|| file.map.clone()).unwrap_or_default();
@@ -292,6 +301,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         map_name,
         password: file.password(),
         web_map: args.web_map || file.web_map,
+        trusted_proxies,
         min_mod_version: file.min_mod_version()?,
         map_check,
     };
