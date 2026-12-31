@@ -21,7 +21,8 @@ function el(tag, props = {}, ...children) {
 }
 
 async function load(url) {
-  const r = await fetch(url, { cache: "no-cache" });
+  // A new address every minute: neither the browser nor the host's cache hands out an old list.
+  const r = await fetch(`${url}?t=${Math.floor(Date.now() / 60000)}`, { cache: "no-cache" });
   if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
   return r.json();
 }
