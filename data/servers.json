@@ -90,7 +90,6 @@
       "image": "/assets/img/berlin-ik.webp",
       "slots": 32,
       "mod": {
-        "file": "SubwaySim_Berlin_IK_v1.pak",
         "url": "https://discord.gg/pq5Nj4EWjN",
         "vehicle": true
       },
