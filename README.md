@@ -193,6 +193,8 @@ itself is never sent); for `https`, use the same [reverse proxy](#behind-a-rever
 Each player runs **`mp-launcher`**: servers on the LAN show up in the list on their own.
 A server with a password doesn't answer the LAN search: add it by its address.
 
+The launcher's window is in German on a German Windows and in English otherwise.
+
 ### Players over the internet
 Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the
 server's address (`my-server.example.org`, `host:port` or `host/path`; the address of

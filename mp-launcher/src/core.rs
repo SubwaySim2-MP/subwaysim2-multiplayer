@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::games;
+use crate::lang::{german, tr};
 
 /// UDP port of the launcher's relay (the game broadcasts there; LAN servers use 47820)
 pub const RELAY_PORT: u16 = 47830;
@@ -136,10 +137,10 @@ async fn request(url: &str, req: Value, timeout: Duration) -> Result<(Value, Dur
                 Err(e) => return Err(e.to_string()),
             }
         }
-        Err("connection closed".to_string())
+        Err(tr("connection closed", "Verbindung geschlossen").to_string())
     })
     .await
-    .map_err(|_| "no answer".to_string())??;
+    .map_err(|_| tr("no answer", "keine Antwort").to_string())??;
     let elapsed = sent.elapsed();
     let _ = ws.close(None).await;
     if answer.get("type").and_then(Value::as_str) == Some("error") {
@@ -164,7 +165,7 @@ pub struct Found {
 pub async fn query_info(url: &str) -> Result<Found, String> {
     let (raw, rtt, url) = request(url, json!({"type": "info"}), QUERY_TIMEOUT).await?;
     if raw.get("type").and_then(Value::as_str) != Some("info") {
-        return Err("there is something at this address, but no multiplayer server".into());
+        return Err(tr("there is something at this address, but no multiplayer server", "unter dieser Adresse ist etwas, aber kein Multiplayer-Server").into());
     }
     let info: ServerInfo = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
     Ok(Found { url, info, raw, ping: rtt.as_millis() as u64 })
@@ -184,8 +185,12 @@ pub async fn find_server(address: &str) -> Result<Found, String> {
     };
     if let Some(other) = other_scheme(address) {
         if let Ok(Ok(_)) = tokio::time::timeout(HINT_TIMEOUT, query_info(&other)).await {
-            let open = if other.starts_with("ws:") { ", without encryption" } else { "" };
-            return Err(format!("{error}. A server answers at {other}{open}: use this address"));
+            let open = if other.starts_with("ws:") { tr(", without encryption", ", ohne Verschlüsselung") } else { "" };
+            return Err(if german() {
+                format!("{error}. Unter {other} antwortet ein Server{open}: nimm diese Adresse")
+            } else {
+                format!("{error}. A server answers at {other}{open}: use this address")
+            });
         }
     }
     Err(error)
@@ -264,7 +269,14 @@ pub async fn check_login(url: &str, password: &str) -> Result<(), String> {
     let mut ws = mp_relay::connect(url, QUERY_TIMEOUT).await?;
     let r = mp_relay::login(&mut ws, password).await;
     let _ = ws.close(None).await;
-    r
+    // the two answers of the server a player meets
+    r.map_err(|e| match e.as_str() {
+        "wrong password" => tr("wrong password", "falsches Passwort").into(),
+        "too many wrong passwords: wait a minute" => {
+            tr("too many wrong passwords: wait a minute", "zu viele falsche Passwörter: warte eine Minute").into()
+        }
+        _ => e,
+    })
 }
 
 /// A server that answered the LAN search (UDP broadcast, as the game does it).
@@ -388,7 +400,7 @@ pub fn start_game() -> Result<(), String> {
     let r = hidden(&mut std::process::Command::new("cmd")).args(["/C", "start", "", &url]).spawn();
     #[cfg(not(windows))]
     let r = std::process::Command::new("xdg-open").arg(&url).spawn();
-    r.map(|_| ()).map_err(|e| format!("could not start Steam: {e}"))
+    r.map(|_| ()).map_err(|e| format!("{}: {e}", tr("could not start Steam", "Steam konnte nicht gestartet werden")))
 }
 
 // -- Play ------------------------------------------------------------------------------------
@@ -422,20 +434,20 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
     let say = |r: Report| {
         let _ = report.send(r);
     };
-    say(Report::Step("Asking the server".into()));
+    say(Report::Step(tr("Asking the server", "Frage den Server").into()));
     let Found { url, info, ping, .. } = find_server(&opts.address).await.map_err(|e| format!("{}: {e}", opts.address))?;
     say(Report::Log(format!(
         "{}: map {}, {}/{} players, {ping} ms, at {url}",
         info.name, info.map, info.players, info.max_players
     )));
     if info.players >= info.max_players && info.max_players > 0 {
-        return Err("the server is full".into());
+        return Err(tr("the server is full", "der Server ist voll").into());
     }
     let password = if info.password {
         let Some(pw) = opts.password.as_deref().filter(|p| !p.is_empty()) else {
-            return Err("this server needs a password".into());
+            return Err(tr("this server needs a password", "dieser Server braucht ein Passwort").into());
         };
-        say(Report::Step("Logging in".into()));
+        say(Report::Step(tr("Logging in", "Melde an").into()));
         check_login(&url, pw).await?;
         say(Report::Log("Password accepted.".into()));
         Some(pw.to_string())
@@ -443,17 +455,19 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         None
     };
 
-    say(Report::Step("Checking the mod".into()));
+    say(Report::Step(tr("Checking the mod", "Prüfe die Mod").into()));
     let dir = mod_dir(&opts.game_dir);
     // players have the mod's pak; its Lua files in a folder are for development
     let pak = installed_pak(&opts.game_dir);
     let loose = dir.join("mod.lua").is_file();
     match (&pak, loose) {
         (None, false) => {
-            return Err(format!(
-                "the mod is not installed: copy {MOD_NAME}_v1.pak into {}",
-                opts.game_dir.join("Mods").display()
-            ))
+            let mods = opts.game_dir.join("Mods");
+            return Err(if german() {
+                format!("die Mod ist nicht installiert: kopiere {MOD_NAME}_v1.pak nach {}", mods.display())
+            } else {
+                format!("the mod is not installed: copy {MOD_NAME}_v1.pak into {}", mods.display())
+            });
         }
         (Some(p), false) => say(Report::Log(format!("Using the installed mod {}.", p.display()))),
         (None, true) => say(Report::Log(format!("Using the mod's Lua files in {}.", dir.display()))),
@@ -472,7 +486,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         )));
     }
 
-    say(Report::Step("Starting the relay".into()));
+    say(Report::Step(tr("Starting the relay", "Starte das Relay").into()));
     let cfg = RelayConfig {
         server: url,
         port: opts.relay_port,
@@ -493,7 +507,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         r = &mut relay => {
             return Err(match r {
                 Ok(Err(e)) => e,
-                Ok(Ok(())) => "the relay stopped".into(),
+                Ok(Ok(())) => tr("the relay stopped", "das Relay wurde beendet").into(),
                 Err(e) => e.to_string(),
             });
         }
@@ -501,7 +515,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
 
     let id = new_launch_id();
     write_launch(&opts.game_dir, &id, opts.relay_port, &opts.name)
-        .map_err(|e| format!("writing MP_Launch.lua in {}: {e}", opts.game_dir.display()))?;
+        .map_err(|e| format!("{} {}: {e}", tr("writing MP_Launch.lua in", "MP_Launch.lua schreiben in"), opts.game_dir.display()))?;
     if opts.start_game {
         if game_running() {
             say(Report::Log("The game is running: it joins from the main menu.".into()));
@@ -511,7 +525,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         }
     }
     say(Report::Ready);
-    say(Report::Step("Waiting for the game".into()));
+    say(Report::Step(tr("Waiting for the game", "Warte auf das Spiel").into()));
 
     // the game's search may not reach the relay: look for its sockets and have them called
     let (open_tx, mut open_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();

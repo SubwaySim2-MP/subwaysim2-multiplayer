@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::core::{self, PlayOptions, Report, ServerInfo};
+use crate::lang::{german, tr};
 
 const MAX_LOG: usize = 300;
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
@@ -271,7 +272,7 @@ impl Launcher {
                             // a saved one is asked by its address
                             Ok(found) if !e.saved || e.info.is_none() => e.answered(found),
                             Ok(_) => {}
-                            Err(_) => e.error = Some("on the LAN, but its WebSocket port does not answer".into()),
+                            Err(_) => e.error = Some(tr("on the LAN, but its WebSocket port does not answer", "im LAN, aber sein WebSocket-Port antwortet nicht").into()),
                         }
                     }
                     ctx.request_repaint();
@@ -325,7 +326,7 @@ impl Launcher {
             let entry = s.servers.get(&url);
             let address = entry.map_or(url.clone(), |e| e.address(&url));
             let server = entry.and_then(|e| e.info.as_ref()).map_or(address.clone(), |i| i.name.clone());
-            s.phase = Phase::Starting("Starting".into());
+            s.phase = Phase::Starting(tr("Starting", "Starte").into());
             s.log(format!("Play on {server} ({address}) as {name}"));
             (server, address)
         };
@@ -352,11 +353,11 @@ impl Launcher {
                             match &ev {
                                 RelayEvent::Connected(_) => {
                                     *game = true;
-                                    *step = "The game is connected".into();
+                                    *step = tr("The game is connected", "Das Spiel ist verbunden").into();
                                 }
                                 RelayEvent::Closed(..) => {
                                     *game = false;
-                                    *step = "Waiting for the game".into();
+                                    *step = tr("Waiting for the game", "Warte auf das Spiel").into();
                                 }
                                 _ => {}
                             }
@@ -412,26 +413,26 @@ fn server_row(ui: &mut egui::Ui, url: &str, e: &Entry, selected: bool) -> (bool,
             ui.label(format!("{}/{}", i.players, i.max_players)).on_hover_text(i.player_names.join(", "));
             ui.label(i.world_time.clone().unwrap_or_else(|| "-".into()));
             match (i.free_trains, i.trains) {
-                (Some(f), Some(t)) => ui.label(format!("{f} of {t}")),
+                (Some(f), Some(t)) => ui.label(format!("{f} {} {t}", tr("of", "von"))),
                 _ => ui.label("-"),
             };
             ui.label(e.ping.map(|p| format!("{p} ms")).unwrap_or_default());
         }
         (None, Some(err)) => {
-            ui.colored_label(RED, "unreachable").on_hover_text(err);
+            ui.colored_label(RED, tr("unreachable", "nicht erreichbar")).on_hover_text(err);
             for _ in 0..4 {
                 ui.label("");
             }
         }
         (None, None) => {
-            ui.weak(if e.busy { "asking..." } else { "" });
+            ui.weak(if e.busy { tr("asking...", "frage an...") } else { "" });
             for _ in 0..4 {
                 ui.label("");
             }
         }
     }
     if e.saved {
-        remove = ui.small_button("x").on_hover_text("Remove from the list").clicked();
+        remove = ui.small_button("x").on_hover_text(tr("Remove from the list", "Aus der Liste entfernen")).clicked();
     } else {
         ui.label("");
     }
@@ -453,7 +454,7 @@ impl eframe::App for Launcher {
                         self.settings.name = self.settings.name.trim().chars().take(32).collect();
                         self.settings.save();
                     }
-                    ui.label("Your name:");
+                    ui.label(tr("Your name:", "Dein Name:"));
                 });
             });
             ui.add_space(4.0);
@@ -464,7 +465,7 @@ impl eframe::App for Launcher {
             ui.horizontal(|ui| {
                 match &phase {
                     Phase::Idle => {
-                        ui.label(if self.selected.is_some() { "Ready." } else { "Pick a server." });
+                        ui.label(if self.selected.is_some() { tr("Ready.", "Bereit.") } else { tr("Pick a server.", "Wähle einen Server.") });
                     }
                     Phase::Starting(step) => {
                         ui.spinner();
@@ -475,7 +476,7 @@ impl eframe::App for Launcher {
                         ui.label(format!("{server}: {step}"));
                     }
                     Phase::Failed(e) => {
-                        ui.colored_label(RED, format!("Failed: {e}"));
+                        ui.colored_label(RED, format!("{}: {e}", tr("Failed", "Fehlgeschlagen")));
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -484,7 +485,7 @@ impl eframe::App for Launcher {
                     });
                     let mut password_ok = true;
                     if busy {
-                        if ui.button(RichText::new("  Stop  ").size(16.0)).clicked() {
+                        if ui.button(RichText::new(tr("  Stop  ", "  Stopp  ")).size(16.0)).clicked() {
                             self.stop();
                         }
                     } else {
@@ -500,8 +501,8 @@ impl eframe::App for Launcher {
                             && !self.settings.name.trim().is_empty()
                             && password_ok;
                         let play = ui
-                            .add_enabled(can, egui::Button::new(RichText::new("  Play  ").size(16.0).strong()))
-                            .on_hover_text("Check the mod, start the relay and the game; the game joins from its main menu");
+                            .add_enabled(can, egui::Button::new(RichText::new(tr("  Play  ", "  Spielen  ")).size(16.0).strong()))
+                            .on_hover_text(tr("Check the mod, start the relay and the game; the game joins from its main menu", "Mod prüfen, Relay und Spiel starten; das Spiel tritt vom Hauptmenü aus bei"));
                         if play.clicked() {
                             self.play();
                         }
@@ -509,19 +510,19 @@ impl eframe::App for Launcher {
                             if let Some(url) = self.selected.clone() {
                                 let pw = self.settings.passwords.entry(url).or_default();
                                 let r = ui.add(
-                                    egui::TextEdit::singleline(pw).password(true).hint_text("password").desired_width(140.0),
+                                    egui::TextEdit::singleline(pw).password(true).hint_text(tr("password", "Passwort")).desired_width(140.0),
                                 );
                                 if r.lost_focus() {
                                     self.settings.save();
                                 }
-                                ui.label("Password:");
+                                ui.label(tr("Password:", "Passwort:"));
                             }
                         }
                     }
                 });
             });
             ui.add_space(4.0);
-            egui::CollapsingHeader::new("Log").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(tr("Log", "Protokoll")).default_open(false).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
                     for line in &self.shared.lock().unwrap().log {
                         ui.monospace(line);
@@ -533,14 +534,14 @@ impl eframe::App for Launcher {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Servers");
+                ui.strong(tr("Servers", "Server"));
                 let scanning = self.shared.lock().unwrap().scanning;
-                if ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked() {
+                if ui.add_enabled(!scanning, egui::Button::new(tr("Refresh", "Aktualisieren"))).clicked() {
                     self.refresh();
                 }
                 if scanning {
                     ui.spinner();
-                    ui.weak("searching the LAN");
+                    ui.weak(tr("searching the LAN", "suche im LAN"));
                 }
             });
             ui.separator();
@@ -548,7 +549,12 @@ impl eframe::App for Launcher {
             let mut remove = None;
             egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
                 egui::Grid::new("servers").num_columns(7).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
-                    for h in ["Server", "Map", "Players", "World time", "Free trains", "Ping", ""] {
+                    let headers = if german() {
+                        ["Server", "Karte", "Spieler", "Weltzeit", "Freie Züge", "Ping", ""]
+                    } else {
+                        ["Server", "Map", "Players", "World time", "Free trains", "Ping", ""]
+                    };
+                    for h in headers {
                         ui.weak(h);
                     }
                     ui.end_row();
@@ -564,7 +570,7 @@ impl eframe::App for Launcher {
                         ui.end_row();
                     }
                     if s.servers.is_empty() {
-                        ui.weak("No servers yet: add one below.");
+                        ui.weak(tr("No servers yet: add one below.", "Noch keine Server: füge unten einen hinzu."));
                         ui.end_row();
                     }
                 });
@@ -582,14 +588,14 @@ impl eframe::App for Launcher {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Add server:");
+                ui.label(tr("Add server:", "Server hinzufügen:"));
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.new_address)
-                        .hint_text("my-server.org or 192.168.1.20")
+                        .hint_text(tr("my-server.org or 192.168.1.20", "mein-server.de oder 192.168.1.20"))
                         .desired_width(280.0),
                 );
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Add").clicked() || enter {
+                if ui.button(tr("Add", "Hinzufügen")).clicked() || enter {
                     self.add_server();
                 }
             });

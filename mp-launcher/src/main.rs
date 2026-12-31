@@ -16,6 +16,7 @@
 mod app;
 mod core;
 mod games;
+mod lang;
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -129,6 +130,7 @@ fn main() -> ExitCode {
             }
         };
     }
+    lang::follow_system();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).expect("icon.png is a PNG");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
