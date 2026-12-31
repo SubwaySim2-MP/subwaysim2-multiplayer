@@ -129,9 +129,11 @@ fn main() -> ExitCode {
             }
         };
     }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).expect("icon.png is a PNG");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("SubwaySim 2 Multiplayer")
+            .with_icon(icon)
             .with_inner_size([760.0, 460.0])
             .with_min_inner_size([560.0, 320.0]),
         ..Default::default()
