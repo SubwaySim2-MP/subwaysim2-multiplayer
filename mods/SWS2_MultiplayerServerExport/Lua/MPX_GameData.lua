@@ -470,11 +470,25 @@ local function midnight(time)
 	return os.time({ year = t.year, month = t.month, day = t.day, hour = 0, min = 0, sec = 0 });
 end;
 
---- a temporary ControlCenter with the timetables the map registers for a date (noon)
-function MPX_GameData.registered(map, date)
+--- the map's own list for the calendar, in place of ControlCenter.setTimetableList
+local function takeTimetableList(self, timetables)
+	self.ttTemplates = {};
+	for _, tt in pairs(timetables) do
+		table.insert(self.ttTemplates, tt);
+	end;
+end;
+
+--- a temporary ControlCenter with the timetables the map registers for a date (noon).
+--- listOnly: without the game's setTimetableList and what mods hook onto it. Such a
+--- hook may go through every timetable and write to the log, which is fine for the few
+--- day plans but not for each of the calendar's thousands of days.
+function MPX_GameData.registered(map, date, listOnly)
 	local cc = ControlCenter:new(true);
 	cc.setStationList = function(self, stations)
 		self.stations = stations;		-- the real one initializes the platforms on the track
+	end;
+	if listOnly then
+		cc.setTimetableList = takeTimetableList;
 	end;
 	map:registerTimetables(cc, date);
 	return cc;
@@ -779,9 +793,10 @@ end;
 
 --- What a map registers on a date, as a string: equal strings mean the same day plan
 --- (with the weekday). The map's own timetables (own: timetable -> index in
---- map.timetables) count by position, others by content.
+--- map.timetables) count by position, others by content. What a mod changes in the
+--- registered timetables is not seen here, only in the day plans.
 function MPX_GameData.registrationKey(signer, map, own, date)
-	local cc = MPX_GameData.registered(map, date);
+	local cc = MPX_GameData.registered(map, date, true);
 	local parts, nextOwn = {}, 1;
 	for _, tt in ipairs(cc.ttTemplates) do
 		local i = own[tt];
@@ -862,9 +877,7 @@ function MPX_GameData:run(state)
 			planIndex = v.index;
 		end;
 		calendarDays[i + 1] = planIndex;
-		if i % 32 == 0 then
-			MPX_Job.step();
-		end;
+		MPX_Job.step();
 	end;
 	variants = nil;
 
