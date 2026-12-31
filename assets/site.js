@@ -76,10 +76,10 @@ function copyButton(address) {
 function showServers(box, d) {
   box.replaceChildren(...d.maps.map((m) => {
     const info = el("p", {}, text(`${m.slots} Plätze pro Server`, `${m.slots} slots per server`));
-    // A mod with "discord" is not a map mod: it is in the mods section of the SubwaySim Discord.
-    if (m.mod) info.append(m.mod.discord ? text(", benötigt die Mod ", ", requires the mod ") : text(", benötigt die Karten-Mod ", ", requires the map mod "),
+    // A mod with "vehicle" is a vehicle mod from the mods section of the SubwaySim Discord, not a map mod.
+    if (m.mod) info.append(m.mod.vehicle ? text(", benötigt die Fahrzeug-Mod ", ", requires the vehicle mod ") : text(", benötigt die Karten-Mod ", ", requires the map mod "),
       el("a", { href: m.mod.url }, m.mod.file),
-      m.mod.discord ? text(" aus dem Mods-Bereich des SubwaySim-Discords", " from the mods section of the SubwaySim Discord") : "");
+      m.mod.vehicle ? text(" aus dem Mods-Bereich des SubwaySim-Discords", " from the mods section of the SubwaySim Discord") : "");
     const rows = m.servers.map((s) => {
       const row = el("li", {}, el("strong", {}, s.name), el("code", {}, s.address), copyButton(s.address));
       if (s.liveMap) row.append(el("a", { href: s.liveMap }, text("Live-Karte", "Live map")));
