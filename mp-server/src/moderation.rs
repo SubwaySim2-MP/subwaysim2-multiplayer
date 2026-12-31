@@ -19,6 +19,11 @@ pub const STRIKES: usize = 3;
 pub const STRIKE_TIME: Duration = Duration::from_secs(30 * 60);
 pub const STRIKE_PAUSE: Duration = Duration::from_secs(10 * 60);
 
+/// Offences when driving (speeding, red signals, the wrong cab) within STRIKE_TIME until a player
+/// is removed, and how long they can't join then.
+pub const DRIVING_OFFENCES: usize = 3;
+pub const KICK_PAUSE: Duration = Duration::from_secs(10 * 60);
+
 /// Wrong passwords from one address until it has to wait AUTH_LOCK.
 const AUTH_MAX_FAILURES: u32 = 5;
 const AUTH_LOCK: Duration = Duration::from_secs(60);
@@ -39,11 +44,22 @@ pub struct Rules {
     pub strikes: usize,
     /// how long they wait then
     pub strike_pause: Duration,
+    /// offences when driving within STRIKE_TIME until a player is removed (0: none count)
+    pub driving_offences: usize,
+    /// how long they can't join then
+    pub kick_pause: Duration,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { max_players_per_address: 4, afk_kick: 20.0 * 60.0, strikes: STRIKES, strike_pause: STRIKE_PAUSE }
+        Self {
+            max_players_per_address: 4,
+            afk_kick: 20.0 * 60.0,
+            strikes: STRIKES,
+            strike_pause: STRIKE_PAUSE,
+            driving_offences: DRIVING_OFFENCES,
+            kick_pause: KICK_PAUSE,
+        }
     }
 }
 
@@ -249,6 +265,11 @@ impl Strikes {
         self.given.remove(key);
         self.hold(key, now, self.pause, false);
         true
+    }
+
+    /// How many count at the moment.
+    pub fn count(&self, key: &str) -> usize {
+        self.given.get(key).map_or(0, Vec::len)
     }
 
     /// The host's pause (console `takeback`), whatever the strikes; `duration` None: as long
@@ -466,6 +487,7 @@ mod tests {
         let at = |min: u64| start + Duration::from_secs(min * 60);
         let mut s = Strikes::new(STRIKES, STRIKE_PAUSE);
         assert!(!s.add_at("a", at(0)) && !s.add_at("a", at(20)) && !s.add_at("b", at(20)));
+        assert_eq!((s.count("a"), s.count("c")), (2, 0));
         assert!(!s.add_at("a", at(31)), "the first one is too long ago");
         assert!(s.add_at("a", at(32)));
         assert_eq!(s.paused_at("a", at(33)), Some(Wait { left: STRIKE_PAUSE - Duration::from_secs(60), by_host: false }));

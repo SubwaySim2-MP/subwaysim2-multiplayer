@@ -19,6 +19,9 @@
 //! wrong_way_take_back = 60     # s until it takes a train back that is not on its route, 0: never
 //! strikes = 3                  # held up trains until a player has to wait for the next one, 0: never
 //! strike_pause = 10            # min they wait
+//! driving_offences = 3         # speeding, red signals, wrong cab: this often and a player is removed, 0: never
+//! speed_tolerance = 10         # km/h over the limit that is no speeding, 0: any speed is fine
+//! kick_pause = 10              # min a player removed for that can't join
 //! keep_apart = true            # players' trains can't be driven into others
 //! night_service = ["U1", "U2"] # these lines also run at night before weekdays, true: all
 //!
@@ -45,7 +48,7 @@ use crate::gamedata::{GameData, NightService};
 use crate::moderation::Rules;
 use crate::proxy::TrustedProxies;
 use crate::world::fmt_g;
-use crate::world::traffic::{Repaints, Traffic, IDLE_GRACE, IDLE_TAKEOVER, STRAY_TIME};
+use crate::world::traffic::{Repaints, Traffic, IDLE_GRACE, IDLE_TAKEOVER, SPEED_TOLERANCE, STRAY_TIME};
 
 pub const DEFAULT_FILE: &str = "mp-server.toml";
 
@@ -89,6 +92,13 @@ pub struct FileConfig {
     pub strikes: Option<usize>,
     /// minutes they wait (default: 10)
     pub strike_pause: Option<u32>,
+    /// speeding, passed red signals and driving from the wrong cab within half an hour until a
+    /// player is removed; 0: none of them count (default: 3)
+    pub driving_offences: Option<usize>,
+    /// km/h over the limit that is no speeding yet; 0: any speed is fine (default: 10)
+    pub speed_tolerance: Option<u32>,
+    /// minutes a player removed for that can't join; 0: may at once (default: 10)
+    pub kick_pause: Option<u32>,
     /// players' trains can't be driven into others, or back more than 50 m (default: yes)
     pub keep_apart: Option<bool>,
     /// lines that run Saturday's night trips before weekdays too, or true for all (default: no)
@@ -144,6 +154,8 @@ impl FileConfig {
             afk_kick: self.afk_kick.map_or(d.afk_kick, |minutes| f64::from(minutes) * 60.0),
             strikes: self.strikes.unwrap_or(d.strikes),
             strike_pause: self.strike_pause.map_or(d.strike_pause, |minutes| Duration::from_secs(u64::from(minutes) * 60)),
+            driving_offences: self.driving_offences.unwrap_or(d.driving_offences),
+            kick_pause: self.kick_pause.map_or(d.kick_pause, |minutes| Duration::from_secs(u64::from(minutes) * 60)),
         }
     }
 
@@ -152,6 +164,8 @@ impl FileConfig {
         traffic.idle_takeover = self.idle_takeover.map_or(IDLE_TAKEOVER, f64::from);
         traffic.idle_take_back = self.idle_take_back.map_or(IDLE_GRACE, f64::from);
         traffic.wrong_way_take_back = self.wrong_way_take_back.map_or(STRAY_TIME, f64::from);
+        traffic.watch_driving = self.rules().driving_offences > 0;
+        traffic.speed_tolerance = self.speed_tolerance.map_or(SPEED_TOLERANCE, f64::from);
         traffic.keep_apart = self.keep_apart.unwrap_or(true);
     }
 
@@ -177,6 +191,17 @@ impl FileConfig {
             lines.push(match (rules.strikes, rules.strike_pause.as_secs() / 60) {
                 (0, _) | (_, 0) => "Holding up others: no wait for the next train".to_string(),
                 (n, pause) => format!("Holding up others: {n} times in half an hour, then {pause} min without a train"),
+            });
+            lines.push(match rules.driving_offences {
+                0 => "Reckless driving: not watched (driving_offences = 0)".to_string(),
+                n => format!(
+                    "Reckless driving ({}, red signals, wrong cab): removed at {n} offences in half an hour, can join again {}",
+                    if t.speed_tolerance > 0.0 { format!("more than {} km/h too fast", fmt_g(t.speed_tolerance)) } else { "any speed is fine".into() },
+                    match rules.kick_pause.as_secs() / 60 {
+                        0 => "at once".to_string(),
+                        pause => format!("after {pause} min"),
+                    }
+                ),
             });
         }
         lines.push(match rules.afk_kick {
@@ -280,9 +305,13 @@ mod tests {
             let value = example.lines().find_map(|l| l.strip_prefix(start.as_str())).unwrap_or_else(|| panic!("{key} is not in the example"));
             format!("{key} = {value}\n")
         };
-        let keys = ["max_players_per_address", "afk_kick", "strikes", "strike_pause", "idle_takeover", "idle_take_back", "wrong_way_take_back", "keep_apart"];
+        let keys = ["max_players_per_address", "afk_kick", "strikes", "strike_pause", "idle_takeover", "idle_take_back", "wrong_way_take_back", "keep_apart",
+            "driving_offences", "speed_tolerance", "kick_pause"];
         let c = FileConfig::parse(&keys.map(line).concat()).unwrap();
         assert_eq!(format!("{:?}", c.rules()), format!("{:?}", Rules::default()));
+        assert_eq!(c.speed_tolerance, Some(SPEED_TOLERANCE as u32));
+        let r = FileConfig::parse("driving_offences = 0\nkick_pause = 0").unwrap().rules();
+        assert_eq!((r.driving_offences, r.kick_pause.as_secs()), (0, 0));
         assert!(FileConfig::parse(&line("trusted_proxies")).unwrap().trusted_proxies().unwrap().is_empty());
         assert_eq!(
             (c.idle_takeover, c.idle_take_back, c.wrong_way_take_back, c.keep_apart),

@@ -217,7 +217,7 @@ impl World {
         (ok, out)
     }
 
-    /// Players who held up others since the last call: (player, train, what). Trains to take
+    /// Players who held up others or drove badly since the last call: (player, train, what). Trains to take
     /// back (Stalled, Lost) are still theirs: `hand_back`.
     pub fn take_offences(&mut self) -> Vec<(u16, u16, Offence)> {
         std::mem::take(&mut self.traffic.offences)
@@ -256,6 +256,7 @@ impl World {
             return Vec::new(); // overtaken by a newer one
         }
         let (segment, distance, speed) = (d.int("segment"), d.num("distance"), d.num("speed").max(0.0));
+        self.traffic.driver_sits(train_id, player_id, self.relay.driver_cab(train_id));
         self.traffic.player_report(train_id, player_id, segment, distance, speed, d.int("doors") != 0);
         if !self.traffic.is_near_route(train_id, segment, distance) {
             self.motions.remove(&train_id); // the others see it where the simulation has it

@@ -1,5 +1,6 @@
 //! Player trains: taking over and handing back, position reports, moving back.
 
+use super::driving::Step;
 use super::train::{Doors, Player, Report, State, Train};
 use super::{RemoveReason, Traffic, PLAYER_BACK, PLAYER_BACK_MAX, WAIT_NEAR, WAIT_SPEED};
 use crate::mapdata::SegId;
@@ -80,18 +81,14 @@ impl Traffic {
     }
 
     pub fn player_report(&mut self, train_id: u16, player_id: u16, segment: SegId, distance: f64, speed: f64, doors: bool) -> bool {
-        let Some(train) = self.trains.get_mut(&train_id) else { return false };
-        if train.driver != Some(player_id) {
-            return false;
-        }
+        let Some(train) = self.trains.get(&train_id).filter(|t| t.driver == Some(player_id)) else { return false };
+        // the end the player drives from: the track looks the way the train does, or the other way
+        let ahead = self.looks_ahead(train, segment);
+        let train = self.trains.get_mut(&train_id).unwrap();
         train.player.report = Some(Report { segment, distance, speed: speed.max(0.0), doors });
         train.player.report_new = true;
-        // the end the player drives from: the track looks the way the train does, or the other way
-        let on_way = |seg: SegId| train.route.contains(&seg) || train.trail.contains(&seg);
-        if on_way(segment) {
-            train.cab_rear_leads = train.rear_leads;
-        } else if self.router.reverse(segment).is_some_and(on_way) {
-            train.cab_rear_leads = !train.rear_leads;
+        if let Some(ahead) = ahead {
+            train.cab_rear_leads = if ahead { train.rear_leads } else { !train.rear_leads };
         }
         true
     }
@@ -211,8 +208,9 @@ impl Traffic {
     }
 
     /// The player's train stands d metres further back on the track it came from: its client
-    /// put it back before a signal it passed at red (or it rolled back).
-    pub(super) fn move_back(&mut self, train: &mut Train, d: f64) {
+    /// put it back before a signal it passed at red (or it rolled back). Returns whether it stands
+    /// before a signal again.
+    pub(super) fn move_back(&mut self, train: &mut Train, d: f64) -> bool {
         let (mut dist, mut left) = (train.front.1, d);
         while left > dist && train.trail.len() > 1 {
             left -= dist;
@@ -247,28 +245,31 @@ impl Traffic {
             }
         }
         self.stats.player_back += 1;
+        end.is_some()
     }
 
     pub(super) fn update_player_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {
         let real = if self.clock.timescale > 0.0 { dt / self.clock.timescale } else { 0.0 };
-        let mut off = false;
+        let mut step: Option<Step> = None;
         if train.player.report_new {
             let r = train.player.report.unwrap();
             self.look_around(train);
             let behind = self.distance_behind(train, r.segment, r.distance).or_else(|| self.distance_moved_up(train, r.segment, r.distance));
             let ahead = self.route_distance(train, r.segment, r.distance);
             let room = train.player.room_odo - train.odo;
-            off = match ahead {
+            let off = match ahead {
                 Some(ds) => ds > room + BODY_INSIDE,
                 None => behind.is_none(),
             };
+            let step = step.insert(Step { off, ..Default::default() });
             match ahead {
                 _ if r.speed <= PLAYER_BACK_SPEED
                     && behind.is_some_and(|d| {
                         d <= train.player.room_back && ((PLAYER_BACK..=PLAYER_BACK_MAX).contains(&d) || d < PLAYER_BACK && self.back_before_signal(train, d))
                     }) =>
                 {
-                    self.move_back(train, behind.unwrap());
+                    let d = behind.unwrap();
+                    step.back_before_signal = self.move_back(train, d).then_some(d);
                 }
                 None => {
                     if train.state == State::Running && r.speed > 0.5 {
@@ -284,6 +285,7 @@ impl Traffic {
                         // the limits follow the signs as for any train: the AI may take over
                         self.pass_signs(train, 0.0, ds);
                         self.advance(train, ds);
+                        step.on = ds;
                         train.player.furthest = train.player.furthest.max(train.odo);
                     }
                 }
@@ -307,7 +309,8 @@ impl Traffic {
             }
         }
         let speed = train.player.report.map_or(train.speed, |r| r.speed);
-        self.watch_stray(train, off, speed * real, real);
+        self.watch_stray(train, step.is_some_and(|s| s.off), speed * real, real);
+        self.watch_driving(train, step, real);
         train.player.report_new = false;
         train.player.still = if speed < 0.05 { train.player.still + dt } else { 0.0 };
         self.release_behind(train);

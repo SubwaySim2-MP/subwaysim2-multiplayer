@@ -1,7 +1,9 @@
-//! Players who hold up others: standing too long, driving where the train has no way.
+//! Players who hold up others: standing too long, driving where the train has no way. (How they
+//! drive: driving.rs.)
 
 use mp_proto::{msg, Data};
 
+use super::driving::Fault;
 use super::train::{State, Train};
 use super::{Traffic, DEPARTURE_SIGNAL_RANGE, PLAYER_STOP_TOLERANCE, TURN_ACTIVATE, TURN_DEACTIVATE, WALK_SPEED};
 
@@ -11,7 +13,7 @@ const IDLE_SPEED: f64 = 1.0; // m/s: at this speed the time stands still until i
 const TURN_TIME: f64 = 120.0; // s (real time) a player has for changing ends besides the walk, before standing counts
 const STRAY_DISTANCE: f64 = 50.0; // m a player may drive where the train has no way before a warning
 
-/// What a player does with a train that holds up others (`Traffic::offences`).
+/// What a player does with a train that holds up others, or drives it badly (`Traffic::offences`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offence {
     /// stood too long: the player's game was told to let its AI drive
@@ -22,6 +24,10 @@ pub enum Offence {
     Astray,
     /// still does: the server should take it back
     Lost,
+    /// drives badly: a warning
+    Warning(Fault),
+    /// still does, or passed a red signal: it counts
+    Fault(Fault),
 }
 
 impl Traffic {

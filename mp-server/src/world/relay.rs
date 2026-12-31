@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mp_proto::{msg, Data, Val};
 
+use super::traffic::DriverCab;
 use super::Out;
 
 pub const VEHICLE_CHUNK_BYTES: usize = 900; // entries per TRAIN_VEHICLE at most this big
@@ -157,6 +158,18 @@ impl Relay {
     pub fn is_unlocked(&self, train_id: u16, car: i64, side: i64) -> bool {
         let cars = self.doors.get(&train_id).map_or(&[][..], |d| d.list("cars"));
         usize::try_from(car - 1).ok().and_then(|i| cars.get(i)).is_some_and(|c| c.int("unlocked") & side != 0)
+    }
+
+    /// Where the driver sits (MP_Vehicle.lua: "cab" of car 1), None: their game hasn't said yet.
+    pub fn driver_cab(&self, train_id: u16) -> Option<DriverCab> {
+        let cab = self.vehicle.get(&train_id)?.values.get(&(1, "cab".to_string()))?;
+        // "<car>:k<end><n>", the end F: where the cars are counted from, as in PLAYER_DOORS
+        let faces_first = match cab.text.split_once(":k").and_then(|(_, end)| end.chars().next()) {
+            Some('F') => Some(true),
+            Some('R') => Some(false),
+            _ => None,
+        };
+        Some(DriverCab { by_ai: cab.num == 2.0, faces_first, first_end: self.doors.get(&train_id).map(|d| d.int("segment")) })
     }
 
     /// The driver's last values of the outside of a train: car, key, number.

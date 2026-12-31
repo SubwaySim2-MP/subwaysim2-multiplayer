@@ -53,7 +53,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::avatars::{self, Avatars};
 use crate::mapcheck::MapCheck;
-use crate::moderation::{Bans, Bucket, PasswordLock, RefusedSenders, Rules, Strikes};
+use crate::moderation::{Bans, Bucket, PasswordLock, RefusedSenders, Rules, Strikes, STRIKE_PAUSE};
 use crate::proxy::{Origin, TrustedProxies};
 use crate::world::states::Viewer;
 use crate::world::World;
@@ -235,6 +235,8 @@ pub struct Server {
     password_lock: PasswordLock,
     bans: Bans,
     strikes: Strikes,
+    /// offences when driving, counted like strikes: too many, and the player is removed
+    driving: Strikes,
     /// UDP senders turned away (password)
     udp_refused: RefusedSenders,
     udp_joins: Bucket,
@@ -415,6 +417,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
 
     let start = world.as_ref().map_or_else(Instant::now, World::server_start);
     let strikes = Strikes::new(cfg.rules.strikes, cfg.rules.strike_pause);
+    let driving = Strikes::new(cfg.rules.driving_offences, STRIKE_PAUSE);
     let mut server = Server {
         cfg,
         udp,
@@ -423,6 +426,7 @@ pub async fn serve(cfg: Config, world: Option<World>) -> Result<(), String> {
         password_lock: PasswordLock::default(),
         bans: Bans::default(),
         strikes,
+        driving,
         udp_refused: RefusedSenders::default(),
         udp_joins: bucket(LIMIT_UDP_JOINS),
         own_addresses: (HashSet::new(), None),

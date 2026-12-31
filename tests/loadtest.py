@@ -45,7 +45,7 @@ sys.argv = [sys.argv[0], "--release"]       # what the harness looks at
 import harness as H  # noqa: E402
 
 # nobody is taken off a train: these drivers don't answer
-CONFIG = "idle_takeover = 0\nidle_take_back = 0\nwrong_way_take_back = 0\nstrikes = 0\nafk_kick = 0\nmax_players = 200\n"
+CONFIG = "idle_takeover = 0\nidle_take_back = 0\nwrong_way_take_back = 0\nstrikes = 0\ndriving_offences = 0\nafk_kick = 0\nmax_players = 200\n"
 LINE = re.compile(r"^\s+(.+?)\s+([\d.]+) /s\s+(\d+) B/s$")
 HEAD = re.compile(r"tick ([\d.]+) ms, longest ([\d.]+) ms; busy ([\d.]+) %; queue at most (\d+); (\d+) resent")
 

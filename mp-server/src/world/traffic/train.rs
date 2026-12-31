@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rand::rngs::StdRng;
 
 use super::cars::CarDraw;
+use super::driving::Driving;
 use super::forecast::Late;
 use super::motion::LimitChange;
 use super::PLAYER_BACK;
@@ -165,6 +166,8 @@ pub(super) struct Player {
     pub(super) room_back: f64,
     /// the signal at the end of its authority, once a player has passed it (odo)
     pub(super) passed_end: Option<f64>,
+    /// speeding, red signals, the wrong cab
+    pub(super) driving: Driving,
 }
 
 impl Player {
@@ -186,6 +189,7 @@ impl Player {
             room_odo: f64::INFINITY,
             room_back: PLAYER_BACK,
             passed_end: None,
+            driving: Driving::default(),
         }
     }
 

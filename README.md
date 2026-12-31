@@ -154,6 +154,17 @@ than 0.9.35, which send no key, can't join.
 - **Strikes:** whoever holds up the others with an idle or stray train three times within half
   an hour waits 10 minutes for the next train. `strikes = 3` and `strike_pause = 10` change
   that, 0 switches it off.
+- **Reckless driving:** three offences within half an hour and the player is removed, and can't
+  join again for 10 minutes; the AI drives their train on. Before that, a message in the game says what was
+  wrong and how many offences it makes. An offence is:
+  - speeding: 15 seconds at more than 10 km/h over the limit (a warning after 8), and every 15 seconds more;
+  - passing a red signal, each time the game puts the train back before it;
+  - driving from the cab at the rear, in reverse: after 100 m (a warning after 30), and every 200 m more.
+
+  The AI in a player's game is never judged. `driving_offences = 3`, `speed_tolerance = 10` (km/h) and
+  `kick_pause = 10` (minutes) change it; `driving_offences = 0` switches it off, `speed_tolerance = 0` only the
+  speeding. The removal counts as a ban for that time: `bans` shows it, `unban` lifts it. The cab and the red signals are
+  known from what the player's game says, so a changed mod could hide them.
 - **Night service before weekdays:** the game runs trains through the night only at weekends,
   so a server that runs all the time is empty for some hours on weekdays. `night_service =
   ["U1", "U2"]` (or `true` for all lines) fills those nights: the lines run the trips of the

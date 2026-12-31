@@ -31,7 +31,8 @@ Transitions** you go on without being asked. The sandbox's **Hand Over
 Service** lets the game's AI drive it for you, until you take control again: **Take
 Control** in the sandbox menu, or sit down in its cab (while the train stands). **Release
 Train** gives it back to the server. Pass a red signal and the screen goes dark for a
-moment: your train is back in front of it. In the pause menu, **Leave Server** closes the game
+moment: your train is back in front of it. Servers count passed red signals, speeding and driving
+in reverse from the rear cab, and remove who does it again and again. In the pause menu, **Leave Server** closes the game
 (back to the main menu if you joined from its server list) and **Reconnect** joins the same server again.
 If the session ends without you (the server closes, the connection is lost, you are kicked), a dialog
 says why and offers both; after a ban or with another version of the map only Leave Server.

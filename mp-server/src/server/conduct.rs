@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use mp_proto::{msg, Data};
 
 use super::{log, sanitize, PeerAddr, Server, LOADING_TIMEOUT, MAX_CHAT_LENGTH};
-use crate::moderation::describe_duration;
-use crate::world::traffic::Offence;
+use crate::moderation::{describe_duration, is_local};
+use crate::world::traffic::{Fault, Offence};
 
 /// s before a player who does nothing is removed, they are asked whether they are there
 const AFK_WARNING: f64 = 120.0;
@@ -31,6 +31,12 @@ impl Server {
                 self.tell(addr, &format!("Your train is not on its route. Drive back within {left}, or the server takes it back"));
                 return;
             }
+            Offence::Warning(fault) => {
+                log(format!("{name} (train {train_id}) {}: warned", does(fault)));
+                self.tell(addr, warning(fault));
+                return;
+            }
+            Offence::Fault(fault) => return self.on_fault(addr, &name, &key, train_id, fault),
             Offence::Idle => "doesn't drive on",
             Offence::Stalled => "still doesn't get on",
             Offence::Lost => "is not on its route",
@@ -54,6 +60,31 @@ impl Server {
             };
             self.tell(addr, &format!("The server has taken your train back: it {why}{pause}"));
         }
+    }
+
+    /// Who drives too fast, past red signals or from the wrong cab again and again is removed, and
+    /// can't join for a while.
+    fn on_fault(&mut self, addr: PeerAddr, name: &str, key: &str, train_id: u16, fault: Fault) {
+        let max = self.cfg.rules.driving_offences;
+        if max == 0 {
+            return;
+        }
+        let too_often = self.driving.add(key);
+        let count = if too_often { max } else { self.driving.count(key) };
+        log(format!("{name} (train {train_id}) {}: offence {count} of {max}", does(fault)));
+        if !too_often {
+            self.tell(addr, &format!("Offence {count} of {max}: {}. At {max} you are removed from the server", did(fault)));
+            return;
+        }
+        let pause = self.cfg.rules.kick_pause;
+        let reason = format!("Removed for reckless driving, last: {}", did(fault));
+        if pause.is_zero() {
+            return self.kick(addr, &format!("{reason}. You can join again"), false);
+        }
+        // a local address says nothing about who it is
+        let ip = self.ip_of(addr).filter(|&ip| !is_local(ip));
+        self.bans.add(ip, Some(key), pause, name, &reason);
+        self.kick(addr, &format!("{reason}. You can join again in {}", describe_duration(pause)), true);
     }
 
     /// The console's `takeback`: the AI drives the train on, and its driver, who stays on the
@@ -121,5 +152,31 @@ impl Server {
                 self.tell(addr, &format!("Are you still there? If you do nothing, you will be removed in {time}"));
             }
         }
+    }
+}
+
+/// For the log: "<name> ..."
+fn does(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Speeding => "drives too fast",
+        Fault::RedSignal => "passed a red signal",
+        Fault::WrongCab => "drives from the wrong cab",
+    }
+}
+
+/// For the player.
+fn did(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Speeding => "you drove too fast",
+        Fault::RedSignal => "you passed a red signal",
+        Fault::WrongCab => "you drove from the wrong cab",
+    }
+}
+
+fn warning(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Speeding => "You are too fast. Slow down to the speed limit, or it counts as an offence",
+        Fault::RedSignal => "Stop at red signals",
+        Fault::WrongCab => "You are driving from the wrong cab. Stop and change to the one at the front, or it counts as an offence",
     }
 }

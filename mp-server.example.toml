@@ -84,6 +84,18 @@ web_map = false
 # strikes = 3
 # strike_pause = 10
 
+# Reckless driving: speeding, passing red signals, driving from the cab at the wrong end. Players
+# are warned when they speed or drive from the wrong cab; if they go on, it is an offence. A
+# passed red signal is one at once. With this many within half an hour a player is removed.
+# The AI in a player's game is never judged. 0 switches all of it off.
+# driving_offences = 3
+
+# So many km/h over the limit are no speeding yet. 0: players may drive as fast as they like.
+# speed_tolerance = 10
+
+# A player removed for reckless driving can't join for this many minutes. 0: may at once.
+# kick_pause = 10
+
 # Players' trains can't be driven into other trains, and move back 50 m at most in all.
 # false allows it; trains can then stand in each other.
 # keep_apart = true
