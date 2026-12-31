@@ -47,6 +47,8 @@ pub struct Composition {
     pub vmax: Option<f64>,
     /// s from the closing warning until all doors are closed
     pub door_time: f64,
+    /// the type as the game names it ("H97 / 01", its vehicle group's title); None: an older export
+    pub title: Option<String>,
 }
 
 impl Composition {
@@ -54,6 +56,7 @@ impl Composition {
         Composition {
             length: as_f64(obj_get(v, "length")),
             vmax: as_f64(obj_get(v, "vmax")),
+            title: as_str(obj_get(v, "title")).map(str::to_string),
             door_time: door_time(arr(obj_get(v, "vehicles")).iter().filter_map(|v| v.as_str())),
         }
     }

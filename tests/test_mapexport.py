@@ -236,6 +236,23 @@ function planOneDay()
   return table.concat(ids, ",")
 end
 
+-- the names of the train types, as the vehicle selection shows them
+function compositionTitles()
+  local kept = g_contentManager
+  local group = function(title) return { title = title } end
+  local of = function(groupName, modName) return { vehicleGroup = groupName, modName = modName, vehicles = {} } end
+  g_contentManager = { dataTablesByContentType = {
+    railVehicle = {},
+    railVehicleGroup = { HK_Group = group("HK"), ["mods.M.H_Group"] = group("H97 / 01") },
+    trainComposition = { HK_4x = of("HK_Group"), ["mods.M.H_1x"] = of("H_Group", "mods.M"),
+                         ["mods.R.HK_4x"] = of("HK_Group", "mods.R"), Loose = of(nil) },
+  } }
+  local out = MPX_GameData.compositionTable()
+  g_contentManager = kept
+  local function title(name) local v = out[name].title; return type(v) == "string" and v or "-" end
+  return table.concat({ title("HK_4x"), title("mods.M.H_1x"), title("mods.R.HK_4x"), title("Loose") }, ",")
+end
+
 -- the timetable part needs the real game: a stand-in
 function stubGameData()
   MPX_GameData.run = function(self, state)
@@ -267,6 +284,8 @@ def main():
     print("Day plan")
     plan = g.planOneDay()
     check(plan == "S3 a,S3 b,S9 a,S9 b", f"a day's trips in the order of the game's list ({plan})")
+    titles = g.compositionTitles()
+    check(titles == "HK,H97 / 01,HK,-", f"train types named as the game shows them, mods and repaints too ({titles})")
     g.stubGameData()
     export = g.MPX_MapExport
     job = g.MPX_Job

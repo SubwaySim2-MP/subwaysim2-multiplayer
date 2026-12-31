@@ -287,11 +287,12 @@ function Converter:stopList(t)
 end;
 
 -- ---------------------------------------------------------------------------
--- Train compositions: length, vmax and vehicle names
+-- Train compositions: length, vmax, vehicle names and the type's name
 -- ---------------------------------------------------------------------------
 
 function MPX_GameData.compositionTable()
 	local vehicles = contents("railVehicle");
+	local groups = contents("railVehicleGroup");
 
 	local function find(name, prefix)
 		return vehicles[name] or (prefix ~= nil and vehicles[prefix .. "." .. name] or nil);
@@ -364,7 +365,14 @@ function MPX_GameData.compositionTable()
 				vmax = math.min(vmax or partVmax, partVmax);
 			end;
 		end;
+		-- as the vehicle selection names the type: "H97 / 01" (the composition's own title has the cars too)
+		local group = nil;
+		if c.vehicleGroup ~= nil then
+			local name = tostring(c.vehicleGroup);
+			group = groups[name] or (prefix ~= nil and groups[prefix .. "." .. name] or nil);
+		end;
 		out[tostring(contentName)] = {
+			title		= group ~= nil and type(group.title) == "string" and group.title or NULL,
 			vehicles	= names,
 			length		= complete and math.floor(total * 100 + 0.5) / 100 or NULL,
 			vmax		= vmax or NULL,
