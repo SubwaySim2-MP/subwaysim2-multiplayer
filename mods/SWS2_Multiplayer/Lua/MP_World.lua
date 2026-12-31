@@ -31,6 +31,7 @@ function MP_World:reset()
 	self.delayIndex	= nil;
 	self.cancelled	= {};		-- runs no train will make (RUNS_CANCELLED): { tripKey, tripDay, stopIndex }
 	self.cancelledIndex	= nil;
+	self.night		= {};		-- night trips (NIGHT_TRIPS, MP_Night): day -> trip keys
 	self.places		= {};		-- where the other players are (PLAYER_PLACES): { id, state, x, y, trainId }
 	self.placesAt	= nil;
 	self.trainCount	= 0;
@@ -343,6 +344,14 @@ function MP_World:onReliableMessage(msgType, data)
 			table.insert(self.cancelled, run);
 		end;
 		self.cancelledIndex	= nil;
+		return true;
+
+	elseif msgType == MP_Msg.NIGHT_TRIPS then
+		local keys = self.night[data.tripDay] or {};
+		for _, trip in ipairs(data.trips or {}) do
+			table.insert(keys, trip.tripKey);
+		end;
+		self.night[data.tripDay] = keys;
 		return true;
 
 	elseif msgType == MP_Msg.TRAIN_DELAY then

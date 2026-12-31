@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
-use mp_server::gamedata::GameData;
+use mp_server::gamedata::{GameData, NightService};
 use mp_server::mapdata::MapData;
 use mp_server::world::clock::WorldClock;
 use mp_server::world::signalcheck::{self, Watcher};
@@ -44,6 +44,9 @@ struct Args {
     density: i64,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// with the night trips before weekdays of all lines (config night_service)
+    #[arg(long)]
+    night: bool,
     /// drive every run of the day plans alone and list the signals that stay at stop
     #[arg(long)]
     check_signals: bool,
@@ -92,6 +95,7 @@ fn run(args: Args) -> Result<bool, String> {
     let data_path = maps::find_data(&name, &args.data_dir).ok_or_else(|| format!("no game data for {name}"))?;
     let mut game = GameData::load(&data_path)?;
     let off_map = game.mark_off_map(&map);
+    game.night_service = NightService::All(args.night);
     if args.check_signals {
         return Ok(check_signals(&name, Arc::new(map), Arc::new(game), &args));
     }

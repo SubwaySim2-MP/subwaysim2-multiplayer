@@ -14,6 +14,7 @@
 //! (Timetable.getDepartureOffset): stop i departs at departure_time - stops[0].departure +
 //! stops[i].departure.
 
+mod night;
 mod timetable;
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,7 @@ use crate::json::{arr, as_f64, as_i64, as_str, entries, ints, obj_get, read_file
 use crate::mapdata::MapData;
 
 use timetable::value_text;
+pub use night::{in_the_way, NightService};
 pub use timetable::{CustomDestination, Detour, Stop, Timetable, Waypoint};
 
 pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
@@ -140,6 +142,8 @@ pub struct GameData {
     pub calendar_first: i64,
     pub calendar: Vec<u32>,
     pub dated_plans: HashMap<u32, Vec<i64>>,
+    /// the lines that also run through the nights before weekdays (the config, not the export)
+    pub night_service: NightService,
     pub compositions: HashMap<String, Composition>,
     /// what the game draws for a composition; None: exported before 2026-12-21
     pub composition_draws: Option<HashMap<String, Vec<Draw>>>,
@@ -296,6 +300,7 @@ impl GameData {
             calendar_first: calendar.first,
             calendar: calendar.days,
             dated_plans: calendar.dated_plans,
+            night_service: NightService::default(),
             compositions: entries(obj_get(v, "compositions")).map(|(k, c)| (k.clone(), Composition::parse(c))).collect(),
             composition_draws: obj_get(v, "compositionDraws")
                 .filter(|c| c.is_object())

@@ -11,7 +11,7 @@ use super::authority::conflicts;
 use super::planning::StopSpec;
 use super::train::{Doors, Held, Leg, Player, State, StopKey, Train};
 use super::{RemoveReason, Traffic};
-use crate::gamedata::Timetable;
+use crate::gamedata::{in_the_way, Timetable};
 use crate::mapdata::SegId;
 use crate::world::routing::{Piece, Pos};
 use crate::world::selfblock::{taken, Occupancy};
@@ -24,6 +24,16 @@ const SPAWN_AHEAD: f64 = 5000.0; // m ahead of it to the signal the route ends a
 const SPAWN_SIGNAL_OVERRUN: f64 = 4.0; // m a signal may stand behind the end of the train and still count
 const SPAWN_SEGMENTS: usize = 50; // segments looked at for it
 const DEFAULT_RELEASE: f64 = 5.0 / 60.0; // min: ControlCenter.getReleaseTime without an interlocking
+const NIGHT_TRIPS_AT_ONCE: usize = 25; // trip ids in one NIGHT_TRIPS, to stay within a packet
+
+fn night_messages(date: i64, keys: &[String]) -> Vec<Data> {
+    keys.chunks(NIGHT_TRIPS_AT_ONCE)
+        .map(|chunk| {
+            let trips: Vec<Data> = chunk.iter().map(|key| Data::new().with("tripKey", key.clone())).collect();
+            Data::new().with("tripDay", date).with("trips", trips)
+        })
+        .collect()
+}
 
 impl Traffic {
     // -- day plans -----------------------------------------------------------------------
@@ -46,12 +56,20 @@ impl Traffic {
     fn load_day(&mut self, day: i64) {
         let date = self.clock.date_of_day(day);
         let all = self.data.trips_for(date);
-        let courses = self.data.course_numbers(&all);
-        let trips: Vec<Arc<Timetable>> = all
-            .into_iter()
-            .filter(|t| t.runs_at_density(self.density) && !t.real.is_empty())
-            .collect();
-        let chains = self.data.circulations(&trips);
+        let mut courses = self.data.course_numbers(&all);
+        // the trips of the night the config adds (their course numbers count on their own)
+        let night = self.data.night_trips(date);
+        courses.extend(self.data.course_numbers(&night));
+        let density = self.density;
+        let runs = |t: &Arc<Timetable>| t.runs_at_density(density) && !t.real.is_empty();
+        let night: Vec<Arc<Timetable>> = night.into_iter().filter(runs).collect();
+        self.tell_night(date, &night);
+        let has_night = !night.is_empty();
+        let trips: Vec<Arc<Timetable>> = all.into_iter().filter(runs).chain(night).collect();
+        let mut chains = self.data.circulations(&trips);
+        if has_night {
+            chains.retain(|c| !in_the_way(c));
+        }
         let places: HashMap<i64, i64> = trips.iter().zip(0..).map(|(t, i)| (t.id, i)).collect();
         self.list_length = self.list_length.max(trips.len() as i64);
         let now = self.clock.minutes;
@@ -95,6 +113,26 @@ impl Traffic {
             added,
             joined
         ));
+    }
+
+    /// Each game has to register the night trips itself: it gets their ids.
+    fn tell_night(&mut self, date: i64, night: &[Arc<Timetable>]) {
+        if night.is_empty() {
+            return;
+        }
+        let today = self.clock.date_of_day(self.clock.day_index());
+        self.night.retain(|(day, _)| *day >= today - 1);
+        let keys: Vec<String> = night.iter().map(|t| t.game_key()).collect();
+        self.log.push(format!("[Traffic] {}: {} night trips of the coming Saturday", crate::dates::iso(date), keys.len()));
+        for data in night_messages(date, &keys) {
+            self.emit(msg::NIGHT_TRIPS, data);
+        }
+        self.night.push((date, keys));
+    }
+
+    /// NIGHT_TRIPS of all days loaded, for a client that joins.
+    pub fn night_trip_messages(&self) -> Vec<Data> {
+        self.night.iter().flat_map(|(date, keys)| night_messages(*date, keys)).collect()
     }
 
     /// A train of the day before goes on with these trips after midnight.

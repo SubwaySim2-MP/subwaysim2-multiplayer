@@ -29,8 +29,9 @@ use std::sync::Arc;
 use chrono::{Datelike, Local, Timelike};
 use clap::Parser;
 
+use mp_proto::version;
 use mp_server::config::FileConfig;
-use mp_server::gamedata::GameData;
+use mp_server::gamedata::{GameData, NightService};
 use mp_server::mapcheck::MapCheck;
 use mp_server::mapdata::MapData;
 use mp_server::proxy::TrustedProxies;
@@ -192,6 +193,28 @@ fn load_game_data(map_name: &str, args: &Args, map: Option<&MapData>) -> Result<
     Ok(Some(data))
 }
 
+/// The lines `night_service` adds trips of, for the log. Tried on the Monday after the start.
+fn describe_night(game: &GameData, day: i64) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !game.night_service.is_on() {
+        return lines;
+    }
+    let monday = day + (2 - dates::lua_wday(day)).rem_euclid(7);
+    let mut running: Vec<String> = game.night_trips(monday).iter().filter(|t| !t.is_service_run).map(|t| t.line.clone()).collect();
+    running.sort();
+    running.dedup();
+    if let NightService::Lines(wanted) = &game.night_service {
+        for line in wanted.iter().filter(|w| !running.iter().any(|l| l.eq_ignore_ascii_case(w))) {
+            lines.push(format!("  config: night_service: no night trips for line {line} (not on this map, or not on Saturday nights)"));
+        }
+    }
+    lines.push(match running.is_empty() {
+        true => "Night service before weekdays: no line of this map has trips for it".to_string(),
+        false => format!("Night service before weekdays: {} (players need mod {} or newer)", running.join(", "), version::NIGHT_MOD_VERSION),
+    });
+    lines
+}
+
 fn start_time(args: &Args) -> Result<(i64, f64), String> {
     let now = Local::now();
     let day = if args.date.is_empty() {
@@ -270,6 +293,10 @@ async fn main_async(args: Args) -> Result<(), String> {
         (Some(map), Some(mut game)) if !args.no_traffic => {
             let (day, minute) = start_time(&args)?;
             let off_map = game.mark_off_map(&map);
+            game.night_service = file.night_service.clone();
+            for line in describe_night(&game, day) {
+                log(line);
+            }
             let world = World::new(
                 Arc::new(map),
                 Arc::new(game),

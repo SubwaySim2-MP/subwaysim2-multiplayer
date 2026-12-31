@@ -127,6 +127,9 @@ local function defineScenarioClass()
 		if self._mpClockTimer <= 0 then
 			self._mpClockTimer = CLOCK_CHECK_INTERVAL;
 			MP_GameMode.applyWorld(self, false);
+			if MP_Night ~= nil then
+				MP_Night:update();		-- the server's extra trips before weekdays
+			end;
 		end;
 	end;
 

@@ -50,6 +50,7 @@ MP_Msg = {
 	TRAIN_PLATFORM	= 38,	-- server -> clients: a train uses another platform at a stop ahead than its timetable has
 	TRAIN_DELAY		= 39,	-- server -> clients: how late a train departs from the stops ahead, for the departure boards
 	RUNS_CANCELLED	= 46,	-- server -> clients: runs no train will make, for the departure boards
+	NIGHT_TRIPS		= 48,	-- server -> clients: Saturday's trips a weekday runs at night too (MP_Night)
 	PLAYER_PLACES	= 47,	-- server -> clients, every 2 s: where all players are, for the track plan
 	TAKEOVER_REQUEST = 50,	-- client -> server: I want to drive this train
 	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
@@ -112,6 +113,7 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.TRAIN_DELAY]		= { {"trainId", "u16"}, {"delays", "list", { {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"}, {"late", "u16"}, {"growing", "u8"} } } },
 	-- no train runs these trips from stopIndex on; adds to what was sent before
 	[MP_Msg.RUNS_CANCELLED]	= { {"runs", "list", { {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"} } } },
+	[MP_Msg.NIGHT_TRIPS]	= { {"tripDay", "u32"}, {"trips", "list", { {"tripKey", "str"} } } },
 	[MP_Msg.TAKEOVER_REQUEST]	= { {"trainId", "u16"} },
 	[MP_Msg.TAKEOVER_REPLY]	= { {"trainId", "u16"}, {"ok", "u8"}, {"reason", "str"} },
 	[MP_Msg.HANDBACK]		= { {"trainId", "u16"} },

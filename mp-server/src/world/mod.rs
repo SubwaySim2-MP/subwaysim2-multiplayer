@@ -334,6 +334,8 @@ impl World {
     pub fn welcome(&self) -> Vec<Out> {
         let mut out = vec![Out::unreliable(msg::WORLD_CLOCK, self.clock_message())];
         out.extend(self.traffic.cancelled_messages(0).into_iter().map(|d| Out::reliable(msg::RUNS_CANCELLED, d)));
+        // before the trains: they run these trips
+        out.extend(self.traffic.night_trip_messages().into_iter().map(|d| Out::reliable(msg::NIGHT_TRIPS, d)));
         for train in self.traffic.trains.values() {
             out.push(Out::reliable(msg::TRAIN_SPAWN, self.traffic.spawn_message(train)));
             // it stands at its stop, also without doors (parked); closing: it is about to leave

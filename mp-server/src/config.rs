@@ -18,6 +18,7 @@
 //! strikes = 3                  # held up trains until a player has to wait for the next one, 0: never
 //! strike_pause = 10            # min they wait
 //! keep_apart = true            # players' trains can't be driven into others
+//! night_service = ["U1", "U2"] # these lines also run at night before weekdays, true: all
 //!
 //! # Repaints: for a composition a timetable asks for, the compositions spawned instead,
 //! # with weights (a repaint mod's trainComposition, see the game's sample repaint mods).
@@ -38,7 +39,7 @@ use serde::Deserialize;
 
 use mp_proto::version;
 
-use crate::gamedata::GameData;
+use crate::gamedata::{GameData, NightService};
 use crate::moderation::Rules;
 use crate::proxy::TrustedProxies;
 use crate::world::fmt_g;
@@ -83,6 +84,8 @@ pub struct FileConfig {
     pub strike_pause: Option<u32>,
     /// players' trains can't be driven into others, or back more than 50 m (default: yes)
     pub keep_apart: Option<bool>,
+    /// lines that run Saturday's night trips before weekdays too, or true for all (default: no)
+    pub night_service: NightService,
     /// composition -> repaint composition -> weight
     pub repaints: BTreeMap<String, BTreeMap<String, f64>>,
 }
@@ -117,7 +120,7 @@ impl FileConfig {
 
     /// The oldest mod that may join: `min_mod_version`, but never older than the server needs.
     pub fn min_mod_version(&self) -> Result<String, String> {
-        let built_in = version::MIN_MOD_VERSION;
+        let built_in = if self.night_service.is_on() { version::NIGHT_MOD_VERSION } else { version::MIN_MOD_VERSION };
         match self.min_mod_version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             None => Ok(built_in.into()),
             Some(v) if !version::is_version(v) => Err(format!("min_mod_version \"{v}\" is no version like \"0.9.1\"")),
@@ -312,6 +315,7 @@ web_map = true
         assert_eq!(min("min_mod_version = \"0.1\"").as_deref(), Ok(version::MIN_MOD_VERSION), "not below the server's own");
         assert_eq!(min("min_mod_version = \"99.1\"").as_deref(), Ok("99.1"));
         assert!(min("min_mod_version = \"newest\"").is_err());
+        assert_eq!(min("night_service = [\"U1\"]").as_deref(), Ok(version::NIGHT_MOD_VERSION), "older mods don't know night trips");
         assert!(c.trusted_proxies().unwrap().is_empty(), "nobody, unless the config names them");
         let proxies = |text: &str| FileConfig::parse(text).unwrap().trusted_proxies();
         assert_eq!(proxies("trusted_proxies = [\"127.0.0.1\", \"fd00::/8\"]").unwrap().to_string(), "127.0.0.1, fd00::/8");

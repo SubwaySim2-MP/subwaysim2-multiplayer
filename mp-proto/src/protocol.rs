@@ -49,6 +49,7 @@ pub mod msg {
     pub const TRAIN_USE: u8 = 45;
     pub const RUNS_CANCELLED: u8 = 46;
     pub const PLAYER_PLACES: u8 = 47;
+    pub const NIGHT_TRIPS: u8 = 48;
     pub const TAKEOVER_REQUEST: u8 = 50;
     pub const TAKEOVER_REPLY: u8 = 51;
     pub const HANDBACK: u8 = 52;
@@ -95,6 +96,7 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::TRAIN_USE, "TRAIN_USE"),
     (msg::RUNS_CANCELLED, "RUNS_CANCELLED"),
     (msg::PLAYER_PLACES, "PLAYER_PLACES"),
+    (msg::NIGHT_TRIPS, "NIGHT_TRIPS"),
     (msg::TAKEOVER_REQUEST, "TAKEOVER_REQUEST"),
     (msg::TAKEOVER_REPLY, "TAKEOVER_REPLY"),
     (msg::HANDBACK, "HANDBACK"),
@@ -211,6 +213,7 @@ const LATE: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), 
 
 /// v28: no train runs this trip from this stop on
 const RUN: &[Field] = &[("tripKey", Str), ("tripDay", U32), ("stopIndex", U8)];
+const TRIP: &[Field] = &[("tripKey", Str)];
 
 /// The schema of a message type, None for unknown types (and the RELIABLE wrapper).
 pub fn schema(t: u8) -> Option<&'static [Field]> {
@@ -298,6 +301,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::TRAIN_PLATFORM => &[("trainId", U16), ("tripKey", Str), ("tripDay", U32), ("stopIndex", U8), ("platform", Str)],
         msg::TRAIN_DELAY => &[("trainId", U16), ("delays", List(LATE))],
         msg::RUNS_CANCELLED => &[("runs", List(RUN))],
+        // Saturday's trips the day runs at night too (mp-server: gamedata/night.rs)
+        msg::NIGHT_TRIPS => &[("tripDay", U32), ("trips", List(TRIP))],
         msg::TAKEOVER_REQUEST => &[("trainId", U16)],
         msg::TAKEOVER_REPLY => &[("trainId", U16), ("ok", U8), ("reason", Str)],
         msg::HANDBACK => &[("trainId", U16)],
