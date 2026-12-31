@@ -1,6 +1,6 @@
 //! The players' messages: joining, leaving, chat, taking over trains; the player list.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mp_proto::auth::key_tag;
 use mp_proto::{msg, version, Data, Val, PROTOCOL_VERSION};
@@ -8,6 +8,18 @@ use mp_proto::{msg, version, Data, Val, PROTOCOL_VERSION};
 use super::{bucket, log, now_ms, sanitize, Channel, Peer, PeerAddr, Server, LIMIT_CHANGES, LIMIT_CHAT, LIMIT_TAKEOVERS, LIMIT_USES, MAX_CHAT_LENGTH, MAX_NAME_LENGTH};
 use crate::mapcheck::Verdict;
 use crate::moderation::{address_key, describe_duration, is_local};
+
+/// The next player id from `next` on that nobody has. (0 is the server.)
+pub(super) fn free_id(next: u16, used: impl Fn(u16) -> bool) -> u16 {
+    let mut id = next.max(1);
+    for _ in 0..u16::MAX {
+        if !used(id) {
+            break;
+        }
+        id = id.wrapping_add(1).max(1);
+    }
+    id
+}
 
 impl Server {
     pub(super) fn on_message(&mut self, addr: PeerAddr, t: u8, data: Data) {
@@ -151,14 +163,15 @@ impl Server {
         if !map.is_empty() && !self.cfg.map_name.is_empty() && map != self.cfg.map_name {
             log(format!("Join from {} with map '{map}', server map is '{}'", self.describe(addr), self.cfg.map_name));
         }
-        let id = self.next_player_id;
-        self.next_player_id = self.next_player_id.wrapping_add(1).max(1);
+        let id = free_id(self.next_player_id, |id| self.peers.values().any(|p| p.id == id));
+        self.next_player_id = id.wrapping_add(1).max(1);
         let peer = Peer {
             addr,
             id,
             name: sanitize(data.str("playerName"), MAX_NAME_LENGTH),
             nonce,
             last_recv: Instant::now(),
+            heard: Duration::ZERO,
             rtt: 0,
             loading: false,
             active: Instant::now(),

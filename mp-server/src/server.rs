@@ -80,6 +80,13 @@ pub const MAX_CHAT_LENGTH: usize = 200;
 const STEP: Duration = Duration::from_millis(50);
 /// waiting messages with which a connection is given up
 const WS_LOST: usize = 20_000;
+/// A player whose oldest message is still not acknowledged after so many seconds in which they
+/// were heard of, or with so many waiting, doesn't get what they are sent. Silence doesn't
+/// count: a game that loads the map stands still, and acknowledges everything afterwards.
+const UNCONFIRMED: Duration = Duration::from_secs(30);
+const UNCONFIRMED_MESSAGES: usize = 20_000;
+/// longest pause between two datagrams that counts as being heard of (a game pings every second)
+const HEARD_GAP: Duration = Duration::from_secs(2);
 /// Limits as (per second, at once). A driving player sends about 40 datagrams a second, and
 /// acknowledges some hundred messages at once after joining: a connection beyond this is closed.
 const LIMIT_DATAGRAMS: (f64, f64) = (500.0, 5000.0);
@@ -151,6 +158,8 @@ struct Pending {
     data: Data,
     sent: Instant,
     tries: u32,
+    /// the player's `heard` when it was sent first
+    heard: Duration,
 }
 
 #[derive(Default)]
@@ -161,12 +170,21 @@ struct Channel {
     held: HashMap<u16, (u8, Data)>,
 }
 
+impl Channel {
+    /// Too much, or for too long, without an ACK? `heard`: the player's.
+    fn is_unconfirmed(&self, heard: Duration) -> bool {
+        self.pending.len() > UNCONFIRMED_MESSAGES || self.pending.values().any(|m| heard.saturating_sub(m.heard) > UNCONFIRMED)
+    }
+}
+
 struct Peer {
     addr: PeerAddr,
     id: u16,
     name: String,
     nonce: i64,
     last_recv: Instant,
+    /// how long they were heard of altogether, without the silences
+    heard: Duration,
     rtt: i64,
     loading: bool,
     /// when the player last did something (their game says so, see MP_Activity.lua)
@@ -322,6 +340,11 @@ impl Server {
             self.remove_peer(addr, "timed out", false);
         }
         self.check_afk(now);
+        let deaf: Vec<PeerAddr> =
+            self.peers.values().filter(|p| self.channels.get(&p.addr).is_some_and(|ch| ch.is_unconfirmed(p.heard))).map(|p| p.addr).collect();
+        for addr in deaf {
+            self.kick(addr, "Your game doesn't confirm what the server sends. You can join again", false);
+        }
         let mut resend: Vec<(PeerAddr, Vec<u8>)> = Vec::new();
         for (addr, ch) in self.channels.iter_mut() {
             let peer = self.peers.get(addr);

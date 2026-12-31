@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{log, Event, PeerAddr, Pending, Server, RELIABLE_WINDOW, RESEND_INTERVAL, RESEND_MAX, RESEND_MIN, SILENT_AFTER, WS_BACKLOG};
+use super::{log, Event, PeerAddr, Pending, Server, HEARD_GAP, RELIABLE_WINDOW, RESEND_INTERVAL, RESEND_MAX, RESEND_MIN, SILENT_AFTER, WS_BACKLOG};
 use crate::world::Out;
 
 /// Seconds until a reliable message is sent again after `tries` resends, for a ping in ms
@@ -83,13 +83,16 @@ impl Server {
     }
 
     pub(super) fn send_reliable(&mut self, addr: PeerAddr, t: u8, data: Data) {
+        let heard = self.peers.get(&addr).map_or(Duration::ZERO, |p| p.heard);
         let channel = self.channels.entry(addr).or_default();
         let seq = channel.next_send;
-        channel.next_send = seq.wrapping_add(1);
-        let encoded = encode(t, &data, Some(seq));
-        channel.pending.insert(seq, Pending { t, data, sent: Instant::now(), tries: 0 });
-        match encoded {
-            Ok(d) => self.send_raw(addr, &d),
+        match encode(t, &data, Some(seq)) {
+            Ok(d) => {
+                channel.next_send = seq.wrapping_add(1);
+                channel.pending.insert(seq, Pending { t, data, sent: Instant::now(), tries: 0, heard });
+                self.send_raw(addr, &d);
+            }
+            // takes no number: the player would wait for it, and get nothing after it
             Err(e) => log(format!("Cannot encode {}: {e}", mp_proto::name(t))),
         }
     }
@@ -229,7 +232,9 @@ impl Server {
         self.stats.received += 1;
         self.meter.received(datagram);
         if let Some(peer) = self.peers.get_mut(&addr) {
-            peer.last_recv = Instant::now();
+            let now = Instant::now();
+            peer.heard += now.saturating_duration_since(peer.last_recv).min(HEARD_GAP);
+            peer.last_recv = now;
         }
         if let Some(seq) = seq {
             self.on_reliable(addr, seq, t, data);
@@ -279,6 +284,8 @@ pub(super) async fn recv_udp(udp: Arc<UdpSocket>, tx: UnboundedSender<Event>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::messages::free_id;
+    use super::super::{Channel, UNCONFIRMED_MESSAGES};
     use super::*;
 
     #[test]
@@ -290,6 +297,29 @@ mod tests {
         assert!((resend_after(100, 1) - 0.5).abs() < 1e-9 && resend_after(100, 2) == RESEND_MAX, "ever more rarely");
         assert_eq!(resend_after(5, 200), RESEND_MAX);
         assert_eq!(resend_after(60_000, 0), RESEND_MAX);
+    }
+
+    #[test]
+    fn who_confirms_nothing_is_given_up() {
+        let message = |heard: u64| Pending { t: msg::CHAT, data: Data::new(), sent: Instant::now(), tries: 0, heard: Duration::from_secs(heard) };
+        let s = Duration::from_secs;
+        let mut ch = Channel::default();
+        assert!(!ch.is_unconfirmed(s(1000)), "nothing waits");
+        ch.pending.insert(65535, message(100));
+        ch.pending.insert(0, message(125));
+        assert!(!ch.is_unconfirmed(s(130)) && ch.is_unconfirmed(s(131)));
+        ch.pending.remove(&65535);
+        assert!(!ch.is_unconfirmed(s(131)), "the oldest one has arrived");
+        ch.pending.extend((1..=UNCONFIRMED_MESSAGES as u16).map(|n| (n, message(125))));
+        assert!(ch.is_unconfirmed(s(125)), "too many");
+    }
+
+    #[test]
+    fn ids_in_use_are_left_out() {
+        let used = |id: u16| matches!(id, 1 | 2 | 65535);
+        assert_eq!(free_id(7, used), 7);
+        assert_eq!(free_id(65535, used), 3, "from the start again, 0 is the server");
+        assert_eq!(free_id(0, used), 3);
     }
 
     #[test]
