@@ -93,7 +93,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="mp_proxy_")
     cfg = os.path.join(tmp, "mp-server.toml")
     with open(cfg, "w", encoding="utf-8") as f:
-        f.write('name = "Proxy test"\nmap = "Berlin"\nweb_map = true\ntrusted_proxies = ["192.0.2.1"]\n')
+        f.write('name = "Proxy test"\nmap = "Berlin"\ncheck_map = false\nweb_map = true\ntrusted_proxies = ["192.0.2.1"]\n')
     args = [H.binary("mp-server"), "--config", cfg, "--port", str(udp), "--ws-port", str(ws), "--data-dir", H.DATA_DIR,
             "--date", "2026-12-16", "--time", "07:00"]
     out = subprocess.run([*args, "--trusted-proxies", "caddy"], capture_output=True, text=True, timeout=60)

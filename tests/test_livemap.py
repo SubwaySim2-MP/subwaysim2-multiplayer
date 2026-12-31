@@ -88,7 +88,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="mp_livemap_")
     cfg = os.path.join(tmp, "mp-server.toml")
     with open(cfg, "w", encoding="utf-8") as f:
-        f.write(f'name = "Map test"\nmap = "Berlin"\npassword = "{PASSWORD}"\nweb_map = true\n')
+        f.write(f'name = "Map test"\nmap = "Berlin"\npassword = "{PASSWORD}"\nweb_map = true\ncheck_map = false\n')
     server = H.Proc("server", [H.binary("mp-server"), "--config", cfg, "--port", str(UDP),
                              "--data-dir", H.DATA_DIR, "--date", "2026-12-16", "--time", "07:00", "--timescale", "20"])
     try:

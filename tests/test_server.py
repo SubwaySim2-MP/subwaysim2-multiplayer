@@ -144,7 +144,7 @@ def password_checks():
     tmp = tempfile.mkdtemp(prefix="mp_pw_")
     cfg = os.path.join(tmp, "mp-server.toml")
     with open(cfg, "w", encoding="utf-8") as f:
-        f.write('name = "Locked test"\nmap = "Berlin"\npassword = "Gleis 3 ¾"\nmax_players = 3\nmin_mod_version = "99.1"\n'
+        f.write('name = "Locked test"\nmap = "Berlin"\ncheck_map = false\npassword = "Gleis 3 ¾"\nmax_players = 3\nmin_mod_version = "99.1"\n'
                 'afk_kick = 45\nidle_take_back = 0\nstrikes = 2\nstrike_pause = 5\nkeep_apart = false\n')
         for c in used:
             f.write(f'\n[repaints."{c}"]\n"Repaint_{c}" = 1\n')
