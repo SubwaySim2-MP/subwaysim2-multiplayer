@@ -292,6 +292,8 @@ pub struct Train {
     pub(super) on_sight_now: bool,
     /// minute since which only the signal keeps it at its stop
     pub(super) signal_wait: Option<f64>,
+    /// minute since which it stands with no other train in its way (`is_stuck`)
+    pub(super) first_since: Option<f64>,
     /// minute until which it is known to have no way on (`no_way_on`)
     pub(super) no_way_until: f64,
     pub signal_routes: Vec<RouteEntry>,

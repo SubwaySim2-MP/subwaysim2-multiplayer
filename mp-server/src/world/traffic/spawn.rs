@@ -232,6 +232,7 @@ impl Traffic {
             route_wait: None,
             on_sight_now: false,
             signal_wait: None,
+            first_since: None,
             no_way_until: 0.0,
             signal_routes: vec![],
             held: vec![],

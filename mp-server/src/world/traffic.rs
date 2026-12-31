@@ -94,6 +94,7 @@ const DEPARTURE_SIGNAL_RANGE: f64 = 250.0; // m ahead of the stop a signal must 
 pub const SIGNAL_MARGIN: f64 = 8.5; // stop this far before the end of authority at a signal (TrainAIController._driveRaw)
 pub const PLAYER_STOP_TOLERANCE: f64 = 30.0; // m short of the stop point a player's train still belongs to the stop
 const STUCK_LIMIT: f64 = 20.0 * 60.0; // s without moving while it should: removed (see waits_for_timetable)
+const JAM_LIMIT: f64 = 10.0 * 60.0; // s of that with no other train in its way: removed, so that those behind it get on (is_stuck)
 const REPLAN_ETA: f64 = 0.1; // min: only this close to the end of the routes set (updateAlternativePlatform)
 const WAIT_NEAR: f64 = 80.0; // m: waiting counts this close to the end of authority (RouteSection._updateWaitTimer)
 const WAIT_SPEED: f64 = 3.333333333333333; // m/s: and this slow
@@ -311,7 +312,7 @@ impl Traffic {
                 }
                 if self.no_way_on(train, now) {
                     let since = *train.signal_wait.get_or_insert(now);
-                    if (now - since) * 60.0 > STUCK_LIMIT {
+                    if self.is_stuck(train, since, now) {
                         self.remove(train, RemoveReason::Stuck);
                     }
                     return;
@@ -388,8 +389,11 @@ impl Traffic {
             match train.stopped_since {
                 None => train.stopped_since = Some(now),
                 Some(_) if self.waits_for_timetable(train, now) => train.stopped_since = Some(now),
-                Some(since) if (now - since) * 60.0 > STUCK_LIMIT => self.remove(train, RemoveReason::Stuck),
-                _ => {}
+                Some(since) => {
+                    if self.is_stuck(train, since, now) {
+                        self.remove(train, RemoveReason::Stuck);
+                    }
+                }
             }
         } else {
             train.stopped_since = None;

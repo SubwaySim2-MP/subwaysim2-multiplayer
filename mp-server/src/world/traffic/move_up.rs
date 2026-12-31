@@ -2,7 +2,7 @@
 //! leave them.
 
 use super::train::Train;
-use super::{RemoveReason, Traffic, END_TO_BOGIE, PAST_EXIT, PLAYER_STOP_TOLERANCE, STUCK_LIMIT};
+use super::{RemoveReason, Traffic, END_TO_BOGIE, PAST_EXIT, PLAYER_STOP_TOLERANCE};
 use crate::mapdata::SegId;
 use crate::world::routing::Piece;
 use crate::world::selfblock::Occupancy;
@@ -126,7 +126,7 @@ impl Traffic {
             // another train stands there: as soon as it is gone
             train.waiting_for = Some(PAST_EXIT);
             let since = *train.signal_wait.get_or_insert(now);
-            if (now - since) * 60.0 > STUCK_LIMIT {
+            if self.is_stuck(train, since, now) {
                 self.remove(train, RemoveReason::Stuck);
             }
             return true;

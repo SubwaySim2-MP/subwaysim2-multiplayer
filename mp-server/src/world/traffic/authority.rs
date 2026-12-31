@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::train::{State, Train};
-use super::{Traffic, END_TO_BOGIE, PAST_EXIT, SIGNAL_MARGIN};
+use super::{JAM_LIMIT, STUCK_LIMIT, Traffic, END_TO_BOGIE, PAST_EXIT, SIGNAL_MARGIN};
 use crate::mapdata::SegId;
 use crate::world::crossings::Lock;
 use crate::world::routing::Piece;
@@ -261,6 +261,43 @@ impl Traffic {
         true
     }
 
+    /// Has a train that should move stood too long (since minute `since`)? The first one of a jam
+    /// sooner than those behind it, which get on once it is gone. The time counts from when it
+    /// is the first: else one after the other would go.
+    pub(super) fn is_stuck(&self, train: &mut Train, since: f64, now: f64) -> bool {
+        if (now - since) * 60.0 > STUCK_LIMIT {
+            return true;
+        }
+        if !self.leads_jam(train) {
+            train.first_since = None;
+            return false;
+        }
+        let first = *train.first_since.get_or_insert(now);
+        (now - first.max(since)) * 60.0 > JAM_LIMIT
+    }
+
+    /// Is no other train in the way of this one? Of trains that block each other in a circle one
+    /// leads: the others get on once it is gone.
+    fn leads_jam(&self, train: &Train) -> bool {
+        let mut seen = Vec::new();
+        let mut next = train.blocked_by;
+        while let Some(id) = next {
+            if id == train.id {
+                return seen.iter().all(|&other| train.id < other);
+            }
+            if seen.contains(&id) {
+                return false; // the circle is further ahead
+            }
+            seen.push(id);
+            next = match self.trains.get(&id) {
+                Some(o) if o.blocked_by.is_some() => o.blocked_by,
+                Some(_) => return false,
+                None => return seen.len() == 1, // gone since
+            };
+        }
+        true
+    }
+
     /// Is a train only held up by one that waits for its departure time, or by trains that
     /// wait behind such a one? The game lets it wait as long as that takes. Not behind a
     /// parked train: that one may stand there until the morning.
@@ -353,6 +390,55 @@ mod tests {
             }
         }
         assert!(freed > 0, "no train left a part inside a segment");
+    }
+
+    /// The first train of a jam goes after JAM_LIMIT, and the next one gets as long once it is the
+    /// first: they don't all go at once. Behind others it is STUCK_LIMIT.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn the_first_train_of_a_jam_goes_first() {
+        let Some(mut tr) = city("Berlin", 7.0 * 60.0) else {
+            println!("SKIP: no Berlin data");
+            return;
+        };
+        for _ in 0..240 {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        }
+        let ids: Vec<u16> = tr.trains.keys().copied().take(3).collect();
+        let block = |tr: &mut Traffic, by: [Option<u16>; 3]| {
+            for (id, by) in ids.iter().zip(by) {
+                let t = tr.trains.get_mut(id).unwrap();
+                (t.blocked_by, t.first_since) = (by, None);
+            }
+        };
+        // the minute each of them is removed, all standing since minute 0
+        let run = |tr: &mut Traffic, last: i32| {
+            let mut gone = [None; 3];
+            for now in 0..=last {
+                for i in 0..3 {
+                    let Some(mut t) = tr.trains.remove(&ids[i]) else { continue };
+                    if tr.is_stuck(&mut t, 0.0, now as f64) {
+                        gone[i] = Some(now);
+                    }
+                    if gone[i].is_none() {
+                        tr.trains.insert(ids[i], t);
+                    }
+                }
+            }
+            gone
+        };
+        block(&mut tr, [None, Some(ids[0]), Some(ids[1])]);
+        assert_eq!(run(&mut tr, 19), [Some(11), None, None], "those behind it have until minute 21");
+        assert_eq!(run(&mut tr, 21), [None, Some(21), Some(21)]);
+        // in a circle one goes, and the others are free
+        let Some(mut tr) = city("Berlin", 7.0 * 60.0) else { return };
+        for _ in 0..240 {
+            tr.clock.advance(0.5);
+            tr.update(0.5);
+        }
+        block(&mut tr, [Some(ids[2]), Some(ids[0]), Some(ids[1])]);
+        assert_eq!(run(&mut tr, 19).iter().flatten().collect::<Vec<_>>(), [&11], "one of them");
     }
 
     /// Trains behind one that waits for its departure time are not stuck.

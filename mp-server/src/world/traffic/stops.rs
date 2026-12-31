@@ -4,7 +4,7 @@ use rand::Rng;
 
 use super::planning::NextStop;
 use super::train::{Doors, Exit, Leg, State, StopKey, Train};
-use super::{RemoveReason, Traffic, DEPARTURE_SIGNAL_RANGE, INDEPENDENT, REPLAN_ETA, STUCK_LIMIT, TURN_ACTIVATE, TURN_DEACTIVATE, WALK_SPEED};
+use super::{RemoveReason, Traffic, DEPARTURE_SIGNAL_RANGE, INDEPENDENT, REPLAN_ETA, TURN_ACTIVATE, TURN_DEACTIVATE, WALK_SPEED};
 use crate::gamedata::Stop;
 use crate::world::routing::Pos;
 use crate::world::selfblock::Occupancy;
@@ -266,7 +266,7 @@ impl Traffic {
         self.replan_at_stop(train, now, occupancy);
         if now < train.depart_at || self.waits_for_timetable(train, now) {
             train.signal_wait = Some(now);
-        } else if (now - since) * 60.0 > STUCK_LIMIT {
+        } else if self.is_stuck(train, since, now) {
             self.remove(train, RemoveReason::Stuck);
             return true;
         }
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(passed, ["LU", "DE"]);
         assert!((47_000.0..50_000.0).contains(&metres), "{metres}");
         let stayed = (gone_at.expect("removed") - arrived_at) * 60.0;
-        assert!((stayed - STUCK_LIMIT).abs() < 30.0, "{stayed}");
+        assert!((stayed - super::super::JAM_LIMIT).abs() < 30.0, "{stayed}");
         assert_eq!((tr.stats.unroutable, tr.stats.removed_stuck), (0, 1));
     }
 
