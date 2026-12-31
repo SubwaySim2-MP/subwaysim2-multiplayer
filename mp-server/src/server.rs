@@ -211,7 +211,7 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
     /// players with an older mod are turned down
     pub min_mod_version: String,
-    /// for a mod's map: what the players' map must be like
+    /// what the players' map must be like
     pub map_check: Option<MapCheck>,
 }
 

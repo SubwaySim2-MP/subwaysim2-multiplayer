@@ -274,14 +274,18 @@ async fn main_async(args: Args) -> Result<(), String> {
     }
 
     let map_check = match (&map, &game) {
-        (Some(map), Some(game)) => MapCheck::new(&map_name, map, game, file.check_map_mod.unwrap_or(true)),
+        (Some(map), Some(game)) => Some(MapCheck::new(&map_name, map, game, file.check_map.unwrap_or(true))),
         _ => None,
     };
     if let Some(c) = &map_check {
         log(format!(
-            "Map mod {}: {} (timetables {}, track {}, {:.1} m, signals {})",
-            c.mod_name,
-            if c.enforce { "players need the same version" } else { "other versions may join (check_map_mod = false)" },
+            "{}: {} (timetables {}, track {}, {:.1} m, signals {})",
+            match (&c.mod_name, &c.game_version) {
+                (Some(name), _) => format!("Map mod {name}"),
+                (None, Some(build)) => format!("Map {map_name}, exported with game {build}"),
+                (None, None) => format!("Map {map_name}, exported with an unknown game version"),
+            },
+            if c.enforce { "players need the same version" } else { "other versions may join (check_map = false)" },
             c.timetables,
             c.segments,
             c.track_length,

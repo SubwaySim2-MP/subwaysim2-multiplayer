@@ -48,7 +48,7 @@ impl Server {
             "maxPlayers": self.cfg.max_players,
             "playerNames": players.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             "password": self.cfg.password.is_some(),
-            "mapMod": self.cfg.map_check.as_ref().map(|c| c.mod_name.as_str()),
+            "mapMod": self.cfg.map_check.as_ref().and_then(|c| c.mod_name.as_deref()),
         });
         if let Some(w) = &self.world {
             let t = &w.traffic;

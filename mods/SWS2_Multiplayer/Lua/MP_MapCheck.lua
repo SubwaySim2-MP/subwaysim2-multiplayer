@@ -3,11 +3,11 @@
 -- SubwaySim 2 Multiplayer
 -- Module MP_MapCheck.lua
 --
--- Is the map mod of this game the one the server's data was exported from?
+-- Is the map of this game the one the server's data was exported from?
 --
 -- The server names trips by timetable, and places by track segment and signal. With
--- another version of a mod's map the trains would run on the wrong tracks or not at all.
--- The version in a mod's mod.lua says little (authors rarely change it, and loose files
+-- another version of the map the trains would run on the wrong tracks or not at all: of a
+-- mod's map, or of the game's own in an older game or another beta branch. The version in a mod's mod.lua says little (authors rarely change it, and loose files
 -- replace the pak's), so the contents are compared: the game makes a fingerprint of its
 -- own map, the server (mp-server/src/mapcheck.rs) the same one from its export.
 --
@@ -15,9 +15,13 @@
 --               before the map loads. "" when the map is not installed, "?" when the
 --               fingerprint could not be made.
 --   track       once the map has loaded, sent with MAP_CHECK: the segments, how they are
---               joined and their total length; and the signals (the server only logs those).
+--               joined and their total length; and the signals.
 --
--- Only for maps of mods ("mods.<mod>.<map>"): the game's own maps are the same for everybody.
+-- For the game's own maps the build of the game follows ("7776:<hash> df3001"). It decides
+-- nothing by itself, as most builds and branches have the same maps; the server names it to
+-- the player, and tells by it what a DLC or the date changes from what an update did. Of
+-- their signals only the main signals count ("main 480:<hash> df3001"): others come and go
+-- with the DLC of the U4 and Hamburg's construction sites.
 --
 -- A fingerprint is "<count>:<hash>". Every record (a timetable, a segment, a signal) is
 -- hashed by itself and the results are added up, so the order does not matter: pairs()
@@ -61,6 +65,12 @@ end;
 
 local function isModMap(mapName)
 	return type(mapName) == "string" and mapName:sub(1, 5) == "mods.";
+end;
+
+--- "df3001-Steam" -> " df3001", to follow a fingerprint; "" if the game doesn't say
+local function build()
+	local name = tostring(g_buildVersion or ""):match("^%w+");
+	return name ~= nil and " " .. name or "";
 end;
 
 --- thousandths, so that both sides hash whole numbers
@@ -168,14 +178,16 @@ function MP_MapCheck.segmentsOf(railway)
 	return sum:text(), total;
 end;
 
---- The static signals and the segment each one stands on.
-function MP_MapCheck.signalsOf(controlCenter)
+--- The static signals and the segment each one stands on; mainOnly: main signals.
+function MP_MapCheck.signalsOf(controlCenter, mainOnly)
 	local sum = Sum.new();
 	for id, signal in pairs(controlCenter:getStaticSignals() or {}) do
-		local t1, t2 = hashText(tostring(id));
-		local h1, h2 = add(SEED, SEED, t1, t2);
-		h1, h2 = add(h1, h2, signal.segmentId or -1);
-		sum:record(h1, h2);
+		if not mainOnly or signal.getIsAutoBlockEnabled ~= nil then		-- as MapData knows them (mapdata.rs)
+			local t1, t2 = hashText(tostring(id));
+			local h1, h2 = add(SEED, SEED, t1, t2);
+			h1, h2 = add(h1, h2, signal.segmentId or -1);
+			sum:record(h1, h2);
+		end;
 	end;
 	return sum:text();
 end;
@@ -183,9 +195,9 @@ end;
 ---------------------------------------------------------------------------------------
 -- the two checks
 
---- The fingerprint for JOIN_REQUEST: "" when the map isn't installed (or needs no check).
+--- The fingerprint for JOIN_REQUEST: "" when the map isn't installed (or the server names none).
 function MP_MapCheck.forJoin(mapName)
-	if not isModMap(mapName) then
+	if type(mapName) ~= "string" or mapName == "" then
 		return "";
 	end;
 	local content = g_contentManager ~= nil and g_contentManager:getDataTable("map", "", mapName) or nil;
@@ -199,6 +211,9 @@ function MP_MapCheck.forJoin(mapName)
 		MP_Net.log("[MapCheck] timetables of %s: %s", mapName, tostring(result));
 		return MP_MapCheck.UNKNOWN;
 	end;
+	if not isModMap(mapName) then
+		result = result .. build();
+	end;
 	MP_Net.log("[MapCheck] %s: timetables %s", mapName, result);
 	return result;
 end;
@@ -206,7 +221,7 @@ end;
 --- Once per session, when the map has loaded and its signals are there.
 function MP_MapCheck:updateNoPause(dt)
 	local server = MP_Session.server;
-	if MP_Session.state ~= "connected" or server == nil or server.trackChecked or not isModMap(server.mapName) then
+	if MP_Session.state ~= "connected" or server == nil or server.trackChecked or (server.mapName or "") == "" then
 		return;
 	end;
 	if not MP_GameMode.isRunning() or g_controlCenter == nil or RailwaySystem == nil
@@ -220,10 +235,13 @@ function MP_MapCheck:updateNoPause(dt)
 		MP_Net.log("[MapCheck] track: %s", tostring(segments));
 		segments, length = MP_MapCheck.UNKNOWN, 0;
 	end;
-	local okSignals, signals = pcall(MP_MapCheck.signalsOf, g_controlCenter);
+	local isGameMap = not isModMap(server.mapName);
+	local okSignals, signals = pcall(MP_MapCheck.signalsOf, g_controlCenter, isGameMap);
 	if not okSignals then
 		MP_Net.log("[MapCheck] signals: %s", tostring(signals));
 		signals = MP_MapCheck.UNKNOWN;
+	elseif isGameMap then
+		signals = "main " .. signals .. build();
 	end;
 	MP_Net.log("[MapCheck] track %s, %.1f m; signals %s", segments, length, signals);
 	MP_Net:sendReliable(server.connection, MP_Msg.MAP_CHECK, { segments = segments, length = length, signals = signals });

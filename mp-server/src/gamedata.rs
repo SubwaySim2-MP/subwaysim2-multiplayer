@@ -130,6 +130,8 @@ pub struct GameData {
     pub source: String,
     pub map_name: String,
     pub imported_at: String,
+    /// the build of the game that made the export ("df3001"); None: an older export
+    pub game_version: Option<String>,
     pub station_names: HashSet<String>,
     /// settings the server has no rule for (settings.rs), for the log
     pub unknown_settings: Vec<String>,
@@ -296,6 +298,7 @@ impl GameData {
             full_names: entries(obj_get(v, "stations")).filter_map(|(k, s)| Some((k.clone(), as_str(obj_get(s, "nameFull"))?.to_string()))).collect(),
             map_name: as_str(obj_get(v, "mapName")).unwrap_or("").to_string(),
             imported_at: obj_get(v, "importedAt").map(value_text).unwrap_or_default(),
+            game_version: as_str(obj_get(v, "gameVersion")).and_then(crate::mapcheck::build),
             station_names: entries(obj_get(v, "stations")).map(|(k, _)| k.clone()).collect(),
             schedule: known_ids(obj_get(v, "schedule"), &timetables),
             timetables,

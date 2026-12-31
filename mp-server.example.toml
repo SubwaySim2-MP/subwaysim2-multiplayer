@@ -50,11 +50,12 @@ web_map = false
 # use it. The server has a minimum of its own; this can only raise it.
 # min_mod_version = "0.9.1"
 
-# On a mod's map, players need the same version of that mod as the one the map was exported
-# with: the server compares the timetables when they join and the track once their map has
-# loaded, and tells those who have another one. After an update of the mod, export the map
-# again. false lets everybody in and only writes the differences to the log.
-# check_map_mod = true
+# Players need the same map as the one that was exported, of the game or of a mod: the server
+# compares the timetables when they join and the tracks and signals once their map has loaded,
+# and tells those who have another one. The build or beta branch of the game doesn't matter as
+# long as the map is the same. After an update that changes it, export the map again. false
+# lets everybody in and only writes the differences to the log.
+# check_map = true
 
 # A player who stands although the departure time is past and the signal is clear holds up
 # the trains behind. After this many seconds the AI drives the train in the player's game;

@@ -28,7 +28,9 @@ map.timetables, map.segments, map.signals = {}, {}, {}
 Vector2 = { new = function(_, x, y) return { x = x, y = y } end }
 function addTimetable(t) table.insert(map.timetables, t) end
 function addSegment(id, s) map.segments[id] = s end
-function addSignal(id, segment) map.signals[id] = { persistentId = id, segmentId = segment } end
+function addSignal(id, segment, main)
+  map.signals[id] = { persistentId = id, segmentId = segment, getIsAutoBlockEnabled = main and function() return false end or nil }
+end
 local class = Class("ModMap")
 function class:new()
   map.created = (map.created or 0) + 1
@@ -108,7 +110,7 @@ def install_map(ex, name, data, track):
     for s in track["segments"]:
         code.append(f"addSegment({s['id']}, {lua({'length': s['length'], 'reverse': s.get('reverse'), 'next': s.get('next') or []})})")
     for s in track["signals"]:
-        code.append(f"addSignal({lua(s['id'])}, {lua(s.get('segment'))})")
+        code.append(f"addSignal({lua(s['id'])}, {lua(s.get('segment'))}, {lua('autoBlock' in s)})")
     for i in range(0, len(code), 500):
         ex("\n".join(code[i:i + 500]))
 
@@ -132,17 +134,19 @@ def test_data():
     return data, track
 
 
-def start_server(folder, *extra):
+def start_server(folder, *extra, map_name=MAP_NAME):
     server = H.Proc("server", [H.binary("mp-server"), "--port", str(UDP_PORT), "--ws-port", str(WS_PORT), "--data-dir", folder,
-                               "--map", MAP_NAME, "--date", "2026-12-16", "--time", "05:00", *extra])
+                               "--map", map_name, "--date", "2026-12-16", "--time", "05:00", *extra])
     H.check(H.wait(20, lambda: server.has("WebSocket (mp-relay")), "server up")
     return server
 
 
-def client(name, data=None, track=None):
+def client(name, data=None, track=None, map_name=MAP_NAME, build=None):
     c = H.Client(name, UDP_PORT)
     if data is not None:
-        install_map(c.L.execute, MAP_NAME, data, track)
+        install_map(c.L.execute, map_name, data, track)
+    if build is not None:
+        c.ex(f"g_buildVersion = '{build}'")
     return c
 
 
@@ -172,6 +176,60 @@ def reason(c):
 
 def leave(c):
     c.ex("if MP_Session.role ~= nil then MP_Session:stop('test') end")
+
+
+def game_map(folder, data, track):
+    """The game's own maps: the contents count, not the build or branch."""
+    check = H.check
+    print("== a map of the game")
+    name = "Testmap"
+    data, track = copy.deepcopy(data), copy.deepcopy(track)
+    data.update(mapName=name, mapPlugin=None, gameVersion="df3001-Steam")
+    track["mapName"] = name
+    folder = os.path.join(folder, "game")
+    os.makedirs(folder)
+    for kind, content in (("Data", data), ("Map", track)):
+        with open(os.path.join(folder, f"MP_{kind}_{name}.lua"), "w", encoding="utf-8") as f:
+            json.dump(content, f, ensure_ascii=False)
+    server = start_server(folder, map_name=name)
+
+    def player(who, d=data, t=track, build="df3001"):
+        return client(who, d, t, name, build)
+    try:
+        check(server.has("Map Testmap, exported with game df3001: players need the same version"), "the server says what it checks")
+        for who, build in (("Lena", "df3001"), ("Mia", "df2997-Steam")):
+            c = player(who, build=build)
+            check(join(c) and load(c) and c.ev("MP_Session.server.trackChecked") is True, f"the same map, game {build}: may play {reason(c)}")
+            check(not server.has(f"{who}: "), "  nothing to complain about")
+            leave(c)
+
+        other = copy.deepcopy(data)
+        other["timetables"]["2"]["departureTime"] += 1
+        c = player("Nora", other, build="df2997")
+        check(not join(c) and "your game is df2997, the server's map is from df3001" in reason(c), reason(c))
+
+        mains = [s for s in track["signals"] if "autoBlock" in s]
+        check(len(mains) > 0, f"{len(mains)} main signals of {len(track['signals'])}")
+        fewer, signs, tracks = (copy.deepcopy(track) for _ in range(3))
+        fewer["signals"] = [s for s in track["signals"] if s is not mains[0]]
+        next(s for s in tracks["segments"] if s["id"] == 1)["length"] += 5
+        signs["signals"].append({"id": "Construction sign", "segment": 1})
+        for who, t, what in (("Olga", fewer, "the signals differ"), ("Pia", tracks, "the tracks differ")):
+            c = player(who, t=t, build="df2997")
+            check(join(c) and not load(c) and what in reason(c), f"older game: {reason(c)[:90]}")
+            c = player(who + "2", t=t)
+            check(join(c) and load(c), "  the same game (a DLC, the date): may stay")
+            check(H.wait(3, lambda: server.has(f"{who}2: the"), [c]), "  noted in the server's log")
+            leave(c)
+        c = player("Rita", t=signs, build="df2997")
+        check(join(c) and load(c), "another sign in an older game: only main signals count")
+        leave(c)
+        c = player("Sara")
+        c.ex("MP_MapCheck.forJoin = function() return '' end")
+        check(join(c) and server.has("Testmap is not checked"), "an older multiplayer mod may join, noted in the log")
+        leave(c)
+    finally:
+        server.stop()
 
 
 def main():
@@ -251,12 +309,8 @@ def main():
               "  noted in the server's log")
         leave(h)
 
-        print("== a map of the game: no check")
-        i = client("Ida", data, track)
-        check(i.ev("MP_MapCheck.forJoin('Testmap')") == "" and i.ev("map.created") is None, "the game's own maps are not looked at")
-
         server.stop()
-        print("== check_map_mod = false")
+        print("== check_map_mod = false (the old name of check_map)")
         cfg = os.path.join(folder, "mp-server.toml")
         with open(cfg, "w", encoding="utf-8") as f:
             f.write("check_map_mod = false\n")
@@ -266,6 +320,9 @@ def main():
         check(server.has("the timetables in the map mod TestMod differ")
               and H.wait(3, lambda: server.has("the tracks in the map mod TestMod differ"), [k]), "the differences are in the log")
         leave(k)
+
+        server.stop()
+        game_map(folder, data, track)
     finally:
         server.stop()
         shutil.rmtree(folder, ignore_errors=True)

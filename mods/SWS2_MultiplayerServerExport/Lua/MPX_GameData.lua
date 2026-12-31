@@ -49,7 +49,7 @@ MPX_GameData.REFERENCE_SUNDAY = { year = 2026, month = 1, day = 4 };
 MPX_GameData.CALENDAR = { first = { year = 2025, month = 1, day = 1 }, days = 4017 };	-- to 2035-12-31
 
 -- written first, in this order: the servers find the map by reading the file's start
-MPX_GameData.HEADER_KEYS	= { "format", "version", "mapName", "levelName", "importedAt", "exportedBy", "mapPlugin" };
+MPX_GameData.HEADER_KEYS	= { "format", "version", "mapName", "levelName", "importedAt", "exportedBy", "gameVersion", "mapPlugin" };
 
 local NULL = MPX_Json.NULL;
 local array = MPX_Json.array;
@@ -1035,6 +1035,7 @@ function MPX_GameData:run(state)
 		levelName			= tostring(content.levelName),
 		importedAt			= os.date("%Y-%m-%dT%H:%M:%S"),
 		exportedBy			= "SWS2_MultiplayerServerExport " .. tostring(MPX_Main ~= nil and MPX_Main.VERSION or "?"),
+		gameVersion			= gameGlobal("g_buildVersion") ~= nil and tostring(gameGlobal("g_buildVersion")) or NULL,
 		mapPlugin			= mapPlugin,
 		map					= extra,
 		lines				= lines,

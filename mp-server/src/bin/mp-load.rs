@@ -921,7 +921,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mut places = places;
     places.sort_by(|a, b| (a[0] - mid[0]).hypot(a[1] - mid[1]).total_cmp(&(b[0] - mid[0]).hypot(b[1] - mid[1])));
     let common = Arc::new(Common {
-        map_check: if args.map.starts_with("mods.") { mapcheck::timetables(&data) } else { String::new() },
+        map_check: mapcheck::timetables(&data),
         map,
         trips,
         places,

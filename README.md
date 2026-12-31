@@ -129,12 +129,15 @@ than 0.9.35, which send no key, can't join.
   server needs (`MIN_MOD_VERSION` in `mp-proto/src/version.rs`), can't join; the game's main
   menu says why. `min_mod_version = "0.9.1"` asks for a newer mod, for example after you
   handed out a new pak.
-- **Map mods:** on a mod's map, players need the same version of that mod as the one the map
-  was exported with. The game sends a fingerprint of the map's timetables when it joins and
-  of the track once the map has loaded (`Lua/MP_MapCheck.lua`); the server compares them with
-  its own data (`mp-server/src/mapcheck.rs`) and turns down who has another version, with
-  the reason. Differing signals only show up in the server's log. After an update of the
-  mod, export the map again. `check_map_mod = false` lets everybody in and only logs.
+- **Map:** players need the same map as the one that was exported, a mod's or the game's own.
+  The game sends a fingerprint of the map's timetables when it joins and of the track and
+  signals once the map has loaded (`Lua/MP_MapCheck.lua`); the server compares them with its
+  own data (`mp-server/src/mapcheck.rs`) and turns down who has another version, with the
+  reason. Only the contents count: closed beta, public beta and release play together as long
+  as their maps are the same. Other tracks or signals in the same build of the game (a DLC,
+  Hamburg's construction sites) and other signals of a mod's map only show up in the log.
+  After an update that changes the map, export it again. `check_map = false` lets everybody
+  in and only logs.
 - **Idle players:** a player who stands although the departure time is past and the signal
   is clear gets a warning, and a minute later the AI drives the train in that player's game,
   until they take control again. At the end of the service, or if they don't answer the summary, the

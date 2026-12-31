@@ -296,7 +296,7 @@ impl Server {
                         for _ in 0..3 {
                             self.send(addr, msg::JOIN_REJECT, &Data::new().with("nonce", nonce).with("reason", &reason).with("final", 1));
                         }
-                        self.remove_peer(addr, "removed: the map mod is not the server's", false);
+                        self.remove_peer(addr, "removed: the map is not the server's", false);
                     }
                 }
             }
