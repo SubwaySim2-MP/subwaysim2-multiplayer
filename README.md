@@ -62,7 +62,8 @@ PC the server finds them there; on any other host (a Linux VPS) copy both into t
 folder (`--data-dir`, default `data`). The server then needs no game files, no Python and
 no Lua. (`MP_Data_<map>.json`, the same file under another name, works too.)
 
-Redo both after a game, DLC or mod update. The server's log names the settings of a map it doesn't know
+Redo both after a game, DLC or mod update, and once for data exported before the train types
+had names (the [Discord presence](#discord) leaves the type out without them). The server's log names the settings of a map it doesn't know
 ("unknown stop setting ..., used 12 times"): there its trains may differ from the game's until a newer server knows them.
 
 Players install the mod's pak, `SWS2_Multiplayer_v1.pak` from the GitHub releases, in
@@ -194,6 +195,29 @@ Each player runs **`mp-launcher`**: servers on the LAN show up in the list on th
 A server with a password doesn't answer the LAN search: add it by its address.
 
 The launcher's window is in German on a German Windows and in English otherwise.
+
+### Discord
+
+While the launcher is open, your Discord profile shows what you do (Discord's desktop app
+on the same PC; no login):
+
+| You | Discord shows |
+|---|---|
+| have the launcher open | In the launcher |
+| clicked Play | the server, "Joining" |
+| drive | line, destination and, when late, the delay |
+| walk | "On foot", at a station with its name |
+| ride a train | "Riding along" |
+
+On a server, the second line is always its name and player count ("Berlin #1 · 3/16"; the map
+for a server without a name of its own), with the time since you joined. A small picture in the
+logo's corner shows driving, walking or riding. Hover it while driving for train type and
+course; hover the logo for the map and, while driving, the next stop.
+
+The texts are German on a German Windows and English otherwise. It never shows a server's address; the name is shown also for a server with a password.
+Untick **Show on Discord** (**Auf Discord anzeigen**) at the bottom of the launcher to turn it off. What you drive,
+walk or ride needs a server that is new enough; the launcher asks it with your [player key](#player-key),
+so it tells nobody else what you do.
 
 ### Players over the internet
 Open TCP port 47820 on the server (firewall). Each player runs **`mp-launcher`**, adds the

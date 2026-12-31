@@ -11,9 +11,10 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText};
 use mp_relay::RelayEvent;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::core::{self, PlayOptions, Report, ServerInfo};
+use crate::discord::{self, Presence};
 use crate::lang::{german, tr};
 
 const MAX_LOG: usize = 300;
@@ -33,6 +34,8 @@ pub struct Settings {
     /// passwords of servers that need one, by URL (stored as typed: a game server's
     /// password, not an account's)
     pub passwords: BTreeMap<String, String>,
+    /// don't show the session on the player's Discord profile
+    pub hide_from_discord: bool,
 }
 
 /// `%APPDATA%/SWS2_Multiplayer/launcher.json` (MP_LAUNCHER_CONFIG overrides it).
@@ -160,6 +163,7 @@ pub struct Launcher {
     selected: Option<String>,
     stop: Option<watch::Sender<bool>>,
     game_dir: Option<PathBuf>,
+    presence: Arc<Presence>,
     ctx: egui::Context,
 }
 
@@ -182,10 +186,13 @@ impl Launcher {
             Some(d) => shared.log(format!("Game folder: {}", d.display())),
             None => shared.log("The Documents folder was not found: the game cannot be told to join."),
         }
+        let presence = Arc::new(Presence::new(!settings.hide_from_discord));
+        presence.show(discord::idle(discord::texts()));
         let mut app = Self {
             rt,
             shared: Arc::new(Mutex::new(shared)),
             selected: settings.last.clone(),
+            presence,
             settings,
             new_address: String::new(),
             stop: None,
@@ -324,6 +331,8 @@ impl Launcher {
         let (server, address) = {
             let mut s = self.shared.lock().unwrap();
             let entry = s.servers.get(&url);
+            // from the server's own answer only: never the address as typed
+            self.presence.show(discord::joining(discord::texts(), entry.and_then(|e| e.info.as_ref())));
             let address = entry.map_or(url.clone(), |e| e.address(&url));
             let server = entry.and_then(|e| e.info.as_ref()).map_or(address.clone(), |i| i.name.clone());
             s.phase = Phase::Starting(tr("Starting", "Starte").into());
@@ -331,12 +340,16 @@ impl Launcher {
             (server, address)
         };
         let password = self.settings.passwords.get(&url).cloned();
+        let (player, game) = (name.clone(), game_dir.clone());
         let opts = PlayOptions { address, name, relay_port: core::RELAY_PORT, start_game: true, game_dir, password };
         let (tx, mut rx) = mpsc::unbounded_channel::<Report>();
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
+        let presence = self.presence.clone();
         // reports -> state
         self.rt.spawn(async move {
+            let wake = Arc::new(Notify::new());
+            let mut following = None;
             while let Some(r) = rx.recv().await {
                 let mut s = shared.lock().unwrap();
                 match r {
@@ -345,8 +358,12 @@ impl Launcher {
                         _ => s.phase = Phase::Starting(step),
                     },
                     Report::Log(l) => s.log(l),
-                    Report::Ready => {
+                    Report::Ready { url } => {
                         s.phase = Phase::Running { server: server.clone(), step: String::new(), game: false };
+                        if presence.is_available() {
+                            let session = discord::follow(presence.clone(), url, game.clone(), player.clone(), wake.clone());
+                            following = Some(tokio::spawn(session));
+                        }
                     }
                     Report::Relay(ev) => {
                         if let Phase::Running { game, step, .. } = &mut s.phase {
@@ -362,11 +379,20 @@ impl Launcher {
                                 _ => {}
                             }
                         }
+                        if matches!(ev, RelayEvent::Connected(_) | RelayEvent::Closed(..)) {
+                            wake.notify_one();
+                        }
                         s.log(ev.to_string());
                     }
                 }
                 ctx.request_repaint();
             }
+            // the session is over; wait for the task, or it may still show something
+            if let Some(task) = following {
+                task.abort();
+                let _ = task.await;
+            }
+            presence.show(discord::idle(discord::texts()));
         });
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
@@ -597,6 +623,22 @@ impl eframe::App for Launcher {
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button(tr("Add", "Hinzufügen")).clicked() || enter {
                     self.add_server();
+                }
+                if self.presence.is_available() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut show = !self.settings.hide_from_discord;
+                        let r = ui
+                            .checkbox(&mut show, tr("Show on Discord", "Auf Discord anzeigen"))
+                            .on_hover_text(tr(
+                                "Your Discord profile shows that the launcher is open and, while you play, whether you drive, walk or ride, your line or station, and the server's name and players",
+                                "Dein Discord-Profil zeigt, dass der Launcher offen ist, und während du spielst, ob du fährst, läufst oder mitfährst, deine Linie oder deinen Bahnhof sowie Name und Spieler des Servers",
+                            ));
+                        if r.changed() {
+                            self.settings.hide_from_discord = !show;
+                            self.settings.save();
+                            self.presence.enable(show);
+                        }
+                    });
                 }
             });
         });

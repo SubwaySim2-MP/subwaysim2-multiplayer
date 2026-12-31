@@ -163,7 +163,28 @@ pub struct Found {
 
 /// Ask for the server info at a URL.
 pub async fn query_info(url: &str) -> Result<Found, String> {
-    let (raw, rtt, url) = request(url, json!({"type": "info"}), QUERY_TIMEOUT).await?;
+    ask(url, json!({"type": "info"})).await
+}
+
+/// The server info with a `"you"`: what the player with this key does (None without a key,
+/// and from a server that is older than that).
+pub async fn query_presence(url: &str, key: Option<&str>) -> Result<Found, String> {
+    let mut request = json!({"type": "info"});
+    if let Some(key) = key {
+        request["key"] = key.into();
+    }
+    ask(url, request).await
+}
+
+/// The key the mod saves and sends to the servers it joins (MP_Session.playerKey); None
+/// before the first join.
+pub fn player_key(game_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(game_dir.join("MP_Key.lua")).ok()?;
+    text.split('"').find(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from)
+}
+
+async fn ask(url: &str, req: Value) -> Result<Found, String> {
+    let (raw, rtt, url) = request(url, req, QUERY_TIMEOUT).await?;
     if raw.get("type").and_then(Value::as_str) != Some("info") {
         return Err(tr("there is something at this address, but no multiplayer server", "unter dieser Adresse ist etwas, aber kein Multiplayer-Server").into());
     }
@@ -423,8 +444,8 @@ pub enum Report {
     /// the current step, for the status line
     Step(String),
     Log(String),
-    /// the relay runs and the launch file is written: the game may join
-    Ready,
+    /// the relay runs and the launch file is written: the game may join the server at `url`
+    Ready { url: String },
     Relay(RelayEvent),
 }
 
@@ -487,6 +508,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
     }
 
     say(Report::Step(tr("Starting the relay", "Starte das Relay").into()));
+    let server_at = url.clone();
     let cfg = RelayConfig {
         server: url,
         port: opts.relay_port,
@@ -524,7 +546,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
             say(Report::Log("Starting SubwaySim 2 through Steam...".into()));
         }
     }
-    say(Report::Ready);
+    say(Report::Ready { url: server_at });
     say(Report::Step(tr("Waiting for the game", "Warte auf das Spiel").into()));
 
     // the game's search may not reach the relay: look for its sockets and have them called
@@ -696,6 +718,19 @@ mod tests {
         let e = find_server(&format!("wss://{down}")).await.unwrap_err();
         assert!(!e.contains("A server answers"), "{e}");
         assert!(find_server("ftp://example.org").await.unwrap_err().contains("must start with ws://"));
+    }
+
+    #[test]
+    fn the_players_key() {
+        let game = std::env::temp_dir().join(format!("mp_launcher_key_{}", std::process::id()));
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(player_key(&game), None);
+        // as the game saves it, with a byte order mark
+        std::fs::write(game.join("MP_Key.lua"), "\u{feff}return { key = \"0123456789abcdef0123456789abcdef\" };").unwrap();
+        assert_eq!(player_key(&game).as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        std::fs::write(game.join("MP_Key.lua"), "return { key = \"short\" };").unwrap();
+        assert_eq!(player_key(&game), None);
+        let _ = std::fs::remove_dir_all(&game);
     }
 
     #[test]

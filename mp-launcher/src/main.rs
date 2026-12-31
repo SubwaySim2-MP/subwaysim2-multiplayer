@@ -15,6 +15,7 @@
 
 mod app;
 mod core;
+mod discord;
 mod games;
 mod lang;
 
@@ -90,7 +91,7 @@ async fn headless(cmd: Command) -> Result<(), String> {
                     match r {
                         core::Report::Step(s) => out(format!("[step] {s}")),
                         core::Report::Log(l) => out(l),
-                        core::Report::Ready => out("[ready]"),
+                        core::Report::Ready { .. } => out("[ready]"),
                         core::Report::Relay(ev) => out(format!("[relay] {ev}")),
                     }
                 }
