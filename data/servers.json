@@ -87,7 +87,7 @@
     },
     {
       "map": "Berlin IK",
-      "image": "/assets/img/berlin.webp",
+      "image": "/assets/img/berlin-ik.webp",
       "slots": 32,
       "mod": {
         "file": "SubwaySim_Berlin_IK_v1.pak",
