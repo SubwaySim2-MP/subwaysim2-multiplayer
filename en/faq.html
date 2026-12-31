@@ -77,7 +77,7 @@
 <ul>
 <li>Compare the address with the <a href="/en/servers">server list</a>. The number after the colon is part of it.</li>
 <li>Open the server’s live map in your browser. If it doesn’t load either, the server is down or your network blocks it. Try another server.</li>
-<li>Networks at work, at school or in hotels often block the ports 47820 to 47831 (TCP).</li>
+<li>Networks at work, at school or in hotels often block the ports 47820 to 47833 (TCP).</li>
 </ul>
 </details>
 <details id="not-joining">
@@ -105,6 +105,10 @@
 <p>The “U-Bahn Sim Berlin Gesamt” servers run on a map mod. Download <code>UBahnSimBerlin_Gesamt.pak</code> from <a href="https://www.u7-trainz.de/downloads">u7-trainz.de</a> and put it into the <code>Mods</code> folder too. You need the same version as the server.</p>
 <p>You already have the latest one? Then the server may not be updated yet. Tell us on <a href="https://discord.gg/mBQ6WxHJAp">Discord</a>. Berlin and Hamburg need no map mod.</p>
 </details>
+<details id="ik-mod">
+<summary>“your mods don’t match this server” (Berlin IK)</summary>
+<p>The “Berlin IK” servers need the IK mod. You find <code>SubwaySim_Berlin_IK_v1.pak</code> in the mods section of the <a href="https://discord.gg/pq5Nj4EWjN">official SubwaySim Discord</a>. Put it into the <code>Mods</code> folder too. You need the same version as the server.</p>
+</details>
 <details id="connection-lost">
 <summary>The connection drops during the game</summary>
 <p>Check that the launcher is still running and pick “Reconnect” in the pause menu. If that fails, close the game and click “Play” in the launcher again. If it keeps happening, please <a href="#report-a-bug">report it</a> with the time.</p>
@@ -125,7 +129,13 @@
 </details>
 <details id="train-taken">
 <summary>The AI or the server took my train</summary>
-<p>A train that stands although its signal is clear and its departure is due holds up everybody behind it. After a warning, the AI takes over after about three minutes. You can take control again while the train stands. If it still doesn’t get on, the server takes the train back. If that happens three times in half an hour, you wait ten minutes for your next train.</p>
+<p>Whoever holds up the others loses their train. You get a warning first.</p>
+<ul>
+<li><strong>You don’t set off</strong> although your signal is clear and your departure is due: after about three minutes the AI takes over. You can take control again while the train stands. If it still doesn’t get on, the server takes the train back.</li>
+<li><strong>You drive very slowly:</strong> if that loses you five minutes on a clear line, the server takes the train back.</li>
+<li><strong>You are going the wrong way:</strong> if you don’t drive back in time, the server takes the train back.</li>
+</ul>
+<p>If this happens three times in half an hour, you wait ten minutes for your next train.</p>
 </details>
 <details id="red-signal">
 <summary>My train is suddenly back in front of the signal</summary>
@@ -133,7 +143,14 @@
 </details>
 <details id="removed">
 <summary>I was removed from the server</summary>
-<p>Players who don’t touch a key, the mouse or a controller for 20 minutes make room for others. There is a warning two minutes before. You can join again right away.</p>
+<p><strong>Inactivity:</strong> players who don’t touch a key, the mouse or a controller for 20 minutes make room for others. There is a warning two minutes before. You can join again right away.</p>
+<p><strong>Reckless driving:</strong> after three offences within half an hour you are removed for ten minutes. After each offence a message tells you what was wrong. These count as offences:</p>
+<ul>
+<li>driving more than 10 km/h too fast for a while,</li>
+<li>passing a red signal,</li>
+<li>driving in reverse from the rear cab.</li>
+</ul>
+<p>A server can set other limits. Its host can also remove or ban players.</p>
 </details>
 <details id="world">
 <summary>Can I change the time and weather or place trains?</summary>

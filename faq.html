@@ -77,7 +77,7 @@
 <ul>
 <li>Vergleiche die Adresse mit der <a href="/servers">Serverliste</a>. Die Zahl hinter dem Doppelpunkt gehört dazu.</li>
 <li>Öffne die Live-Karte des Servers im Browser. Wenn sie auch nicht lädt, ist der Server gerade offline oder dein Netzwerk blockiert ihn. Probier dann einen anderen Server.</li>
-<li>In Firmen-, Schul- und Hotelnetzen sind die Ports 47820 bis 47831 (TCP) oft gesperrt.</li>
+<li>In Firmen-, Schul- und Hotelnetzen sind die Ports 47820 bis 47833 (TCP) oft gesperrt.</li>
 </ul>
 </details>
 <details id="not-joining">
@@ -105,6 +105,10 @@
 <p>Für die Server „U-Bahn Sim Berlin Gesamt“ brauchst du eine Karten-Mod. Lade <code>UBahnSimBerlin_Gesamt.pak</code> von <a href="https://www.u7-trainz.de/downloads">u7-trainz.de</a> herunter und kopiere sie ebenfalls in den Ordner <code>Mods</code>. Deine Version muss dieselbe sein wie die auf dem Server.</p>
 <p>Du hast schon die neueste Version? Dann wurde der Server vielleicht noch nicht aktualisiert. Sag uns auf <a href="https://discord.gg/mBQ6WxHJAp">Discord</a> Bescheid. Für Berlin und Hamburg brauchst du keine Karten-Mod.</p>
 </details>
+<details id="ik-mod">
+<summary>„deine Mods passen nicht zu diesem Server“ (Berlin IK)</summary>
+<p>Für die Server „Berlin IK“ brauchst du die IK-Mod. Du findest <code>SubwaySim_Berlin_IK_v1.pak</code> im Mods-Bereich des <a href="https://discord.gg/pq5Nj4EWjN">offiziellen SubwaySim-Discords</a>. Kopiere sie ebenfalls in den Ordner <code>Mods</code>. Deine Version muss dieselbe sein wie die auf dem Server.</p>
+</details>
 <details id="connection-lost">
 <summary>Die Verbindung bricht während des Spiels ab</summary>
 <p>Schau nach, ob der Launcher noch läuft, und wähle im Pausemenü „Neu verbinden“. Wenn das nicht klappt, beende das Spiel und klicke im Launcher noch einmal auf „Play“. Wenn es öfter passiert, <a href="#report-a-bug">melde es uns</a> bitte und schreib die Uhrzeit dazu.</p>
@@ -125,7 +129,13 @@
 </details>
 <details id="train-taken">
 <summary>Die KI oder der Server hat mir den Zug weggenommen</summary>
-<p>Wenn dein Signal Fahrt zeigt und du abfahren müsstest, aber stehen bleibst, hältst du alle Züge hinter dir auf. Du bekommst dann eine Warnung, und nach etwa drei Minuten übernimmt die KI. Solange der Zug steht, kannst du die Steuerung wieder übernehmen. Fährst du auch dann nicht los, bekommt der Server den Zug zurück. Wenn das dreimal in einer halben Stunde passiert, kannst du erst nach zehn Minuten wieder einen Zug übernehmen.</p>
+<p>Wer die anderen aufhält, verliert seinen Zug. Vorher bekommst du eine Warnung.</p>
+<ul>
+<li><strong>Du fährst nicht los,</strong> obwohl dein Signal Fahrt zeigt und die Abfahrtszeit vorbei ist: Nach etwa drei Minuten übernimmt die KI. Solange der Zug steht, kannst du die Steuerung wieder übernehmen. Fährst du auch dann nicht los, bekommt der Server den Zug zurück.</li>
+<li><strong>Du fährst sehr langsam:</strong> Wenn du dadurch bei freier Strecke fünf Minuten verlierst, bekommt der Server den Zug zurück.</li>
+<li><strong>Du bist auf einem falschen Weg:</strong> Wenn du nicht rechtzeitig zurückfährst, bekommt der Server den Zug zurück.</li>
+</ul>
+<p>Wenn das dreimal in einer halben Stunde passiert, kannst du erst nach zehn Minuten wieder einen Zug übernehmen.</p>
 </details>
 <details id="red-signal">
 <summary>Mein Zug steht plötzlich wieder vor dem Signal</summary>
@@ -133,7 +143,14 @@
 </details>
 <details id="removed">
 <summary>Ich wurde vom Server entfernt</summary>
-<p>Wenn du 20 Minuten lang weder Tastatur noch Maus oder Controller benutzt, wirst du entfernt, damit andere mitspielen können. Zwei Minuten vorher bekommst du eine Warnung. Du kannst sofort wieder beitreten.</p>
+<p><strong>Untätigkeit:</strong> Wenn du 20 Minuten lang weder Tastatur noch Maus oder Controller benutzt, wirst du entfernt, damit andere mitspielen können. Zwei Minuten vorher bekommst du eine Warnung. Du kannst sofort wieder beitreten.</p>
+<p><strong>Rücksichtsloses Fahren:</strong> Nach drei Verstößen innerhalb einer halben Stunde wirst du für zehn Minuten entfernt. Nach jedem Verstoß sagt dir eine Meldung, was falsch war. Als Verstoß zählt:</p>
+<ul>
+<li>länger mehr als 10 km/h zu schnell fahren,</li>
+<li>ein rotes Signal überfahren,</li>
+<li>vom hinteren Führerstand aus rückwärts fahren.</li>
+</ul>
+<p>Ein Server kann andere Grenzen einstellen. Außerdem kann der Betreiber eines Servers Spieler entfernen oder sperren.</p>
 </details>
 <details id="world">
 <summary>Kann ich Uhrzeit und Wetter ändern oder Züge aufgleisen?</summary>

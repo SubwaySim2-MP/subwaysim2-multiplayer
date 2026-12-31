@@ -3,7 +3,7 @@
     {
       "map": "Berlin",
       "image": "/assets/img/berlin.webp",
-      "slots": 16,
+      "slots": 32,
       "servers": [
         {
           "name": "Berlin #1",
@@ -30,7 +30,7 @@
     {
       "map": "Hamburg",
       "image": "/assets/img/hamburg.webp",
-      "slots": 16,
+      "slots": 24,
       "servers": [
         {
           "name": "Hamburg #1",
@@ -57,7 +57,7 @@
     {
       "map": "U-Bahn Sim Berlin Gesamt",
       "image": "/assets/img/gesamt.webp",
-      "slots": 16,
+      "slots": 24,
       "mod": {
         "file": "UBahnSimBerlin_Gesamt.pak",
         "url": "https://www.u7-trainz.de/downloads"
@@ -82,6 +82,28 @@
           "name": "Gesamt #4",
           "address": "mp.u7-trainz.de:47831",
           "liveMap": "http://mp.u7-trainz.de:47831/"
+        }
+      ]
+    },
+    {
+      "map": "Berlin IK",
+      "image": "/assets/img/berlin.webp",
+      "slots": 32,
+      "mod": {
+        "file": "SubwaySim_Berlin_IK_v1.pak",
+        "url": "https://discord.gg/pq5Nj4EWjN",
+        "discord": true
+      },
+      "servers": [
+        {
+          "name": "Berlin IK #1",
+          "address": "mp.u7-trainz.de:47832",
+          "liveMap": "http://mp.u7-trainz.de:47832/"
+        },
+        {
+          "name": "Berlin IK #2",
+          "address": "mp.u7-trainz.de:47833",
+          "liveMap": "http://mp.u7-trainz.de:47833/"
         }
       ]
     }
