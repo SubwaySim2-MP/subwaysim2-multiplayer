@@ -64,6 +64,48 @@ pub fn installed_pak(game_dir: &Path) -> Option<PathBuf> {
     mp_proto::mods::paks(&game_dir.join("Mods")).into_iter().find(|(name, _)| name == MOD_NAME).map(|(_, path)| path)
 }
 
+/// Is this our pak with the number of a repeated download, which the game doesn't load:
+/// `SWS2_Multiplayer_v1 (1).pak`, or `..._v1(1).pak` from Firefox?
+fn is_numbered_pak(file: &str) -> bool {
+    let Some(mut name) = file.strip_suffix(".pak") else { return false };
+    let mut numbered = false;
+    while let Some((rest, number)) = name.strip_suffix(')').and_then(|n| n.rsplit_once('(')) {
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        name = rest.trim_end_matches(' ');
+        numbered = true;
+    }
+    numbered && mp_proto::mods::mod_of_pak(&format!("{name}.pak")) == Some(MOD_NAME)
+}
+
+/// Our paks with a download's number in the name, the newest first.
+fn numbered_paks(game_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(game_dir.join("Mods")) else { return vec![] };
+    let mut found: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file() && is_numbered_pak(&e.file_name().to_string_lossy()))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
+        .collect();
+    found.sort();
+    found.into_iter().rev().map(|(_, path)| path).collect()
+}
+
+/// Without a pak the game loads, give the newest numbered one its right name. Returns its old path.
+fn repair_pak_name(game_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let right = game_dir.join("Mods").join(format!("{MOD_NAME}_v1.pak"));
+    // never over a file that is there
+    if installed_pak(game_dir).is_some() || right.exists() {
+        return Ok(None);
+    }
+    let Some(old) = numbered_paks(game_dir).into_iter().next() else { return Ok(None) };
+    match std::fs::rename(&old, &right) {
+        Ok(()) => Ok(Some(old)),
+        Err(e) if german() => Err(format!("{} muss {MOD_NAME}_v1.pak heißen und lässt sich nicht umbenennen: {e}", old.display())),
+        Err(e) => Err(format!("{} must be named {MOD_NAME}_v1.pak and cannot be renamed: {e}", old.display())),
+    }
+}
+
 /// `host`, `host:port`, `ws://host:port/...` -> a WebSocket URL (ws: default port 47820).
 /// The address of a live map (`http://`, `https://`) means its server. Without a scheme this
 /// is only the first guess, and what the settings know the server by: see `find_server`.
@@ -465,8 +507,21 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
     say(Report::Step(tr("Checking the mod", "Prüfe die Mod").into()));
     let dir = mod_dir(&opts.game_dir);
     // players have the mod's pak; its Lua files in a folder are for development
-    let pak = installed_pak(&opts.game_dir);
     let loose = dir.join("mod.lua").is_file();
+    if !loose {
+        if let Some(old) = repair_pak_name(&opts.game_dir)? {
+            say(Report::Log(format!("Renamed {} to {MOD_NAME}_v1.pak: the game doesn't load it with a number in the name.", old.display())));
+        }
+    }
+    let pak = installed_pak(&opts.game_dir);
+    if pak.is_some() {
+        for other in numbered_paks(&opts.game_dir) {
+            say(Report::Log(format!(
+                "Warning: the game doesn't load {}. If it is the newer download, replace {MOD_NAME}_v1.pak with it, otherwise delete it.",
+                other.display()
+            )));
+        }
+    }
     match (&pak, loose) {
         (None, false) => {
             let mods = opts.game_dir.join("Mods");
@@ -760,6 +815,43 @@ mod tests {
         assert!(has_mod(&game, "Loose"));
         assert!(!has_mod(&game.join("nowhere"), "Other"));
         assert!(!has_mod(&game, "../Mods/Loose") && !has_mod(&game, r".\Loose"), "no names of mods");
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn numbered_downloads() {
+        for good in ["SWS2_Multiplayer_v1 (1).pak", "SWS2_Multiplayer_v1(2).pak", "SWS2_Multiplayer_v1 (1) (12).pak"] {
+            assert!(is_numbered_pak(good), "{good}");
+        }
+        for bad in [
+            "SWS2_Multiplayer_v1.pak",
+            "SWS2_Multiplayer_v1 (1).pak.disabled",
+            "SWS2_Multiplayer_v1 ().pak",
+            "SWS2_Multiplayer_v1 (old).pak",
+            "SWS2_MultiplayerServerExport_v1 (1).pak",
+            "Other_v1 (1).pak",
+        ] {
+            assert!(!is_numbered_pak(bad), "{bad}");
+        }
+
+        let game = std::env::temp_dir().join(format!("mp_launcher_numbered_{}", std::process::id()));
+        let mods = game.join("Mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        assert_eq!(repair_pak_name(&game), Ok(None));
+        let (right, first, second) =
+            (mods.join("SWS2_Multiplayer_v1.pak"), mods.join("SWS2_Multiplayer_v1 (1).pak"), mods.join("SWS2_Multiplayer_v1 (2).pak"));
+        let write = |path: &Path, text: &str, age: u64| {
+            std::fs::write(path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        write(&first, "new", 10);
+        write(&second, "old", 100);
+        assert_eq!(repair_pak_name(&game), Ok(Some(first.clone())), "the newest");
+        assert_eq!(installed_pak(&game), Some(right.clone()));
+        assert_eq!(std::fs::read_to_string(&right).unwrap(), "new");
+        assert_eq!(repair_pak_name(&game), Ok(None), "nothing is replaced");
+        assert!(!first.exists() && second.exists() && std::fs::read_to_string(&right).unwrap() == "new");
         let _ = std::fs::remove_dir_all(&game);
     }
 }

@@ -68,7 +68,8 @@ had names (the [Discord presence](#discord) leaves the type out without them). T
 
 Players install the mod's pak, `SWS2_Multiplayer_v1.pak` from the GitHub releases, in
 `Documents/My Games/SubwaySim 2/Mods`; the launcher checks that it is there before it
-starts the game. The pak is the only way the mod is distributed: servers don't hand it out.
+starts the game. A repeated download, `SWS2_Multiplayer_v1 (1).pak`, which the game doesn't load,
+gets its right name if there is no other pak of the mod. The pak is the only way the mod is distributed: servers don't hand it out.
 For development, put the mod's `Lua` files into `Mods/SWS2_Multiplayer/` yourself: they
 replace the pak's scripts.
 
