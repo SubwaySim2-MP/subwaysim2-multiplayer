@@ -16,10 +16,16 @@
 --    stands at the platform. They now say it for a late train on its way too, from
 --    MP_World.LATE_MARK, as the built-in boards do (Patches/Boards).
 --
+-- 3. No random faults of the H97 in multiplayer: the server doesn't know them, so nobody else
+--    has them. The map mod draws them itself, at spawn and while driving, whatever the game's
+--    setting says (that one is off: MP_GameMode, getRandomVehicleFaultLevel). Faults that
+--    follow from what the driver does stay. To stay until the server decides the faults.
+--
 -- Patched mod code, to be checked after a map mod update:
 --   DataTables/Vehicles/H97_01/MMS.lua (older releases: HN_N): MMS.updateAIDisplays
 --   DataTables/Daisys/USB_Daisy.lua: update, and that it calls map:getPlatformDisplayData, then
 --     setDisplayData and setDatafordouble for each row
+--   DataTables/Vehicles/H97_01/HUnterbau.lua: HUnterbau._ensureSpawnFaults, _checkRuntimeFaults
 --
 -- Remove a patch once every player has a map mod that does it itself.
 --
@@ -130,6 +136,25 @@ function MP_GesamtPatch.patchDaisy(class)
 	end;
 end;
 
+--- The H97's underfloor equipment draws its faults in these two, for every train that isn't
+--- AI controlled. The class stays patched for the Lua VM's life: singleplayer as the map mod.
+function MP_GesamtPatch.patchFaults(class)
+	if class.mpNoRandomFaults then
+		return;
+	end;
+	class.mpNoRandomFaults = true;
+	for _, name in ipairs({ "_ensureSpawnFaults", "_checkRuntimeFaults" }) do
+		local original = class[name];
+		if original ~= nil then
+			class[name] = function(self, ...)
+				if not MP_GameMode.isMultiplayerScenario(g_scenario) then
+					return original(self, ...);
+				end;
+			end;
+		end;
+	end;
+end;
+
 --- The classes appear when the map is loaded, and a new map is a new Lua VM.
 function MP_GesamtPatch:updateNoPause(dt)
 	if not self.done then
@@ -144,6 +169,13 @@ function MP_GesamtPatch:updateNoPause(dt)
 		if class ~= nil then
 			self.boardsDone = true;
 			self.patchDaisy(class);
+		end;
+	end;
+	if not self.faultsDone then
+		local class = self.findClass("HUnterbau", "_checkRuntimeFaults");
+		if class ~= nil then
+			self.faultsDone = true;
+			self.patchFaults(class);
 		end;
 	end;
 end;

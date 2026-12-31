@@ -115,6 +115,29 @@ def workaround():
     check(L.eval("#logs") == 0, "without the map mod nothing happens")
 
 
+def faults():
+    print("== the H97's random faults")
+    with open(os.path.join(LUA_DIR, "Patches", "UBahnSimBerlin_Gesamt.lua"), encoding="utf-8") as f:
+        source = f.read()
+    L = lj.LuaRuntime(unpack_returned_tuples=True)
+    L.execute(MAP_MOD)
+    L.execute(source)
+    L.execute("""
+        MP_GameMode = { isMultiplayerScenario = function(s) return s ~= nil and s.isMultiplayer end }
+        class = { spawned = 0, checked = 0 }
+        function class._ensureSpawnFaults(self) class.spawned = class.spawned + 1 end
+        function class._checkRuntimeFaults(self, dt) class.checked = class.checked + dt end
+        game.UBahnSimBerlin_Gesamt = { HUnterbau = class }
+        tick(); tick()
+        car = setmetatable({}, { __index = class })
+        function drive() car:_ensureSpawnFaults(); car:_checkRuntimeFaults(1) end
+        g_scenario = { isMultiplayer = true }; drive()
+    """)
+    check(L.eval("class.spawned") == 0 and L.eval("class.checked") == 0, "multiplayer draws none")
+    L.execute("g_scenario = {}; drive()")
+    check(L.eval("class.spawned") == 1 and L.eval("class.checked") == 1, "singleplayer draws them as the map mod does")
+
+
 # ----------------------------------------------------------------------------
 # hints of levers and switches
 
@@ -245,6 +268,7 @@ def main():
     check(files == listed | {"UBahnSimBerlin_Gesamt"} and listed == set(PATCHED),
           "every patch file is in mod.lua and in this test's list")
     workaround()
+    faults()
     hints()
     cab_entry()
     if GAME_LUA:
