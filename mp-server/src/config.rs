@@ -12,6 +12,8 @@
 //! trusted_proxies = ["127.0.0.1", "172.18.0.0/16"]  # reverse proxies whose X-Forwarded-For counts
 //! min_mod_version = "0.9.1"    # turn down players with an older mod
 //! check_map = false            # let players with another version of the map in
+//! required_mods = ["X"]        # mods players need besides those the server finds out itself (mods.rs)
+//! optional_mods = ["Y"]        # mods of repaints that players may do without
 //! idle_takeover = 180          # s until the AI drives for a player who stands at a clear signal, 0: never
 //! idle_take_back = 90          # s until the server takes the train back if that doesn't help, 0: never
 //! wrong_way_take_back = 60     # s until it takes a train back that is not on its route, 0: never
@@ -69,6 +71,10 @@ pub struct FileConfig {
     /// turn down players whose map is not the one of the export (default: yes)
     #[serde(alias = "check_map_mod")]
     pub check_map: Option<bool>,
+    /// mods players need, besides those of the map, the timetables and the repaints
+    pub required_mods: Vec<String>,
+    /// mods of repaints: who doesn't have them sees the original trains
+    pub optional_mods: Vec<String>,
     /// seconds until the AI drives for a player who stands although the signal lets the
     /// train go; 0: never (default: 180)
     pub idle_takeover: Option<u32>,

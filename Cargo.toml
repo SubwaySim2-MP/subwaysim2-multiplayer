@@ -11,3 +11,7 @@ publish = false
 [profile.release]
 opt-level = 3
 debug = false
+
+# checksums of paks with several GB, also in a debug build
+[profile.dev.package.sha2]
+opt-level = 3

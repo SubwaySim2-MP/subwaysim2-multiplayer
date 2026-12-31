@@ -45,6 +45,11 @@ pub fn find_export(map_name: &str, data_dir: &Path) -> Option<PathBuf> {
     newest(data_dirs(data_dir).into_iter().map(|dir| dir.join(&name)))
 }
 
+/// Another file of the host: the newest in the data folder and where the game writes.
+pub fn find_file(name: &str, data_dir: &Path) -> Option<PathBuf> {
+    newest(data_dirs(data_dir).into_iter().map(|dir| dir.join(name)))
+}
+
 pub fn data_path(map_name: &str, data_dir: &Path) -> PathBuf {
     data_dir.join(format!("MP_Data_{}.json", safe_name(map_name)))
 }

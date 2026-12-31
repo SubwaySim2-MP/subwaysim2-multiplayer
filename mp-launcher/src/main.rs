@@ -9,6 +9,7 @@
 //!   mp-launcher info <address>           server info as JSON, ping, URL
 //!   mp-launcher scan                     servers on the LAN
 //!   mp-launcher play <address> --name N [--password PW] [--no-game] [--relay-port P]
+//!   mp-launcher mods [--out FILE]        for hosts: the checksums of the installed mods
 //! MP_GAME_DIR overrides the game folder (Documents/My Games/SubwaySim 2).
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -18,6 +19,7 @@ mod core;
 mod discord;
 mod games;
 mod lang;
+mod mods;
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -39,6 +41,12 @@ enum Command {
     Info { address: String },
     /// list the servers on the LAN
     Scan,
+    /// for hosts: write MP_Mods.toml, the checksums of the mods in the game's Mods folder
+    Mods {
+        /// (default: MP_Mods.toml in Documents/My Games/SubwaySim 2, where the map exports are)
+        #[arg(long, value_name = "FILE")]
+        out: Option<std::path::PathBuf>,
+    },
     /// play on a server without the window (Ctrl+C or closing stdin stops)
     Play {
         address: String,
@@ -73,6 +81,14 @@ async fn headless(cmd: Command) -> Result<(), String> {
             for s in core::scan_lan(Duration::from_millis(1500)).await? {
                 out(format!("{}  {}  map {}  {}/{}  protocol {}", s.addr, s.name, s.map, s.players, s.max_players, s.protocol));
             }
+        }
+        Command::Mods { out: file } => {
+            let game_dir = core::game_dir().ok_or("no game folder")?;
+            let (text, remarks) = mods::checksum_file(&game_dir.join("Mods"))?;
+            let file = file.unwrap_or_else(|| game_dir.join(mods::FILE_NAME));
+            std::fs::write(&file, text).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            remarks.iter().for_each(out);
+            out(format!("Wrote {}", file.display()));
         }
         Command::Play { address, name, no_game, relay_port, password } => {
             let game_dir = core::game_dir().ok_or("no game folder")?;

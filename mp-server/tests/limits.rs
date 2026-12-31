@@ -32,6 +32,7 @@ async fn start_with(afk_kick: f64, max_players: usize) -> (String, std::net::Soc
         trusted_proxies: Default::default(),
         min_mod_version: "0.9.0".into(),
         map_check: None,
+        mods: vec![],
     };
     tokio::spawn(async move { serve(cfg, None).await.unwrap() });
     (format!("ws://127.0.0.1:{ws_port}"), udp)

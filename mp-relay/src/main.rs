@@ -30,6 +30,10 @@ struct Args {
     /// the server's password (or the environment variable MP_PASSWORD)
     #[arg(long, env = "MP_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+    /// the game's Mods folder on this PC, for servers that check mods
+    /// (Documents/My Games/SubwaySim 2/Mods)
+    #[arg(long, value_name = "FOLDER")]
+    mods_dir: Option<std::path::PathBuf>,
 }
 
 fn log(text: impl AsRef<str>) {
@@ -39,12 +43,22 @@ fn log(text: impl AsRef<str>) {
 }
 
 async fn main_async(args: Args) -> Result<(), String> {
+    let mods = match &args.mods_dir {
+        Some(dir) => {
+            log(format!("Reading the mods in {}...", dir.display()));
+            let paks = mp_proto::mods::paks(dir);
+            let names = paks.iter().map(|(name, _)| name.as_str());
+            Some(mp_proto::mods::installed(dir, names, mp_proto::mods::checksum)?)
+        }
+        None => None,
+    };
     let cfg = RelayConfig {
         server: args.server,
         port: args.port,
         bind: args.bind,
         local_only: args.local_only,
         password: args.password.filter(|p| !p.is_empty()),
+        mods,
     };
     log(format!("Relay to {}", mp_relay::server_url(&cfg.server)));
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<mp_relay::RelayEvent>();

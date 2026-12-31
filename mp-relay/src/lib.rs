@@ -22,6 +22,10 @@
 //! `password`: the relay logs in on each new connection (`login`, see mp_proto::auth)
 //! before the game's datagrams go through. A server that wants a password the relay does
 //! not have answers the first datagram with an error and closes: the session reports it.
+//!
+//! `mods`: what the player has of the mods the server needs (mp_proto::mods), said on each
+//! new connection too. If they don't match, the server turns the game down when it joins, so
+//! that the player reads the reason there.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -29,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use mp_proto::mods::Installed;
 use mp_proto::{encode, msg, unframe, Data, HEADER, PROTOCOL_VERSION};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -52,6 +57,8 @@ pub struct RelayConfig {
     pub local_only: bool,
     /// the server's password (None: an open server)
     pub password: Option<String>,
+    /// the player's mods (None: a server that needs none, which may not know the message)
+    pub mods: Option<Vec<Installed>>,
 }
 
 /// What happens, for a log or a status line.
@@ -121,6 +128,22 @@ where
         }
     };
     tokio::time::timeout(CONNECT_TIMEOUT, step).await.map_err(|_| "no answer to the login".to_string())?
+}
+
+/// Tell the server on an open connection which mods the player has. Ok also when they don't
+/// match: the server says so to the game.
+pub async fn report_mods<W>(ws: &mut W, mods: &[Installed]) -> Result<(), String>
+where
+    W: Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    let mods: Vec<_> = mods.iter().map(|m| serde_json::json!({"name": m.name, "sha256": m.sha256, "loose": m.loose})).collect();
+    let step = async {
+        ws.send(Message::Text(serde_json::json!({"type": "mods", "mods": mods}).to_string().into())).await.map_err(|e| e.to_string())?;
+        next_json(ws).await.map(|_| ())
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, step).await.map_err(|_| "no answer about the mods".to_string())?
 }
 
 pub fn server_url(text: &str) -> String {
@@ -307,6 +330,7 @@ async fn session(
     id: u64,
     url: String,
     password: Option<String>,
+    mods: Option<Vec<Installed>>,
     game: SocketAddr,
     udp: Arc<UdpSocket>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -324,6 +348,11 @@ async fn session(
     if let Some(pw) = &password {
         if let Err(e) = login(&mut ws, pw).await {
             return close(format!("login failed: {e}"));
+        }
+    }
+    if let Some(mods) = &mods {
+        if let Err(e) = report_mods(&mut ws, mods).await {
+            return close(e);
         }
     }
     let _ = events.send(RelayEvent::Connected(game));
@@ -458,7 +487,7 @@ pub async fn run(
                         let id = next_id;
                         next_id += 1;
                         let _ = events.send(RelayEvent::Connecting(from));
-                        tokio::spawn(session(id, url.clone(), cfg.password.clone(), from, udp.clone(), rx, ev_tx.clone(), events.clone()));
+                        tokio::spawn(session(id, url.clone(), cfg.password.clone(), cfg.mods.clone(), from, udp.clone(), rx, ev_tx.clone(), events.clone()));
                         Session { id, tx, last: Instant::now() }
                     });
                     s.last = Instant::now();

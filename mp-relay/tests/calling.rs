@@ -27,7 +27,7 @@ async fn calls_a_game() {
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let (calls, calls_rx) = mpsc::unbounded_channel();
     let (_stop, stopped) = watch::channel(false);
-    let cfg = RelayConfig { server: url, port: 0, bind: "0.0.0.0".into(), local_only: true, password: None };
+    let cfg = RelayConfig { server: url, port: 0, bind: "0.0.0.0".into(), local_only: true, password: None, mods: None };
     tokio::spawn(run(cfg, events_tx, Some(calls_rx), stopped));
     assert!(matches!(events.recv().await, Some(RelayEvent::Listening(_))));
 

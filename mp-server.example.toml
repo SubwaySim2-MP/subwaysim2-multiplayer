@@ -57,6 +57,13 @@ web_map = false
 # lets everybody in and only writes the differences to the log.
 # check_map = true
 
+# Players also need the same version of the mods whose checksums are in MP_Mods.toml in the data
+# folder ("mp-launcher mods" writes it on your game PC): those of the map, of the trains in its
+# timetables and of the repaints below. required_mods adds others from that file. Players may do
+# without optional_mods and see the original trains; only mods of repaints can be optional.
+# required_mods = ["SomeMod"]
+# optional_mods = ["MyRepaintMod"]
+
 # A player who stands although the departure time is past and the signal is clear holds up
 # the trains behind. After this many seconds the AI drives the train in the player's game;
 # a minute before, the player is warned. The player can take control again whenever the

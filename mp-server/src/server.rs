@@ -213,14 +213,18 @@ pub struct Config {
     pub min_mod_version: String,
     /// what the players' map must be like
     pub map_check: Option<MapCheck>,
+    /// the mods players need, in these versions
+    pub mods: Vec<mp_proto::mods::Wanted>,
 }
 
-/// Login state of a WebSocket connection (servers with a password).
+/// What a WebSocket connection has shown: the password, the mods.
 #[derive(Default)]
 struct WsAuth {
     /// the challenge sent, until it is answered
     nonce: Option<String>,
     ok: bool,
+    /// the player's mods (servers that need some): why they don't match; None: not said yet
+    mods: Option<Result<(), String>>,
 }
 
 pub struct Server {

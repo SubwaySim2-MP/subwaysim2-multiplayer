@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::games;
 use crate::lang::{german, tr};
+use crate::mods;
 
 /// UDP port of the launcher's relay (the game broadcasts there; LAN servers use 47820)
 pub const RELAY_PORT: u16 = 47830;
@@ -49,35 +50,18 @@ pub fn mod_dir(game_dir: &Path) -> PathBuf {
     game_dir.join("Mods").join(MOD_NAME)
 }
 
-/// Is `file` a pak of the mod `name`? For ours: `SWS2_Multiplayer.pak`, `SWS2_Multiplayer_v1.pak`,
-/// `SWS2_Multiplayer-Windows.pak`; not `SWS2_MultiplayerServerExport_v1.pak` (another mod)
-/// and not `SWS2_Multiplayer_v1.pak.disabled`.
-fn is_pak_of(name: &str, file: &str) -> bool {
-    let Some(rest) = file.strip_prefix(name) else { return false };
-    let Some(rest) = rest.strip_suffix(".pak").or_else(|| rest.strip_suffix(".PAK")) else { return false };
-    rest.is_empty() || rest.starts_with('_') || rest.starts_with('-')
-}
-
 /// Is the mod `name` in `My Games/SubwaySim 2/Mods`, as a pak or a folder?
 pub fn has_mod(game_dir: &Path, name: &str) -> bool {
-    let mods = game_dir.join("Mods");
-    mods.join(name).join("mod.lua").is_file()
-        || std::fs::read_dir(mods).is_ok_and(|entries| {
-            entries.filter_map(Result::ok).any(|e| e.path().is_file() && is_pak_of(name, &e.file_name().to_string_lossy()))
-        })
+    if !mp_proto::mods::is_mod_name(name) {
+        return false;
+    }
+    let dir = game_dir.join("Mods");
+    mp_proto::mods::is_loose(&dir, name) || mp_proto::mods::paks(&dir).iter().any(|(n, _)| n == name)
 }
 
 /// The mod's release pak in `My Games/SubwaySim 2/Mods`, where the game loads mod paks from.
 pub fn installed_pak(game_dir: &Path) -> Option<PathBuf> {
-    let mut paks: Vec<PathBuf> = std::fs::read_dir(game_dir.join("Mods"))
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter(|e| is_pak_of(MOD_NAME, &e.file_name().to_string_lossy()))
-        .map(|e| e.path())
-        .collect();
-    paks.sort();
-    paks.pop()
+    mp_proto::mods::paks(&game_dir.join("Mods")).into_iter().find(|(name, _)| name == MOD_NAME).map(|(_, path)| path)
 }
 
 /// `host`, `host:port`, `ws://host:port/...` -> a WebSocket URL (ws: default port 47820).
@@ -120,6 +104,8 @@ pub struct ServerInfo {
     pub password: bool,
     /// the mod the server's map is from (None: a map of the game)
     pub map_mod: Option<String>,
+    /// the mods it checks (None or empty: it checks none, or is older than that)
+    pub mods: Vec<mods::ServerMod>,
 }
 
 /// One JSON request over a fresh WebSocket connection. Returns the answer, the time from
@@ -499,8 +485,27 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         ))),
     }
 
-    // only a hint: the pak may have another name. The game and the server check the mod itself.
-    if let Some(name) = info.map_mod.as_deref().filter(|n| !n.is_empty() && !has_mod(&opts.game_dir, n)) {
+    let wanted = mods::wanted(&info.mods)?;
+    let installed = if wanted.is_empty() {
+        None
+    } else {
+        say(Report::Step(tr("Comparing your mods with the server's", "Vergleiche deine Mods mit denen des Servers").into()));
+        let (mods_dir, w) = (opts.game_dir.join("Mods"), wanted.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let installed = mods::installed(&mods_dir, &w)?;
+            match mods::complaint(&mods_dir, &w, &installed) {
+                Some(why) => Err(why),
+                None => Ok(installed),
+            }
+        });
+        let installed = read.await.map_err(|e| e.to_string())??;
+        let names: Vec<&str> = installed.iter().map(|m| m.name.as_str()).collect();
+        say(Report::Log(format!("Same version as the server's: {}.", if names.is_empty() { "no mods needed".into() } else { names.join(", ") })));
+        Some(installed)
+    };
+
+    // only a hint, for a server without checksums: the pak may have another name
+    if let Some(name) = info.map_mod.as_deref().filter(|n| wanted.is_empty() && mp_proto::mods::is_mod_name(n) && !has_mod(&opts.game_dir, n)) {
         say(Report::Log(format!(
             "Warning: this server's map needs the mod {name}, and there is no {name}_v1.pak in {}.",
             opts.game_dir.join("Mods").display()
@@ -515,6 +520,7 @@ pub async fn play(opts: PlayOptions, report: mpsc::UnboundedSender<Report>, stop
         bind: "0.0.0.0".into(),
         local_only: true,
         password,
+        mods: installed,
     };
     let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<RelayEvent>();
     let (call_tx, call_rx) = mpsc::unbounded_channel::<SocketAddr>();
@@ -735,18 +741,11 @@ mod tests {
 
     #[test]
     fn mod_paks() {
-        assert!(is_pak_of(MOD_NAME, "SWS2_Multiplayer_v1.pak"));
-        assert!(is_pak_of(MOD_NAME, "SWS2_Multiplayer.pak"));
-        assert!(is_pak_of(MOD_NAME, "SWS2_Multiplayer-Windows.pak"));
-        assert!(!is_pak_of(MOD_NAME, "SWS2_MultiplayerServerExport_v1.pak"));
-        assert!(!is_pak_of(MOD_NAME, "SWS2_Multiplayer_v1.pak.disabled"));
-        assert!(!is_pak_of(MOD_NAME, "SWS2_Multiplayer"));
-
         let game = std::env::temp_dir().join(format!("mp_launcher_paks_{}", std::process::id()));
         let mods = game.join("Mods");
         std::fs::create_dir_all(mods.join(MOD_NAME)).unwrap(); // a loose folder is no pak
         assert_eq!(installed_pak(&game), None);
-        for f in ["SWS2_MultiplayerServerExport_v1.pak", "SWS2_Multiplayer_v1.pak.disabled", "Other_v1.pak"] {
+        for f in ["SWS2_MultiplayerServerExport_v1.pak", "SWS2_Multiplayer_v1.pak.disabled", "SWS2_Multiplayer.pak", "Other_v1.pak"] {
             std::fs::write(mods.join(f), b"").unwrap();
         }
         assert_eq!(installed_pak(&game), None);
@@ -760,6 +759,7 @@ mod tests {
         std::fs::write(mods.join("Loose").join("mod.lua"), b"").unwrap();
         assert!(has_mod(&game, "Loose"));
         assert!(!has_mod(&game.join("nowhere"), "Other"));
+        assert!(!has_mod(&game, "../Mods/Loose") && !has_mod(&game, r".\Loose"), "no names of mods");
         let _ = std::fs::remove_dir_all(&game);
     }
 }

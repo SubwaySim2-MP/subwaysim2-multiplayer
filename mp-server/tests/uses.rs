@@ -358,6 +358,7 @@ fn serve_train(t: Test) -> (String, u16) {
         trusted_proxies: Default::default(),
         min_mod_version: "0.9.0".into(),
         map_check: None,
+        mods: vec![],
     };
     tokio::spawn(async move { serve(cfg, Some(t.w)).await.unwrap() });
     (format!("ws://127.0.0.1:{ws_port}"), train)

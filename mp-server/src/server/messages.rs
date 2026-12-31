@@ -119,6 +119,10 @@ impl Server {
             );
             return;
         }
+        if let Err(reason) = self.check_mods(addr) {
+            reject(self, reason, true);
+            return;
+        }
         match self.cfg.map_check.as_ref().map(|c| c.check_join(&sanitize(data.str("mapCheck"), 64))) {
             Some(Verdict::Reject(reason)) => {
                 reject(self, reason, true);

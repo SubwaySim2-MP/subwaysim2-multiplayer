@@ -18,6 +18,7 @@ pub mod dates;
 pub mod gamedata;
 pub mod json;
 pub mod mapcheck;
+pub mod mods;
 pub mod mapdata;
 pub mod maps;
 pub mod moderation;

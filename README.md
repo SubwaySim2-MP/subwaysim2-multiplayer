@@ -138,6 +138,7 @@ than 0.9.35, which send no key, can't join.
   Hamburg's construction sites) and other signals of a mod's map only show up in the log.
   After an update that changes the map, export it again. `check_map = false` lets everybody
   in and only logs.
+- **Mods:** see [Mods the players need](#mods-the-players-need).
 - **Idle players:** a player who stands although the departure time is past and the signal
   is clear gets a warning, and a minute later the AI drives the train in that player's game,
   until they take control again. At the end of the service, or if they don't answer the summary, the
@@ -181,6 +182,35 @@ than 0.9.35, which send no key, can't join.
   original (the server sends both). The server warns at start about repaints that are not
   in its game data (export the map with the repaint mods installed, so it knows their
   length) and about repaints of another length.
+
+### Mods the players need
+
+A server can make sure that its players have the same version of its mods, so that a train
+has the same length, doors and cab for everybody:
+
+1. Install the mods on your game PC, export the map (see above) and run `mp-launcher mods`.
+   It writes `MP_Mods.toml` with the SHA-256 of each pak in the game's `Mods` folder, next to
+   the map's exports.
+2. Copy `MP_Mods.toml` into the server's data folder, together with the exports.
+
+The server finds out by itself which of these mods it needs: the map's, those of the trains
+in its timetables and those of the repaints. Its log names them at the start. The launcher
+compares them with the player's before it starts the game, and the server turns down who has
+none or another version. After an update of a mod do both steps again.
+
+- `required_mods = ["Name"]` in the config file asks for more mods.
+- `optional_mods = ["Name"]`: players may do without this mod and see the original trains
+  instead, but not have another version of it. Only for mods of repaints.
+- To accept an older version as well, add its checksum to the list in `MP_Mods.toml`:
+  `sha256 = ["new", "old"]`.
+- A mod that isn't in `MP_Mods.toml` is not checked, so without the file everything is as before.
+- Players need a launcher that knows the check (older ones are told so when they join), or
+  `mp-relay --mods-dir <Mods folder>`. A game on the server's own PC that joins without
+  either is not checked.
+- It is there against mix-ups, not against cheating: a changed launcher can claim anything.
+
+A server with mods on one of the game's own maps needs a data folder of its own (`--data-dir`):
+its exports have the same names as those without the mods.
 
 ### Live map
 

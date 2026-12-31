@@ -33,6 +33,7 @@ use mp_proto::version;
 use mp_server::config::FileConfig;
 use mp_server::gamedata::{GameData, NightService};
 use mp_server::mapcheck::MapCheck;
+use mp_server::mods;
 use mp_server::mapdata::MapData;
 use mp_server::proxy::TrustedProxies;
 use mp_server::server::{log, serve, Config};
@@ -293,6 +294,16 @@ async fn main_async(args: Args) -> Result<(), String> {
         ));
     }
 
+    let sums = mods::load(&args.data_dir)?;
+    let (wanted_mods, notes) = mods::wanted(&sums.as_ref().map(|s| s.1.clone()).unwrap_or_default(), &map_name, game.as_ref(), &file);
+    for line in notes {
+        log(line);
+    }
+    if let Some((path, _)) = sums.filter(|_| !wanted_mods.is_empty()) {
+        let names: Vec<String> = wanted_mods.iter().map(|w| format!("{}{}", w.name, if w.optional { " (optional)" } else { "" })).collect();
+        log(format!("Players need the same version of these mods: {} (checksums in {})", names.join(", "), path.display()));
+    }
+
     let world = match (map, game) {
         (Some(map), Some(mut game)) if !args.no_traffic => {
             let (day, minute) = start_time(&args)?;
@@ -335,6 +346,7 @@ async fn main_async(args: Args) -> Result<(), String> {
         trusted_proxies,
         min_mod_version: file.min_mod_version()?,
         map_check,
+        mods: wanted_mods,
     };
     if cfg.password.is_some() && cfg.ws_port == 0 {
         log("The server has a password but no WebSocket port (--ws-port 0): only a game on this PC can join.");

@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{bucket, log, Event, Peer, PeerAddr, Server, WsPeer, LIMIT_DATAGRAMS, LIMIT_JOINS, LIMIT_QUERIES};
 use crate::moderation::{is_local, Bucket, Connections, OpenConnection};
+use crate::mods;
 use crate::proxy::{self, Forwarded, Origin, TrustedProxies};
 use crate::web;
 use crate::world::traffic::State;
@@ -50,6 +51,9 @@ impl Server {
             "password": self.cfg.password.is_some(),
             "mapMod": self.cfg.map_check.as_ref().and_then(|c| c.mod_name.as_deref()),
         });
+        if !self.cfg.mods.is_empty() {
+            v["mods"] = mods::to_json(&self.cfg.mods);
+        }
         if let Some(w) = &self.world {
             let t = &w.traffic;
             let visible = t.trains.values().filter(|tr| !tr.is_hidden());
@@ -176,6 +180,15 @@ impl Server {
                 json!({"type": "challenge", "nonce": nonce})
             }
             Some("auth") => self.on_auth(id, &request),
+            Some("mods") if !self.logged_in(id) => json!({"type": "mods", "ok": false, "error": "this server needs a password"}),
+            Some("mods") => {
+                let result = mods::check(&self.cfg.mods, &request);
+                self.ws_auth.entry(id).or_default().mods = Some(result.clone());
+                match result {
+                    Ok(()) => json!({"type": "mods", "ok": true}),
+                    Err(e) => json!({"type": "mods", "ok": false, "error": e}),
+                }
+            }
             _ => json!({"type": "error", "error": "unknown request"}),
         };
         if let Some(p) = self.ws.get(&id) {

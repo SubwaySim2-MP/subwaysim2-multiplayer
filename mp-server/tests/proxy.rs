@@ -35,6 +35,7 @@ async fn start(trusted: &[&str], password: Option<&str>) -> u16 {
         trusted_proxies: TrustedProxies::parse(trusted).unwrap(),
         min_mod_version: "0.9.0".into(),
         map_check: None,
+        mods: vec![],
     };
     tokio::spawn(async move { serve(cfg, None).await.unwrap() });
     for _ in 0..100 {

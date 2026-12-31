@@ -180,6 +180,21 @@ impl Server {
         }
     }
 
+    /// Does the player at this address have the server's mods? A game on the server's own PC is
+    /// not asked: it can join without the launcher, which is what looks at them.
+    pub(super) fn check_mods(&mut self, addr: PeerAddr) -> Result<(), String> {
+        if self.cfg.mods.is_empty() {
+            return Ok(());
+        }
+        match addr {
+            PeerAddr::Udp(a) if a.ip().is_loopback() || self.own_address(a.ip()) => Ok(()),
+            PeerAddr::Udp(_) => Err("This server checks your mods: join with the multiplayer launcher".into()),
+            PeerAddr::Ws(id) => self.ws_auth.get(&id).and_then(|a| a.mods.clone()).unwrap_or_else(|| {
+                Err("This server checks your mods, and your multiplayer launcher is too old for that: install the current one".into())
+            }),
+        }
+    }
+
     /// Is `ip` one of this PC's addresses? (Read again at most every 5 s: VPN, DHCP.)
     fn own_address(&mut self, ip: IpAddr) -> bool {
         let (set, read) = &mut self.own_addresses;
