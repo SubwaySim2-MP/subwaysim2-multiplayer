@@ -151,10 +151,13 @@ than 0.9.35, which send no key, can't join.
   most, whatever its game reports (`keep_apart = false` allows it). Who drives where the
   train has no way is warned, and loses the train if they aren't back in time
   (`wrong_way_take_back = 60` seconds, 0: never).
+- **Slow driving:** a player who loses five minutes by driving slowly (a warning after three) loses the
+  train (`slow_take_back = 300` seconds, 0: never). It only counts while the train is late and
+  the signals are clear; driving at a normal speed makes up for it.
 - **Jams:** a train of the server that hasn't got on for 10 minutes with no other train in its way is
   taken off the map, so that those behind it can go on; one behind others after 20 minutes. It
   comes back for its next run that it can start on time.
-- **Strikes:** whoever holds up the others with an idle or stray train three times within half
+- **Strikes:** whoever holds up the others with an idle, slow or stray train three times within half
   an hour waits 10 minutes for the next train. `strikes = 3` and `strike_pause = 10` change
   that, 0 switches it off.
 - **Reckless driving:** three offences within half an hour and the player is removed, and can't

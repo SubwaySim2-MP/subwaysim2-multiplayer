@@ -17,6 +17,7 @@
 //! idle_takeover = 180          # s until the AI drives for a player who stands at a clear signal, 0: never
 //! idle_take_back = 90          # s until the server takes the train back if that doesn't help, 0: never
 //! wrong_way_take_back = 60     # s until it takes a train back that is not on its route, 0: never
+//! slow_take_back = 300         # s a player may lose by driving slowly until it does the same, 0: any
 //! strikes = 3                  # held up trains until a player has to wait for the next one, 0: never
 //! strike_pause = 10            # min they wait
 //! driving_offences = 3         # speeding, red signals, wrong cab: this often and a player is removed, 0: never
@@ -48,7 +49,7 @@ use crate::gamedata::{GameData, NightService};
 use crate::moderation::Rules;
 use crate::proxy::TrustedProxies;
 use crate::world::fmt_g;
-use crate::world::traffic::{Repaints, Traffic, IDLE_GRACE, IDLE_TAKEOVER, SPEED_TOLERANCE, STRAY_TIME};
+use crate::world::traffic::{Repaints, Traffic, IDLE_GRACE, IDLE_TAKEOVER, SPEED_TOLERANCE, SLOW_TIME, STRAY_TIME};
 
 pub const DEFAULT_FILE: &str = "mp-server.toml";
 
@@ -87,6 +88,8 @@ pub struct FileConfig {
     /// seconds a player has to come back from where the train has no way until the server
     /// takes it back; 0: never (default: 60)
     pub wrong_way_take_back: Option<u32>,
+    /// seconds a player may lose by driving slowly until the server takes the train back (0: any)
+    pub slow_take_back: Option<u32>,
     /// trains a player may hold up within half an hour until they have to wait for the next
     /// one; 0: any number (default: 3)
     pub strikes: Option<usize>,
@@ -164,6 +167,7 @@ impl FileConfig {
         traffic.idle_takeover = self.idle_takeover.map_or(IDLE_TAKEOVER, f64::from);
         traffic.idle_take_back = self.idle_take_back.map_or(IDLE_GRACE, f64::from);
         traffic.wrong_way_take_back = self.wrong_way_take_back.map_or(STRAY_TIME, f64::from);
+        traffic.slow_take_back = self.slow_take_back.map_or(SLOW_TIME, f64::from);
         traffic.watch_driving = self.rules().driving_offences > 0;
         traffic.speed_tolerance = self.speed_tolerance.map_or(SPEED_TOLERANCE, f64::from);
         traffic.keep_apart = self.keep_apart.unwrap_or(true);
@@ -184,6 +188,10 @@ impl FileConfig {
             lines.push(match t.wrong_way_take_back {
                 s if s > 0.0 => format!("Wrong ways: the train is taken back after {} s", fmt_g(s)),
                 _ => "Wrong ways: the train is not taken back (wrong_way_take_back = 0)".to_string(),
+            });
+            lines.push(match t.slow_take_back {
+                s if s > 0.0 => format!("Slow driving: the train is taken back once it lost {} s that way", fmt_g(s)),
+                _ => "Slow driving: the train is not taken back (slow_take_back = 0)".to_string(),
             });
             if !t.keep_apart {
                 lines.push("Players can drive into other trains (keep_apart = false)".to_string());
@@ -305,7 +313,7 @@ mod tests {
             let value = example.lines().find_map(|l| l.strip_prefix(start.as_str())).unwrap_or_else(|| panic!("{key} is not in the example"));
             format!("{key} = {value}\n")
         };
-        let keys = ["max_players_per_address", "afk_kick", "strikes", "strike_pause", "idle_takeover", "idle_take_back", "wrong_way_take_back", "keep_apart",
+        let keys = ["max_players_per_address", "afk_kick", "strikes", "strike_pause", "idle_takeover", "idle_take_back", "wrong_way_take_back", "slow_take_back", "keep_apart",
             "driving_offences", "speed_tolerance", "kick_pause"];
         let c = FileConfig::parse(&keys.map(line).concat()).unwrap();
         assert_eq!(format!("{:?}", c.rules()), format!("{:?}", Rules::default()));
@@ -314,8 +322,8 @@ mod tests {
         assert_eq!((r.driving_offences, r.kick_pause.as_secs()), (0, 0));
         assert!(FileConfig::parse(&line("trusted_proxies")).unwrap().trusted_proxies().unwrap().is_empty());
         assert_eq!(
-            (c.idle_takeover, c.idle_take_back, c.wrong_way_take_back, c.keep_apart),
-            (Some(IDLE_TAKEOVER as u32), Some(IDLE_GRACE as u32), Some(STRAY_TIME as u32), Some(true))
+            (c.idle_takeover, c.idle_take_back, c.wrong_way_take_back, c.slow_take_back, c.keep_apart),
+            (Some(IDLE_TAKEOVER as u32), Some(IDLE_GRACE as u32), Some(STRAY_TIME as u32), Some(SLOW_TIME as u32), Some(true))
         );
     }
 

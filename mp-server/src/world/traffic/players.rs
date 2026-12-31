@@ -315,6 +315,7 @@ impl Traffic {
         train.player.still = if speed < 0.05 { train.player.still + dt } else { 0.0 };
         self.release_behind(train);
         self.watch_idle(train, dt, now);
+        self.watch_slow(train, real, now);
 
         if train.state == State::Running {
             let s_eoa = train.eoa - train.odo;

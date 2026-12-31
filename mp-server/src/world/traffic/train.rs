@@ -166,6 +166,11 @@ pub(super) struct Player {
     pub(super) room_back: f64,
     /// the signal at the end of its authority, once a player has passed it (odo)
     pub(super) passed_end: Option<f64>,
+    /// s (real time) its driver has lost by driving slowly, whether they were warned, and the odo
+    /// up to which the way counts
+    pub(super) lost: f64,
+    pub(super) lost_warned: bool,
+    pub(super) lost_odo: f64,
     /// speeding, red signals, the wrong cab
     pub(super) driving: Driving,
 }
@@ -189,6 +194,9 @@ impl Player {
             room_odo: f64::INFINITY,
             room_back: PLAYER_BACK,
             passed_end: None,
+            lost: 0.0,
+            lost_warned: false,
+            lost_odo: odo,
             driving: Driving::default(),
         }
     }
@@ -196,6 +204,7 @@ impl Player {
     /// The train goes the other way from here. With a player, that one has to walk to the other cab.
     pub(super) fn train_turned(&mut self, odo: f64, driven: bool) {
         self.furthest = odo;
+        self.lost_odo = odo;
         self.room_odo = f64::INFINITY;
         self.room_back = PLAYER_BACK;
         self.turning = driven.then_some(0.0);

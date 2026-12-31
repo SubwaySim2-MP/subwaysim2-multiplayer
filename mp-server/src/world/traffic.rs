@@ -109,6 +109,7 @@ const PLAYER_BACK: f64 = 3.0; // m: a player's train this far behind its front h
 const PLAYER_BACK_MAX: f64 = 50.0; // m: the furthest it can (the client puts it back 5 m before a red signal it passed)
 pub const IDLE_TAKEOVER: f64 = 180.0; // s (real time) a player's train may stand although it may go (idle_takeover)
 pub const IDLE_GRACE: f64 = 90.0; // s (real time) the AI in its driver's game has to get on, then the server takes the train back (idle_take_back)
+pub const SLOW_TIME: f64 = 300.0; // s (real time) a player may lose by driving slowly, then the server takes the train back (slow_take_back)
 pub const SPEED_TOLERANCE: f64 = 10.0; // km/h a player may be over the limit (speed_tolerance)
 pub const STRAY_TIME: f64 = 60.0; // s (real time) after it to come back, then the server takes the train back (wrong_way_take_back)
 const PAST_EXIT: &str = "stands past its exit signal"; // why a train gets no way out
@@ -166,6 +167,8 @@ pub struct Traffic {
     /// s (real time) a player has to come back from where the train has no way until the server
     /// takes it back, 0: never
     pub wrong_way_take_back: f64,
+    /// s (real time) a player may lose by driving slowly until the server takes the train back, 0: any
+    pub slow_take_back: f64,
     /// speeding, red signals and driving from the wrong cab are offences (driving.rs)
     pub watch_driving: bool,
     /// km/h a player may be over the limit, 0: any speed
@@ -230,6 +233,7 @@ impl Traffic {
             idle_takeover: IDLE_TAKEOVER,
             idle_take_back: IDLE_GRACE,
             wrong_way_take_back: STRAY_TIME,
+            slow_take_back: SLOW_TIME,
             watch_driving: true,
             speed_tolerance: SPEED_TOLERANCE,
             keep_apart: true,

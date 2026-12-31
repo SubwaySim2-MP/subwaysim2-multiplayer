@@ -31,6 +31,11 @@ impl Server {
                 self.tell(addr, &format!("Your train is not on its route. Drive back within {left}, or the server takes it back"));
                 return;
             }
+            Offence::Slow => {
+                log(format!("{name} (train {train_id}) drives very slowly: warned"));
+                self.tell(addr, "You are driving very slowly and hold up other trains. Drive faster, or the server takes your train back");
+                return;
+            }
             Offence::Warning(fault) => {
                 log(format!("{name} (train {train_id}) {}: warned", does(fault)));
                 self.tell(addr, warning(fault));
@@ -40,6 +45,7 @@ impl Server {
             Offence::Idle => "doesn't drive on",
             Offence::Stalled => "still doesn't get on",
             Offence::Lost => "is not on its route",
+            Offence::TooSlow => "was driven too slowly and held up others",
         };
         log(format!("{name}'s train {train_id} {why}"));
         // what follows a warning that counted already doesn't count again

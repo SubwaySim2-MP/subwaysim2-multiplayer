@@ -78,7 +78,11 @@ web_map = false
 # back, then the server takes the train back. 0: the player keeps it.
 # wrong_way_take_back = 60
 
-# A player whose trains held up the others this often within half an hour (the two cases
+# A player who drives so slowly that a late train loses this many seconds, although the signals
+# are clear, loses it (with a warning before). 0: the player keeps it.
+# slow_take_back = 300
+
+# A player whose trains held up the others this often within half an hour (the cases
 # above) loses the train and has to wait this many minutes for the next one. 0 for either
 # switches it off.
 # strikes = 3

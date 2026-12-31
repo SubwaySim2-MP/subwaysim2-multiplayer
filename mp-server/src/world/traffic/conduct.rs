@@ -11,6 +11,9 @@ const IDLE_WARNING: f64 = 60.0; // s before that its driver is warned
 const IDLE_PROGRESS: f64 = 100.0; // m a train has to get on for its driver not to count as idle: creeping is no driving
 const IDLE_SPEED: f64 = 1.0; // m/s: at this speed the time stands still until it has got that far
 const TURN_TIME: f64 = 120.0; // s (real time) a player has for changing ends besides the walk, before standing counts
+const FAIR_SHARE: f64 = 0.5; // of the speed limit a player drives on average, with starting and braking: slower loses time
+const FAIR_LEAST: f64 = 2.0; // m/s: at least
+const SLOW_WARNING: f64 = 0.6; // of the time a player may lose: a warning
 const STRAY_DISTANCE: f64 = 50.0; // m a player may drive where the train has no way before a warning
 
 /// What a player does with a train that holds up others, or drives it badly (`Traffic::offences`).
@@ -24,6 +27,10 @@ pub enum Offence {
     Astray,
     /// still does: the server should take it back
     Lost,
+    /// drives so slowly that the train is late: a warning
+    Slow,
+    /// still does: the server should take it back
+    TooSlow,
     /// drives badly: a warning
     Warning(Fault),
     /// still does, or passed a red signal: it counts
@@ -83,6 +90,39 @@ impl Traffic {
         let shown = train.signal_routes.iter().filter(|e| e.odo > train.odo && now < e.clear_at).map(|e| e.odo);
         let room = shown.fold(train.eoa, f64::min) - train.odo;
         room > DEPARTURE_SIGNAL_RANGE || train.target.is_some_and(|t| t > PLAYER_STOP_TOLERANCE && room >= t - 0.5)
+    }
+
+    /// A player who drives, but far too slowly (`watch_idle` only sees who hardly moves). What counts is
+    /// the time lost while the signals are clear and the train is late; driving well makes up for
+    /// it. A delay it had before, and waiting for others, are not its driver's.
+    pub(super) fn watch_slow(&mut self, train: &mut Train, real: f64, now: f64) {
+        let metres = (train.odo - train.player.lost_odo).max(0.0);
+        train.player.lost_odo = train.player.lost_odo.max(train.odo); // back and forth is no way
+        let by_ai = train.player.relieved.is_some() || train.player.driving.cab.is_some_and(|c| c.by_ai);
+        if self.slow_take_back <= 0.0 || train.stop_index < train.n_real() && now <= train.stop_departure(train.stop_key()) {
+            (train.player.lost, train.player.lost_warned) = (0.0, false);
+            return;
+        }
+        if by_ai || train.player.turning.is_some() || train.player.stray_for.is_some() {
+            return;
+        }
+        let may_go = if self.may_go(train, now) { real } else { 0.0 };
+        let fair = (self.current_limit(train) * FAIR_SHARE).max(FAIR_LEAST);
+        let before = train.player.lost;
+        let lost = (before + may_go - metres / fair).max(0.0);
+        train.player.lost = lost;
+        let limit = self.slow_take_back;
+        if lost == 0.0 {
+            train.player.lost_warned = false;
+        }
+        let what = if before < limit && lost >= limit {
+            Offence::TooSlow
+        } else if lost >= limit * SLOW_WARNING && !std::mem::replace(&mut train.player.lost_warned, true) {
+            Offence::Slow
+        } else {
+            return;
+        };
+        self.offences.push((train.driver.unwrap_or(0), train.id, what));
     }
 
     /// A player whose train doesn't get on although it may go: first a warning, then the
@@ -153,6 +193,56 @@ mod tests {
     use super::super::testing::{berlin, city};
     use super::super::train::Doors;
     use super::super::{IDLE_GRACE, IDLE_TAKEOVER};
+
+    /// Who crawls along at 5 km/h is no idle player, but holds up everybody: warned, then the
+    /// train is taken back. Driving well, being on time, waiting at signals and the AI in the
+    /// player's game never count.
+    #[test]
+    #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
+    fn slow_drivers_lose_the_train() {
+        for name in ["Berlin", "Hamburg", "mods.UBahnSimBerlin_Gesamt.Berlin_Grossprofil"] {
+            let Some(mut tr) = city(name, 7.0 * 60.0) else {
+                println!("SKIP: no {name} data");
+                continue;
+            };
+            let step = |tr: &mut Traffic| {
+                tr.clock.advance(0.5);
+                tr.update(0.5);
+            };
+            for _ in 0..240 {
+                step(&mut tr);
+            }
+            let ids: Vec<u16> = tr.trains.values().filter(|t| t.state == State::Dwell && !t.is_hidden() && !t.turn_pending && t.has_way_on()).map(|t| t.id).collect();
+            let drivers: Vec<(u16, u16)> = ids.into_iter().zip(1..).filter(|&(id, player)| tr.take_over(id, player).0).collect();
+            assert!(drivers.len() >= 4, "{name}: {}", drivers.len());
+            let mut seen: HashMap<u16, Vec<(Offence, f64)>> = HashMap::new();
+            let start = tr.clock.minutes;
+            for _ in 0..(25 * 60 * 2) {
+                for &(id, n) in &drivers {
+                    let Some(t) = tr.trains.get(&id).filter(|t| t.driver.is_some() && t.state != State::Done) else { continue };
+                    // every second one crawls, the others drive as the AI would, some 20 s late from each stop
+                    let most = if n % 2 == 0 { 5.0 / 3.6 } else { f64::INFINITY };
+                    let speed = if t.state == State::Running { tr.allowed_speed(t, 0.5).0.min(t.speed + 0.4).min(most) } else { 0.0 };
+                    let at = tr.pos_at(t, speed * 0.5).unwrap_or(t.front);
+                    let doors = t.stands_open();
+                    tr.player_report(id, n, at.0, at.1, speed, doors);
+                }
+                step(&mut tr);
+                for (_, id, what) in std::mem::take(&mut tr.offences) {
+                    if matches!(what, Offence::Slow | Offence::TooSlow) {
+                        seen.entry(id).or_default().push((what, tr.clock.minutes - start));
+                        if what == Offence::TooSlow {
+                            tr.hand_back(id, None);
+                        }
+                    }
+                }
+            }
+            println!("{name}: {} drivers, {seen:?}", drivers.len());
+            let crawling: Vec<u16> = drivers.iter().filter(|d| d.1 % 2 == 0).map(|d| d.0).collect();
+            assert!(seen.keys().all(|id| crawling.contains(id)), "{name}: a good driver");
+            assert!(seen.values().filter(|s| s.len() == 2 && s[0].0 == Offence::Slow && s[1].0 == Offence::TooSlow).count() >= 1, "{name}");
+        }
+    }
 
     /// Closing the doors, changing ends, the next trip from the same platform and the place
     /// before a red signal are as the game's AI has them.

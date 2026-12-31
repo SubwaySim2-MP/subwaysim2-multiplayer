@@ -171,7 +171,7 @@ mod tests {
 
     /// Trains that players took over at a stop and may drive on from, on their way already.
     fn drivers(tr: &mut Traffic) -> Vec<(u16, u16)> {
-        tr.idle_takeover = 0.0;
+        (tr.idle_takeover, tr.slow_take_back) = (0.0, 0.0);
         for _ in 0..600 {
             step(tr);
         }
