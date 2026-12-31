@@ -138,6 +138,20 @@ impl Server {
         answer
     }
 
+    /// What the player with this key does (`web::player_json`), null: nobody here has it. The
+    /// key is the player's own (PLAYER_KEY), so nobody can ask about somebody else.
+    fn about(&self, key: &str) -> Value {
+        let key = key.to_ascii_lowercase();
+        // the newest, if an old connection of the same game is still there
+        let Some(peer) = self.peers.values().filter(|p| p.key.as_deref() == Some(key.as_str())).max_by_key(|p| p.id) else {
+            return Value::Null;
+        };
+        match &self.world {
+            Some(world) => web::player_json(world, peer.id, self.avatars.place(peer.id)),
+            None => json!({}),
+        }
+    }
+
     pub(super) fn on_query(&mut self, id: u64, text: &str) {
         let request: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         if let Some(kind @ ("map" | "live")) = request.get("type").and_then(Value::as_str) {
@@ -148,7 +162,13 @@ impl Server {
             return;
         }
         let answer = match request.get("type").and_then(Value::as_str) {
-            Some("info") => self.info(),
+            Some("info") => {
+                let mut info = self.info();
+                if let Some(key) = request.get("key").and_then(Value::as_str) {
+                    info["you"] = self.about(key);
+                }
+                info
+            }
             Some("challenge") => {
                 use rand::Rng as _;
                 let nonce = mp_proto::auth::nonce_from(&rand::thread_rng().gen::<[u8; 32]>());

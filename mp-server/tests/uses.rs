@@ -55,7 +55,7 @@ impl Test {
         let data = json!({ "format": "SWS2_Multiplayer.gamedata", "version": 1, "mapName": "Line",
             "timetables": { "1": { "line": "U9", "departureTime": START, "trainCompositions": { "T": 1 }, "stops": [stop("A", 0.0), stop("B", 3.0)] } },
             "stations": { "A": { "nameFull": "Anfang" }, "B": { "nameFull": "Bahnhof" } },
-            "compositions": { "T": { "length": 100.0, "vmax": 70 } } });
+            "compositions": { "T": { "length": 100.0, "vmax": 70, "title": "T / 1" } } });
         let mut data = GameData::from_value(&data, "test".into()).unwrap();
         let off = data.mark_off_map(&map);
         assert!(off.is_empty(), "{off:?}");
@@ -355,6 +355,54 @@ fn serve_train(t: Test) -> (String, u16) {
     };
     tokio::spawn(async move { serve(cfg, Some(t.w)).await.unwrap() });
     (format!("ws://127.0.0.1:{ws_port}"), train)
+}
+
+/// The launcher's Discord presence: an info query with the player's key says what that player
+/// does, one without it says nothing about anybody.
+#[tokio::test]
+async fn what_a_player_does_is_told_to_who_has_the_key() {
+    async fn info(url: &str, key: Option<&str>) -> serde_json::Value {
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let mut request = json!({"type": "info"});
+        if let Some(key) = key {
+            request["key"] = key.into();
+        }
+        ws.send(Message::Text(request.to_string().into())).await.unwrap();
+        let Some(Ok(Message::Text(answer))) = ws.next().await else { panic!("no answer") };
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    let (url, train) = serve_train(Test::new());
+    let key = Some("0123456789ABCDEF0123456789abcdef");
+    assert!(info(&url, key).await["you"].is_null(), "not on the server yet");
+
+    let mut player = Client::join(&url, 1).await;
+    player.read(0.3).await;
+    assert!(info(&url, None).await.get("you").is_none());
+    assert!(info(&url, Some("ffffffffffffffffffffffffffffffff")).await["you"].is_null());
+    assert_eq!(info(&url, key).await["you"], json!({}), "on the server, nowhere to name");
+
+    let avatar = |seq: i64, state: i64, x: f64| {
+        let d = Data::new().with("seq", seq).with("state", state).with("x", x).with("y", 3.0).with("z", 11.0).with("yaw", 0.0).with("speed", 0.0);
+        let d = d.with("trainId", if state > 1 { train as i64 } else { 0 }).with("car", 0).with("segment", 0).with("distance", 0.0);
+        d.with("lx", 0.0).with("ly", 0.0).with("lz", 0.0).with("lyaw", 0.0)
+    };
+    for (seq, state, x, you, what) in [
+        (1, 1, 9000.0, json!({"onFoot": true}), "on foot, far from any platform"),
+        (2, 2, 310.0, json!({"riding": true}), "in a train"),
+        (3, 1, 310.0, json!({"station": "A"}), "on foot at A"),
+    ] {
+        player.send(msg::PLAYER_AVATAR, avatar(seq, state, x), false).await;
+        player.read(0.3).await;
+        assert_eq!(info(&url, key).await["you"], you, "{what}");
+    }
+
+    assert_eq!(player.take_over(train).await, None);
+    let you = info(&url, key).await["you"].clone();
+    let driving = &you["driving"];
+    assert_eq!((&driving["to"], &driving["next"], &driving["atStation"]), (&json!("B"), &json!("A"), &json!(true)), "{you}");
+    assert_eq!(driving["type"], "T / 1", "{you}");
+    assert!(driving["line"].is_string() && driving["delay"].is_number() && driving["course"].is_number(), "{you}");
 }
 
 /// Whose map is loading may be silent for long, so they can do nothing with the trains; and who

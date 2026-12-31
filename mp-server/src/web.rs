@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::avatars::Place;
 use crate::mapdata::MapData;
 use crate::world::traffic::{CarDraw, Doors, State, Train};
 use crate::world::{weather_name, World};
@@ -349,6 +350,74 @@ pub fn live_json(world: &World, players: &[(u16, String)]) -> Value {
         "trains": trains,
         "signals": signals,
     })
+}
+
+// -- one player -------------------------------------------------------------------------
+
+// `station_at` is from PaiinzZ's fork.
+
+/// m: how far from the middle of a platform's track a player still counts as at the station
+const AT_STATION: f64 = 60.0;
+
+fn distance_to_line(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let length = d[0] * d[0] + d[1] * d[1];
+    let t = if length > 0.0 { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / length).clamp(0.0, 1.0) } else { 0.0 };
+    (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1])
+}
+
+/// The station a player at `p` (map coordinates) is at: the nearest passengers' platform.
+fn station_at(world: &World, p: [f64; 2]) -> Option<&String> {
+    let map = &world.traffic.map;
+    let public = &world.traffic.layout.passenger_platforms;
+    let mut best: Option<(f64, &String)> = None;
+    for (name, station) in &map.stations {
+        for platform in station.platforms.iter().filter(|q| public.contains(&(name.clone(), q.number.clone()))) {
+            let ends: Vec<[f64; 2]> =
+                (1..=2).filter_map(|d| platform.stop_point(d, None)).filter_map(|(seg, dist)| map.position(seg, dist)).collect();
+            let (Some(&a), Some(&b)) = (ends.first(), ends.last()) else { continue };
+            let d = distance_to_line(p, a, b);
+            if d <= AT_STATION && best.is_none_or(|(least, _)| d < least) {
+                best = Some((d, name));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// The train's type as the game names it, "" if the game data doesn't say. A repaint the data
+/// doesn't know is named like the composition it replaces.
+fn type_title<'a>(world: &'a World, train: &Train) -> &'a str {
+    let known = &world.traffic.data.compositions;
+    [&train.composition, &train.base_composition].into_iter().find_map(|c| known.get(c)?.title.as_deref()).unwrap_or("")
+}
+
+/// The "you" of an info answer, for the launcher's Discord presence: what one player does.
+/// `{"driving": {...}}`, `{"riding": true}` in a train, `{"station": name}` on foot at one,
+/// `{"onFoot": true}` on foot elsewhere, `{}` if nothing says where (the map is loading).
+pub fn player_json(world: &World, player: u16, place: Option<Place>) -> Value {
+    if let Some(train) = world.traffic.trains.values().find(|t| t.driver == Some(player)) {
+        let trip = train.trip().or(train.chain.last());
+        let to = trip.and_then(|t| t.real.last().map(|&i| world.station_name(&t.stops[i].station)));
+        return json!({"driving": {
+            "line": trip.map(|t| t.line.as_str()).unwrap_or(""),
+            "to": to,
+            // the stop it stands at or runs to
+            "next": train.stop().map(|s| world.station_name(&s.station)),
+            "atStation": train.state == State::Dwell,
+            "delay": round(delay_now(train, world.clock().minutes), 10.0),
+            "type": type_title(world, train),
+            "course": train.course,
+        }});
+    }
+    match place {
+        Some(p) if p.train_id.is_some() => json!({"riding": true}),
+        Some(p) => match station_at(world, [p.at[0], p.at[1]]) {
+            Some(station) => json!({"station": world.station_name(station)}),
+            None => json!({"onFoot": true}),
+        },
+        None => json!({}),
+    }
 }
 
 #[cfg(test)]
