@@ -304,11 +304,11 @@ impl World {
         self.relay.interest(player_id, d, |id| trains.get(&id).and_then(|t| t.driver))
     }
 
-    fn door_repeats(&mut self) -> Vec<Out> {
+    fn repeats(&mut self) -> Vec<Out> {
         let trains = &self.traffic.trains;
         self.uses.retain(|id| trains.contains_key(&id));
         self.uses.close_cab_doors(|id| trains.get(&id).is_some_and(|t| t.stands_open()));
-        self.relay.door_repeats(|id| trains.get(&id).is_some_and(|t| t.driver.is_some()))
+        self.relay.repeats(|id| trains.get(&id).and_then(|t| t.driver))
     }
 
     // -- messages --------------------------------------------------------------------------
@@ -400,7 +400,7 @@ impl World {
         }
         if self.next_doors.is_none_or(|t| now >= t) {
             self.next_doors = Some(now + std::time::Duration::from_secs_f64(DOORS_INTERVAL));
-            out.extend(self.door_repeats());
+            out.extend(self.repeats());
         }
         Some(out)
     }

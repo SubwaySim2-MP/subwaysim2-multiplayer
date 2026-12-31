@@ -82,14 +82,23 @@ impl Bucket {
         self.take_at(Instant::now())
     }
 
+    /// The same for something that counts `n` times (bytes); more than `burst` never fits.
+    pub fn take_many(&mut self, n: f64) -> bool {
+        self.take_many_at(n, Instant::now())
+    }
+
     fn take_at(&mut self, now: Instant) -> bool {
+        self.take_many_at(1.0, now)
+    }
+
+    pub(crate) fn take_many_at(&mut self, n: f64, now: Instant) -> bool {
         let passed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = self.last.max(now);
         self.left = (self.left + passed * self.rate).min(self.burst);
-        if self.left < 1.0 {
+        if self.left < n {
             return false;
         }
-        self.left -= 1.0;
+        self.left -= n;
         true
     }
 }

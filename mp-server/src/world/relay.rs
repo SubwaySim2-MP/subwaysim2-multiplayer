@@ -4,17 +4,29 @@
 //!
 //! Knows nothing of the traffic: the world passes who drives a train.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mp_proto::{msg, Data, Val};
 
 use super::traffic::DriverCab;
 use super::Out;
+use crate::moderation::Bucket;
 
 pub const VEHICLE_CHUNK_BYTES: usize = 900; // entries per TRAIN_VEHICLE at most this big
 /// Values kept per train at most, as `VehicleState::size` counts them: about 10,000, many times
 /// what a train has.
 const VEHICLE_STATE_BYTES: usize = 1024 * 1024;
+/// What a driver may have passed on at once, as (per second, at once). The mod looks at the doors
+/// ten times a second, and they rarely change more than a few times in a row. What is too much
+/// isn't lost: the others get the newest state a little later (`repeats`).
+const LIMIT_DOORS: (f64, f64) = (5.0, 50.0);
+/// Bytes of lights, cabs and announcements: a train in use needs a few thousand a second, all of
+/// one at once some ten thousand.
+const LIMIT_VEHICLE: (f64, f64) = (30_000.0, 500_000.0);
+/// what a message counts besides its entries
+const VEHICLE_MESSAGE_BYTES: usize = 100;
+/// Cars in a door report at most: far more than a train has.
+const MAX_CARS: usize = 32;
 
 /// The driver's last value of something on its train (PLAYER_VEHICLE, levels 1 and 2).
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +43,8 @@ struct VehicleState {
     values: BTreeMap<(u8, String), VehicleValue>,
     /// sum of `size`
     bytes: usize,
+    /// changes held back (LIMIT_VEHICLE): whoever sees the train gets the value as it is then
+    waiting: BTreeSet<(u8, String)>,
 }
 
 impl VehicleState {
@@ -51,6 +65,18 @@ impl VehicleState {
     }
 }
 
+/// What a player may still have passed on.
+struct Budget {
+    doors: Bucket,
+    vehicle: Bucket,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self { doors: Bucket::new(LIMIT_DOORS.0, LIMIT_DOORS.1), vehicle: Bucket::new(LIMIT_VEHICLE.0, LIMIT_VEHICLE.1) }
+    }
+}
+
 #[derive(Default)]
 pub struct Relay {
     /// The last door state each player's train reported (TRAIN_DOORS), repeated for lost
@@ -63,6 +89,8 @@ pub struct Relay {
     vehicle: HashMap<u16, VehicleState>,
     /// Per player: train -> how much of it they see (INTEREST: 1 outside, 2 cabs)
     interest: HashMap<u16, HashMap<u16, u8>>,
+    /// per player who drives
+    budgets: HashMap<u16, Budget>,
 }
 
 /// The level a player must see of a train to get entries of `level` (3: events, as 1).
@@ -74,13 +102,18 @@ fn needed_level(level: u8) -> u8 {
     }
 }
 
+/// What an entry takes up in a message.
+fn entry_size(e: &Data) -> usize {
+    1 + e.str("key").len() + 1 + 4 + e.str("text").len() + 1
+}
+
 /// TRAIN_VEHICLE messages for these entries, each at most VEHICLE_CHUNK_BYTES.
 fn vehicle_messages(train_id: u16, level: u8, entries: Vec<Data>) -> Vec<Data> {
     let mut out = Vec::new();
     let mut current: Vec<Data> = Vec::new();
     let mut size = 0;
     for e in entries {
-        let s = 1 + e.str("key").len() + 1 + 4 + e.str("text").len() + 1;
+        let s = entry_size(&e);
         if !current.is_empty() && (size + s > VEHICLE_CHUNK_BYTES || current.len() >= 255) {
             out.push(std::mem::take(&mut current));
             size = 0;
@@ -128,10 +161,11 @@ impl Relay {
 
     /// PLAYER_DOORS from `player_id` (`driver`: who drives that train): passed on to
     /// everyone as TRAIN_DOORS, reliably when a door changed. Older states (by `seq`) and
-    /// reports from anyone else are dropped.
+    /// reports from anyone else are dropped. Too many (LIMIT_DOORS) are only kept, `repeats`
+    /// passes the last one on.
     pub fn doors(&mut self, driver: Option<u16>, player_id: u16, d: &Data) -> Vec<Out> {
         let train_id = d.int("trainId") as u16;
-        if driver != Some(player_id) {
+        if driver != Some(player_id) || d.list("cars").len() > MAX_CARS {
             return Vec::new();
         }
         let seq = d.int("seq") as u16;
@@ -150,6 +184,9 @@ impl Relay {
             .with("distance", d.num("distance"))
             .with("cars", Val::List(d.list("cars").to_vec()));
         self.doors.insert(train_id, msg.clone());
+        if !self.budgets.entry(player_id).or_default().doors.take() {
+            return Vec::new();
+        }
         self.passed_on.insert(train_id);
         vec![Out { t: msg::TRAIN_DOORS, data: msg, reliable: changed, to: None }]
     }
@@ -179,7 +216,8 @@ impl Relay {
     }
 
     /// PLAYER_VEHICLE from `player_id`: levels 1 and 2 are kept; passed on as TRAIN_VEHICLE
-    /// to the players who see that much of the train (events: who sees it at all).
+    /// to the players who see that much of the train (events: who sees it at all). Beyond
+    /// LIMIT_VEHICLE, `repeats` passes the kept values on later; events are left out.
     pub fn vehicle(&mut self, driver: Option<u16>, player_id: u16, d: &Data) -> Vec<Out> {
         let train_id = d.int("trainId") as u16;
         if driver != Some(player_id) {
@@ -210,6 +248,21 @@ impl Relay {
         }
         let to = self.watchers(train_id, player_id, needed_level(level));
         if to.is_empty() {
+            return Vec::new();
+        }
+        let bytes = VEHICLE_MESSAGE_BYTES + entries.iter().map(entry_size).sum::<usize>();
+        let allowed = self.budgets.entry(player_id).or_default().vehicle.take_many(bytes as f64);
+        if let Some(state) = self.vehicle.get_mut(&train_id).filter(|_| level <= 2) {
+            for e in &entries {
+                let id = (e.int("car") as u8, e.str("key").to_string());
+                if allowed {
+                    state.waiting.remove(&id);
+                } else if state.values.contains_key(&id) {
+                    state.waiting.insert(id);
+                }
+            }
+        }
+        if !allowed {
             return Vec::new();
         }
         vehicle_messages(train_id, level, entries)
@@ -262,12 +315,51 @@ impl Relay {
 
     pub fn player_left(&mut self, player_id: u16) {
         self.interest.remove(&player_id);
+        self.budgets.remove(&player_id);
+    }
+
+    /// Once a second: door states again, and what was held back. `driver_of`: who drives a train.
+    pub fn repeats(&mut self, driver_of: impl Fn(u16) -> Option<u16>) -> Vec<Out> {
+        let mut out = self.door_repeats(|id| driver_of(id).is_some());
+        let mut ids: Vec<u16> = self.vehicle.iter().filter(|(_, s)| !s.waiting.is_empty()).map(|(id, _)| *id).collect();
+        ids.sort();
+        for id in ids {
+            if let Some(driver) = driver_of(id) {
+                out.extend(self.held_back(id, driver));
+            }
+        }
+        out
+    }
+
+    /// The values of a train that were held back, as many as may be passed on now.
+    fn held_back(&mut self, train_id: u16, driver: u16) -> Vec<Out> {
+        let budget = &mut self.budgets.entry(driver).or_default().vehicle;
+        let Some(state) = self.vehicle.get_mut(&train_id) else { return Vec::new() };
+        let mut by_level: [Vec<Data>; 2] = Default::default();
+        while let Some((car, key)) = state.waiting.first().cloned() {
+            if let Some(v) = state.values.get(&(car, key.clone())) {
+                let e = Data::new().with("car", car).with("key", key.as_str()).with("num", v.num).with("text", v.text.as_str());
+                if !budget.take_many(entry_size(&e) as f64) {
+                    break;
+                }
+                by_level[usize::from(v.level == 2)].push(e);
+            }
+            state.waiting.pop_first();
+        }
+        let mut out = Vec::new();
+        for (level, entries) in (1u8..).zip(by_level) {
+            let to = self.watchers(train_id, driver, level);
+            if !to.is_empty() {
+                out.extend(vehicle_messages(train_id, level, entries).into_iter().map(|d| Out::reliable_to(msg::TRAIN_VEHICLE, d, to.clone())));
+            }
+        }
+        out
     }
 
     /// The door states of the players' trains again, where the driver didn't do so itself since
     /// the last call: its game sends them once a second, and stands still at times. (Forgets
     /// trains no player drives.)
-    pub fn door_repeats(&mut self, driven: impl Fn(u16) -> bool) -> Vec<Out> {
+    fn door_repeats(&mut self, driven: impl Fn(u16) -> bool) -> Vec<Out> {
         self.doors.retain(|id, _| driven(*id));
         self.vehicle.retain(|id, _| driven(*id));
         let passed_on = std::mem::take(&mut self.passed_on);
@@ -388,6 +480,62 @@ mod tests {
         r.player_left(9);
         let out = r.vehicle(Some(5), 5, &vehicle(1, vec![entry(1, "hF1", 1.0)]));
         assert_eq!(targets(&out), vec![Some(vec![11, 12])], "a player who left gets nothing");
+    }
+
+    #[test]
+    fn too_many_door_changes_wait() {
+        let mut r = Relay::default();
+        let sent = (0..500).filter(|i| !r.doors(Some(5), 5, &doors(i + 1, i % 9)).is_empty()).count();
+        assert!((50..60).contains(&sent), "{sent}");
+        r.repeats(|_| Some(5)); // passed on in the last second
+        let out = r.repeats(|_| Some(5));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data.list("cars")[0].int("right"), 499 % 9, "the newest state gets there");
+        // another driver has a budget of their own, and a player who comes back a new one
+        let other = |seq| doors(seq, 3).with("trainId", 8);
+        assert!(!r.doors(Some(6), 6, &other(1)).is_empty());
+        // no train is that long
+        let long = Data::new().with("trainId", 9).with("seq", 1).with("cars", Val::List(vec![Data::new(); MAX_CARS + 1]));
+        assert!(r.doors(Some(6), 6, &long).is_empty() && !r.doors.contains_key(&9));
+    }
+
+    #[test]
+    fn too_many_vehicle_changes_wait() {
+        let mut r = Relay::default();
+        let driver = |_: u16| Some(5);
+        r.interest(9, &interest(&[(7, 1)]), driver);
+        r.interest(10, &interest(&[(7, 2)]), driver);
+        let text = "x".repeat(1000);
+        let big = |n: usize| {
+            let e = |level: usize| Data::new().with("car", 1).with("key", format!("k{level}")).with("num", n).with("text", text.as_str());
+            [vehicle(1, vec![e(1)]), vehicle(2, vec![e(2)])]
+        };
+        let sent = (0..2000).flat_map(big).filter(|d| !r.vehicle(Some(5), 5, d).is_empty()).count();
+        assert!((400..600).contains(&sent), "{sent} of 4000");
+        assert_eq!(r.vehicle[&7].waiting.len(), 2);
+        // as soon as there is room again: the newest values, each to who sees them, once
+        r.budgets.clear();
+        let out = r.repeats(driver);
+        let got: Vec<_> = out.iter().map(|o| (o.to.clone().unwrap(), o.data.int("level"), o.data.list("entries")[0].num("num"))).collect();
+        assert_eq!(got, vec![(vec![9, 10], 1, 1999.0), (vec![10], 2, 1999.0)]);
+        assert!(r.repeats(driver).is_empty());
+        // nobody near: nothing counts
+        let mut r = Relay::default();
+        (0..2000).flat_map(big).for_each(|d| assert!(r.vehicle(Some(5), 5, &d).is_empty()));
+        assert!(r.budgets.is_empty() && r.vehicle[&7].waiting.is_empty());
+    }
+
+    #[test]
+    fn a_busy_driver_stays_below_the_limits() {
+        // ten minutes: doors of eight cars changing twice a second, 60 values four times a second
+        let (mut doors, mut vehicle) = (Bucket::new(LIMIT_DOORS.0, LIMIT_DOORS.1), Bucket::new(LIMIT_VEHICLE.0, LIMIT_VEHICLE.1));
+        let start = std::time::Instant::now();
+        assert!(vehicle.take_many_at(200_000.0, start), "all of a train at once");
+        for i in 0..2400 {
+            let now = start + std::time::Duration::from_millis(250 * i);
+            assert!(i % 2 == 1 || doors.take_many_at(1.0, now));
+            assert!(vehicle.take_many_at((VEHICLE_MESSAGE_BYTES + 60 * 40) as f64, now));
+        }
     }
 
     #[test]
