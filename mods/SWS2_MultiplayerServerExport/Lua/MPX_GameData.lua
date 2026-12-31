@@ -977,6 +977,10 @@ function MPX_GameData:run(state)
 	for _, name in ipairs(missing) do
 		table.insert(warnings, string.format("composition %s has no length", name));
 	end;
+	-- MPX_Main only counts them on screen and sends the player here
+	for _, text in ipairs(warnings) do
+		log("warning: %s", text);
+	end;
 
 	local lines = {};
 	for key, value in pairs(extra) do
