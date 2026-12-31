@@ -266,8 +266,23 @@ fn nobody_holds_a_train() {
 
 // -- over a connection --------------------------------------------------------------------
 
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connects, also to a server that was only just started and doesn't listen yet.
+async fn connect(url: &str) -> Socket {
+    let mut tries = 0;
+    loop {
+        match tokio_tungstenite::connect_async(url).await {
+            Ok((ws, _)) => return ws,
+            Err(e) if tries > 100 => panic!("no server at {url}: {e}"),
+            Err(_) => tries += 1,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 struct Client {
-    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ws: Socket,
     seq: u16,
     /// reliable messages that came in: sent again when the answer was late
     seen: HashSet<u16>,
@@ -275,16 +290,7 @@ struct Client {
 
 impl Client {
     async fn join(url: &str, nonce: i64) -> Client {
-        let mut tries = 0;
-        let ws = loop {
-            match tokio_tungstenite::connect_async(url).await {
-                Ok((ws, _)) => break ws,
-                Err(e) if tries > 100 => panic!("no server at {url}: {e}"),
-                Err(_) => tries += 1,
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        let mut c = Client { ws, seq: 0, seen: HashSet::new() };
+        let mut c = Client { ws: connect(url).await, seq: 0, seen: HashSet::new() };
         let d = Data::new().with("nonce", nonce).with("version", PROTOCOL_VERSION).with("playerName", "Carl").with("mapName", "");
         c.send(msg::JOIN_REQUEST, d.with("modVersion", "1.0").with("mapCheck", ""), false).await;
         c.send(msg::PLAYER_KEY, Data::new().with("key", "0123456789abcdef0123456789abcdef"), true).await;
@@ -362,7 +368,7 @@ fn serve_train(t: Test) -> (String, u16) {
 #[tokio::test]
 async fn what_a_player_does_is_told_to_who_has_the_key() {
     async fn info(url: &str, key: Option<&str>) -> serde_json::Value {
-        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let mut ws = connect(url).await;
         let mut request = json!({"type": "info"});
         if let Some(key) = key {
             request["key"] = key.into();
