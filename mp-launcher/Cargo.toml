@@ -10,6 +10,8 @@ publish.workspace = true
 mp-proto = { path = "../mp-proto" }
 mp-relay = { path = "../mp-relay" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "clipboard", "x11", "wayland"] }
+# icons in the window
+egui-phosphor = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

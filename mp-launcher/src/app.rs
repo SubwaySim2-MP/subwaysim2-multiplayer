@@ -16,11 +16,15 @@ use tokio::sync::{mpsc, watch, Notify};
 use crate::core::{self, PlayOptions, Report, ServerInfo};
 use crate::discord::{self, Presence};
 use crate::lang::{german, tr};
-use crate::update::{self, Update};
+use crate::update::{self, Note, Update};
 
 const MAX_LOG: usize = 300;
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
 const RED: Color32 = Color32::from_rgb(220, 90, 80);
+// readable on the light and the dark theme
+const AMBER: Color32 = Color32::from_rgb(205, 145, 30);
+// the dialog's main button, with white text
+const ACCENT: Color32 = Color32::from_rgb(0, 112, 200);
 
 // -- settings --------------------------------------------------------------------------------
 
@@ -124,7 +128,11 @@ enum Updating {
     #[default]
     Nothing,
     Offered(Update),
-    Installing,
+    Installing {
+        version: String,
+        /// the launcher is replaced and starts again
+        restarts: bool,
+    },
     Failed(Update, String),
     /// the new launcher, to be started as this one closes
     Restart(PathBuf),
@@ -174,6 +182,8 @@ pub struct Launcher {
     settings: Settings,
     new_address: String,
     selected: Option<String>,
+    /// the update dialog was put off: the banner stays
+    update_later: bool,
     stop: Option<watch::Sender<bool>>,
     game_dir: Option<PathBuf>,
     presence: Arc<Presence>,
@@ -206,6 +216,7 @@ impl Launcher {
             rt,
             shared: Arc::new(Mutex::new(shared)),
             selected: settings.last.clone(),
+            update_later: false,
             presence,
             settings,
             new_address: String::new(),
@@ -237,12 +248,15 @@ impl Launcher {
         });
     }
 
-    fn install_update(&self, found: Update) {
+    fn install_update(&mut self, found: Update) {
         let Some(game_dir) = self.game_dir.clone() else { return };
+        // progress and a failure show in the dialog, also when started from the banner
+        self.update_later = false;
         {
             let mut s = self.shared.lock().unwrap();
             s.log(format!("Installing release {}", found.version));
-            s.update = Updating::Installing;
+            let (version, restarts) = (found.version.clone(), found.launcher.is_some());
+            s.update = Updating::Installing { version, restarts };
         }
         let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
         self.rt.spawn_blocking(move || {
@@ -263,43 +277,94 @@ impl Launcher {
         });
     }
 
-    /// The line above the server list that offers an update, if there is one.
-    fn update_bar(&mut self, ui: &mut egui::Ui, busy: bool) {
+    /// Offers an update, if there is one: as a dialog, and once that is put off, as a line
+    /// above the server list.
+    fn update_offer(&mut self, ui: &mut egui::Ui, busy: bool) {
         let mut install = None;
         let mut restart = None;
+        let mut later = self.update_later;
+        let mut installing = None;
         {
             let s = self.shared.lock().unwrap();
             let (found, error) = match &s.update {
                 Updating::Nothing => return,
                 Updating::Offered(found) => (Some(found), None),
                 Updating::Failed(found, e) => (Some(found), Some(e)),
-                Updating::Installing => (None, None),
+                Updating::Installing { version, restarts } => {
+                    installing = Some((version.clone(), *restarts));
+                    (None, None)
+                }
                 Updating::Restart(launcher) => {
                     restart = Some(launcher.clone());
                     (None, None)
                 }
             };
-            ui.horizontal(|ui| match found {
-                Some(found) => {
-                    match error {
-                        Some(e) => ui.colored_label(RED, format!("{}: {e}", tr("Update failed", "Update fehlgeschlagen"))),
-                        None => ui.colored_label(
-                            Color32::LIGHT_YELLOW,
-                            format!("{} {}: {}", tr("Update available", "Update verfügbar"), found.version, found.what()),
-                        ),
-                    };
-                    // not while playing: the game holds the pak, and a restart would end the session
-                    if ui.add_enabled(!busy, egui::Button::new(tr("Update", "Aktualisieren"))).clicked() {
-                        install = Some(found.clone());
+            let title = |version: &str| format!("{} {version}", tr("Update available:", "Update verfügbar:"));
+            match found {
+                Some(found) if later => {
+                    egui::Frame::new()
+                        .fill(AMBER.gamma_multiply(0.12))
+                        .stroke(egui::Stroke::new(1.0, AMBER.gamma_multiply(0.6)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(title(&found.version));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    // opens the dialog again
+                                    if ui.button(tr("Show", "Anzeigen")).clicked() {
+                                        later = false;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                _ => {
+                    let frame = egui::Frame::popup(ui.style()).inner_margin(22).corner_radius(12);
+                    let modal = egui::Modal::new(egui::Id::unique("update")).frame(frame).show(ui.ctx(), |ui| {
+                        ui.set_width(420.0);
+                        ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
+                        let Some(found) = found else {
+                            if let Some((version, restarts)) = &installing {
+                                update_running(ui, version, *restarts);
+                            }
+                            return;
+                        };
+                        update_details(ui, found, error.map(String::as_str));
+                        ui.add_space(16.0);
+                        // not while playing: the game holds the pak, and a restart would end the session
+                        if busy {
+                            ui.label(RichText::new(tr("Close the game to update.", "Beende das Spiel, um zu aktualisieren.")).color(AMBER));
+                            ui.add_space(6.0);
+                        }
+                        ui.horizontal(|ui| {
+                            if let Some(page) = &found.page {
+                                ui.hyperlink_to(tr("Release page", "Release-Seite"), page);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let text = match error {
+                                    Some(_) => tr("Try again", "Erneut versuchen"),
+                                    None => tr("Update now", "Jetzt aktualisieren"),
+                                };
+                                let main = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT);
+                                if ui.add_enabled(!busy, main).clicked() {
+                                    install = Some(found.clone());
+                                }
+                                if ui.button(tr("Later", "Später")).clicked() {
+                                    later = true;
+                                }
+                            });
+                        });
+                    });
+                    // Esc or a click beside it, but not while installing
+                    if found.is_some() && modal.should_close() {
+                        later = true;
                     }
                 }
-                None => {
-                    ui.spinner();
-                    ui.label(tr("Updating...", "Aktualisiere..."));
-                }
-            });
+            }
         }
-        ui.add_space(4.0);
+        self.update_later = later;
         if let Some(found) = install {
             self.install_update(found);
         }
@@ -539,7 +604,7 @@ fn server_row(ui: &mut egui::Ui, url: &str, e: &Entry, selected: bool) -> (bool,
         _ => e.label.clone(),
     };
     if e.info.as_ref().is_some_and(|i| i.password) {
-        title.push_str("  🔒");
+        title = format!("{title}  {}", egui_phosphor::regular::LOCK_SIMPLE);
     }
     clicked |= ui.selectable_label(selected, RichText::new(title).strong()).on_hover_text(e.found.as_deref().unwrap_or(url)).clicked();
     match (&e.info, &e.error) {
@@ -567,7 +632,7 @@ fn server_row(ui: &mut egui::Ui, url: &str, e: &Entry, selected: bool) -> (bool,
         }
     }
     if e.saved {
-        remove = ui.small_button("x").on_hover_text(tr("Remove from the list", "Aus der Liste entfernen")).clicked();
+        remove = ui.button(egui_phosphor::regular::TRASH).on_hover_text(tr("Remove from the list", "Aus der Liste entfernen")).clicked();
     } else {
         ui.label("");
     }
@@ -578,7 +643,7 @@ impl eframe::App for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let phase = self.shared.lock().unwrap().phase.clone();
         let busy = matches!(phase, Phase::Starting(_) | Phase::Running { .. });
-        let updating = matches!(self.shared.lock().unwrap().update, Updating::Installing | Updating::Restart(_));
+        let updating = matches!(self.shared.lock().unwrap().update, Updating::Installing { .. } | Updating::Restart(_));
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
@@ -594,7 +659,7 @@ impl eframe::App for Launcher {
                 });
             });
             ui.add_space(4.0);
-            self.update_bar(ui, busy);
+            self.update_offer(ui, busy);
         });
 
         egui::Panel::bottom("bottom").show(ui, |ui| {
@@ -609,7 +674,11 @@ impl eframe::App for Launcher {
                         ui.label(format!("{step}..."));
                     }
                     Phase::Running { server, step, game } => {
-                        ui.colored_label(if *game { GREEN } else { Color32::LIGHT_YELLOW }, "●");
+                        // green once the game is connected
+                        match game {
+                            true => ui.colored_label(GREEN, egui_phosphor::regular::CHECK_CIRCLE),
+                            false => ui.colored_label(AMBER, egui_phosphor::regular::HOURGLASS),
+                        };
                         ui.label(format!("{server}: {step}"));
                     }
                     Phase::Failed(e) => {
@@ -792,4 +861,86 @@ mod tests {
         e.saved = false; // removed from the list, still on the LAN
         assert_eq!(e.address("ws://10.0.0.2:47820"), "ws://10.0.0.2:47820");
     }
+}
+
+/// The upper part of the update dialog: the versions, what is installed, and what is new.
+fn update_details(ui: &mut egui::Ui, found: &Update, error: Option<&str>) {
+    let title = match error {
+        Some(_) => tr("Update failed", "Update fehlgeschlagen"),
+        None => tr("A new version is ready", "Eine neue Version ist da"),
+    };
+    ui.label(RichText::new(title).size(21.0).strong());
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        match update::this_release() {
+            Some(own) if own != found.version => {
+                ui.label(RichText::new(own).weak());
+                ui.label(RichText::new(egui_phosphor::regular::ARROW_RIGHT).weak());
+                ui.label(RichText::new(&found.version).weak());
+            }
+            _ => {
+                ui.label(RichText::new(format!("Version {}", found.version)).weak());
+            }
+        }
+        ui.label(RichText::new("\u{00B7}").weak());
+        ui.label(RichText::new(found.what()).weak());
+    });
+    if let Some(e) = error {
+        ui.add_space(10.0);
+        ui.colored_label(RED, e);
+        return;
+    }
+    if found.notes.is_empty() {
+        return;
+    }
+    ui.add_space(14.0);
+    ui.label(RichText::new(tr("What's new", "Was ist neu")).strong());
+    ui.add_space(4.0);
+    egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8).inner_margin(12).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+            for note in &found.notes {
+                match note {
+                    Note::Heading(text) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(text).strong());
+                    }
+                    Note::Point(text) => {
+                        ui.horizontal_top(|ui| {
+                            ui.label("\u{2022}");
+                            ui.add(egui::Label::new(text).wrap());
+                        });
+                    }
+                    Note::Text(text) => {
+                        ui.label(text);
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// The dialog while an update is downloaded and installed.
+fn update_running(ui: &mut egui::Ui, version: &str, restarts: bool) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(10.0);
+        ui.add(egui::Spinner::new().size(40.0).color(ACCENT));
+        ui.add_space(16.0);
+        let title = format!("{} {version}", tr("Updating to", "Aktualisiere auf"));
+        ui.label(RichText::new(title).size(19.0).strong());
+        ui.add_space(4.0);
+        let hint = if restarts {
+            tr("The launcher restarts by itself.", "Der Launcher startet von selbst neu.")
+        } else {
+            tr("This only takes a moment.", "Das dauert nur einen Moment.")
+        };
+        ui.label(RichText::new(hint).weak());
+        ui.add_space(10.0);
+    });
+}
+
+/// The Phosphor icons (MIT), built in: egui's own fonts lack arrows and such.
+pub fn add_icon_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
 }

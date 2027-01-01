@@ -47,17 +47,73 @@ impl Asset {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Release {
     pub tag_name: String,
-    #[serde(default)]
     pub assets: Vec<Asset>,
+    /// the release's description, Markdown
+    pub body: Option<String>,
+    /// its page on GitHub
+    pub html_url: Option<String>,
+}
+
+/// A line of the release's description, as the launcher shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Note {
+    Heading(String),
+    Point(String),
+    Text(String),
+}
+
+/// No dialog needs more; the release's page has everything.
+const MAX_NOTES: usize = 40;
+
+/// The little Markdown that a short changelog has: headings, lists and text. Comments, the
+/// link GitHub generates ("Full Changelog") and the marks for bold and code are left out.
+///
+/// A description in two languages has the headings "English" and "Deutsch": only the part of
+/// the launcher's language is shown (what is above the first of them is for both). Without
+/// these headings, all of it is.
+pub fn notes(body: &str, german: bool) -> Vec<Note> {
+    let mut text = body.to_string();
+    while let Some(start) = text.find("<!--") {
+        let end = text[start..].find("-->").map_or(text.len(), |i| start + i + 3);
+        text.replace_range(start..end, "");
+    }
+    let (wanted, other) = if german { ("deutsch", "english") } else { ("english", "deutsch") };
+    // a description that lacks the wanted language shows the one it has
+    let language = |l: &str| l.starts_with('#').then(|| l.trim_start_matches('#').trim().to_lowercase());
+    let has_wanted = text.lines().any(|l| language(l.trim()).as_deref() == Some(wanted));
+    let skipped = if has_wanted { other } else { wanted };
+    let mut shown = true;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim().replace("**", "").replace('`', "");
+        if let Some(name) = language(&l).filter(|n| n == wanted || n == other) {
+            shown = name != skipped;
+            continue;
+        }
+        if !shown || l.is_empty() || l.starts_with("Full Changelog") {
+            continue;
+        }
+        out.push(match l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
+            Some(point) => Note::Point(point.trim().into()),
+            None if l.starts_with('#') => Note::Heading(l.trim_start_matches('#').trim().into()),
+            None => Note::Text(l),
+        });
+    }
+    out.truncate(MAX_NOTES);
+    out
 }
 
 /// What of a release is not installed here.
 #[derive(Debug, Clone, Default)]
 pub struct Update {
     pub version: String,
+    pub notes: Vec<Note>,
+    /// the release's page
+    pub page: Option<String>,
     pub launcher: Option<Asset>,
     pub pak: Option<Asset>,
 }
@@ -89,7 +145,10 @@ pub fn plan(release: &Release, own: Option<&str>, pak_sum: Option<&str>, loose: 
         .flatten()
         .filter(|a| a.sha256().as_deref() != pak_sum)
         .cloned();
-    Update { version, launcher, pak }
+    let notes = notes(release.body.as_deref().unwrap_or(""), crate::lang::german());
+    // only a page of GitHub is opened in the browser
+    let page = release.html_url.clone().filter(|u| u.starts_with("https://github.com/"));
+    Update { version, notes, page, launcher, pak }
 }
 
 fn agent() -> ureq::Agent {
@@ -240,7 +299,7 @@ mod tests {
     }
 
     fn release(tag: &str, assets: &[&str]) -> Release {
-        Release { tag_name: tag.into(), assets: assets.iter().map(|n| asset(n, Some(SUM), "")).collect() }
+        Release { tag_name: tag.into(), assets: assets.iter().map(|n| asset(n, Some(SUM), "")).collect(), ..Release::default() }
     }
 
     #[test]
@@ -257,8 +316,23 @@ mod tests {
         assert!(u.launcher.is_none() && u.pak.is_some(), "an own build stays");
         assert!(up(Some("0.9.40"), None, true).is_empty(), "loose scripts");
         assert!(plan(&release("v0.9.40", &["mp-launcher.exe"]), Some("0.9.39"), Some("old"), false).pak.is_none(), "no pak yet");
-        let unchecked = Release { tag_name: "v1.0".into(), assets: vec![asset("mp-launcher.exe", None, "")] };
+        let unchecked = Release { tag_name: "v1.0".into(), assets: vec![asset("mp-launcher.exe", None, "")], ..Release::default() };
         assert!(plan(&unchecked, Some("0.9.0"), None, false).is_empty(), "nothing without a checksum");
+    }
+
+    #[test]
+    fn short_changelog() {
+        let body = "<!-- generated -->\r\n## New\r\n\r\n- **Night** trains\r\n* `x`\r\nJust text\r\n\r\n**Full Changelog**: https://github.com/a/b";
+        let want = [Note::Heading("New".into()), Note::Point("Night trains".into()), Note::Point("x".into()), Note::Text("Just text".into())];
+        assert_eq!(notes(body, false), want);
+        assert_eq!(notes(body, true), want, "no languages: all of it");
+        assert!(notes("<!-- never closed", false).is_empty());
+        assert_eq!(notes(&"- a\n".repeat(100), false).len(), MAX_NOTES);
+        let both = "both\n# English\n- night\n# Deutsch\n- Nacht\n**Full Changelog**: x";
+        let text = |t: &str| Note::Text(t.into());
+        assert_eq!(notes(both, false), [text("both"), Note::Point("night".into())]);
+        assert_eq!(notes(both, true), [text("both"), Note::Point("Nacht".into())]);
+        assert_eq!(notes("## English\nonly", true), [text("only")], "what there is");
     }
 
     /// An address that answers each request with `body`.

@@ -186,7 +186,10 @@ fn main() -> ExitCode {
             .with_min_inner_size([560.0, 320.0]),
         ..Default::default()
     };
-    match eframe::run_native("SubwaySim 2 Multiplayer", options, Box::new(|cc| Ok(Box::new(app::Launcher::new(cc))))) {
+    match eframe::run_native("SubwaySim 2 Multiplayer", options, Box::new(|cc| {
+        app::add_icon_font(&cc.egui_ctx);
+        Ok(Box::new(app::Launcher::new(cc)))
+    })) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             out(format!("error: {e}"));
