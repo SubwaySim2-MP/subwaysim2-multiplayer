@@ -10,7 +10,8 @@
 -- in MP_Texts, and MP_Settings.get("<name>") where it counts. They are listed in this order.
 --
 -- When the game saves, it drops settings it doesn't know. So they are added also while the mod is
--- inactive, but hidden, until the multiplayer mode starts (show).
+-- inactive, but hidden, until the multiplayer mode starts (show). One with hidden = true stays
+-- hidden there too, and keeps what the player has chosen.
 --
 --
 -- Author:	divadsn
@@ -28,7 +29,7 @@ local OFF_ON = { { name = "$ui_Settings_Off", value = false }, { name = "$ui_Set
 
 MP_Settings.LIST = {
 	{ name = "MP_hearHorns", default = true, values = OFF_ON },		-- the horns of other players' trains (MP_Vehicle)
-	{ name = "MP_showFireworks", default = true, values = OFF_ON },	-- New Year's Eve (MP_Fireworks)
+	{ name = "MP_showFireworks", default = true, values = OFF_ON, hidden = not MP_Config.FIREWORKS },	-- New Year's Eve (MP_Fireworks)
 };
 
 local function find(name)
@@ -63,7 +64,7 @@ function MP_Settings.show()
 	MP_Settings.register();
 	for _, entry in ipairs(MP_Settings.LIST) do
 		local setting = find(entry.name);
-		if setting ~= nil then
+		if setting ~= nil and not entry.hidden then
 			setting.group, setting.relevance = MP_Settings.GROUP, nil;
 		end;
 	end;

@@ -160,7 +160,7 @@ def lua_part():
           "installed once into the game's text system, then read from it")
 
     print("== the mod's settings")
-    for script in ("Texts", "Settings"):
+    for script in ("Config", "Texts", "Settings"):
         with open(os.path.join(LUA_DIR, f"MP_{script}.lua"), encoding="utf-8") as f:
             L.execute("EventManager = { addModListener = function() end }\n" + f.read())
     texts = [f"ui_Settings_system_{n}" for n in (L.eval("MP_Settings.GROUP"), L.eval("MP_Settings.GAME_GROUP"))]

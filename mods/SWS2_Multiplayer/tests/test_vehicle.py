@@ -351,7 +351,7 @@ def check(cond, text):
 def main():
     lua = lj.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
-    for name in ("MP_Settings.lua", "MP_Doors.lua", "MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
+    for name in ("MP_Config.lua", "MP_Settings.lua", "MP_Doors.lua", "MP_Vehicle.lua", "MP_Use.lua", "MP_Announcements.lua"):
         with open(os.path.join(LUA_DIR, name), encoding="utf-8") as f:
             lua.execute(f.read())
     load_patches(lua)
@@ -676,7 +676,7 @@ def main():
                   f"{kind}: on at first: heard ({'added after the game loaded its settings' if late == 'true' else 'added before'})")
         check(g.page() == "language", f"{kind}: singleplayer's System page is as it was ({g.page()})")
         lua.execute("MP_Settings.show(); MP_Settings.show()")
-        check(g.page() == "[General] language [Multiplayer] MP_hearHorns MP_showFireworks", f"{kind}: a section of its own in multiplayer ({g.page()})")
+        check(g.page() == "[General] language [Multiplayer] MP_hearHorns", f"{kind}: a section of its own in multiplayer, without the hidden fireworks ({g.page()})")
         lua.execute("choose(1)")
         sent = len(g.sent)
         check(honk() == 0 and len(g.sent) > sent, f"{kind}: off: silent here, the driver's client still sends it")

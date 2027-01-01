@@ -21,7 +21,9 @@ clock = 0
 logs = {}
 g_scenario = {}
 MP_Net = { now = function() return clock end, log = function(fmt, ...) table.insert(logs, string.format(fmt, ...)) end }
-MP_Gate = { addListener = function() end }
+MP_Config = { FIREWORKS = true }
+listeners = 0
+MP_Gate = { addListener = function() listeners = listeners + 1 end }
 MP_Session = { state = "connected" }
 wanted = true
 MP_Settings = { get = function(name) assert(name == "MP_showFireworks") return wanted end }
@@ -71,9 +73,10 @@ g_cameraLocation = { x = 1000, y = 0, z = 5 }
 '''
 
 
-def client():
+def client(enabled=True):
     lua = lj.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
+    lua.globals().MP_Config.FIREWORKS = enabled
     with open(LUA_DIR + "/MP_Fireworks.lua", encoding="utf-8-sig") as f:
         lua.execute(f.read())
     return lua
@@ -231,6 +234,7 @@ check("old ones forgotten", alive < len(g.spawned), f"{alive} of {len(g.spawned)
 check("never more than the limit", alive <= g.MP_Fireworks.MAX_ALIVE)
 g.MP_Session.state = None
 run(lua, 1)
+check("runs only with MP_Config.FIREWORKS", client().globals().listeners == 1 and client(False).globals().listeners == 0)
 check("session over: nothing kept", lua.eval("#MP_Fireworks.alive == 0 and MP_Fireworks.cells == nil"))
 lua.execute('MP_Session.state = "connected" spawned = {}')
 run(lua, 30)

@@ -45,5 +45,7 @@ MP_Config.RESEND_MIN			= 0.1;		-- s; with a known ping it is resent after twice 
 MP_Config.RESEND_MAX			= 1.0;
 MP_Config.RELIABLE_WINDOW		= 1024;		-- reliable messages further ahead than this are dropped
 
+MP_Config.FIREWORKS				= false;	-- New Year's Eve (MP_Fireworks) and its setting; off until an update brings them back
+
 MP_Config.DEBUG_KEYS			= false;	-- Ctrl+Shift+J/L/N/T/G, see MP_Debug.lua; on with My Games/SubwaySim 2/MP_Dev.lua (MP_Gate.lua)
 MP_Config.VERBOSE				= false;	-- log every packet

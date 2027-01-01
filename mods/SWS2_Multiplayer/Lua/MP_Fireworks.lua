@@ -17,6 +17,8 @@
 -- The mod's blueprint ends its rockets itself: it stops launching after 30 s, so that
 -- those in the air still burst, and is removed 15 s later (Initial Life Span).
 --
+-- Turned off with MP_Config.FIREWORKS = false: then it never runs, and its setting is hidden.
+--
 --
 -- Author:	divadsn
 -- Date:	30/12/2026
@@ -357,4 +359,6 @@ end;
 
 MP_Fireworks.alive = MP_Fireworks.alive or {};
 
-MP_Gate.addListener(MP_Fireworks);
+if MP_Config.FIREWORKS then
+	MP_Gate.addListener(MP_Fireworks);
+end;
