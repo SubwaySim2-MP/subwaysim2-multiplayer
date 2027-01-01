@@ -398,11 +398,18 @@ function MP_Session:onMessage(connection, msgType, data)
 		end;
 
 	elseif msgType == MP_Msg.JOIN_REJECT then
-		if self.state == "joining" and fromServer and data.nonce == self.server.nonce then
-			self:stop("join rejected (" .. data.reason .. ")");
-		elseif self.state == "connected" and fromServer and data.nonce == self.server.nonce then
+		if not fromServer or data.nonce ~= self.server.nonce or (self.state ~= "joining" and self.state ~= "connected") then
+			return;
+		end;
+		local reason = data.reason;
+		if MP_MapCheck ~= nil and MP_MapCheck.explain ~= nil then
+			reason = MP_MapCheck.explain(reason, self.server.mapName);		-- names the mod that changes the map
+		end;
+		if self.state == "joining" then
+			self:stop("join rejected (" .. reason .. ")");
+		else
 			-- removed: kicked, banned, away, or the loaded map is not the server's (MP_MapCheck)
-			self:lose(data.reason, data.reason, data.final == 1);
+			self:lose(reason, reason, data.final == 1);
 		end;
 
 	elseif msgType == MP_Msg.PONG then

@@ -17,6 +17,9 @@
 --   track       once the map has loaded, sent with MAP_CHECK: the segments, how they are
 --               joined and their total length; and the signals.
 --
+-- A player who is turned away for the map is told which of their mods changes it, as far as
+-- the game can tell (MP_MapCheck.explain): the server only knows that the map differs.
+--
 -- For the game's own maps the build of the game follows ("7776:<hash> df3001"). It decides
 -- nothing by itself, as most builds and branches have the same maps; the server names it to
 -- the player, and tells by it what a DLC or the date changes from what an update did. Of
@@ -216,6 +219,99 @@ function MP_MapCheck.forJoin(mapName)
 	end;
 	MP_Net.log("[MapCheck] %s: timetables %s", mapName, result);
 	return result;
+end;
+
+---------------------------------------------------------------------------------------
+-- which mod?
+
+--- The other mods' script environments (environment -> mod name). The game runs each mod's
+--- scripts in a table of its own, which it also holds under the mod's name (main.lua).
+local function otherMods(game)
+	local mods = {};
+	for name, value in pairs(game) do
+		if type(name) == "string" and type(value) == "table" and value ~= game and value ~= _G
+			and rawget(value, "_G") == value then
+			mods[value] = name;
+		end;
+	end;
+	return mods;
+end;
+
+--- The functions of a map class that make its data. A mod that replaces others
+--- (announcements, displays) changes nothing the server names.
+local function buildsTheMap(name)
+	return type(name) == "string" and (name == "new" or name:match("^load") ~= nil or name:match("^add") ~= nil
+		or name:match("^register") ~= nil);
+end;
+
+local function sortedKeys(set)
+	local keys = {};
+	for key in pairs(set) do
+		table.insert(keys, key);
+	end;
+	table.sort(keys);
+	return keys;
+end;
+
+--- The mods that replaced a function building this map or one it inherits from: a function
+--- runs in the environment of the mod that defined it. A mod that patches with the game's
+--- Utils.appendedFunction and the like, or replaces level files, is not found this way.
+---@return string[] changing
+---@return string[] others the other installed mods with scripts
+function MP_MapCheck.modsOf(mapName)
+	local mt = getmetatable(_G);
+	local game = mt ~= nil and type(mt.__index) == "table" and mt.__index or _G;
+	local mods = otherMods(game);
+	local own = isModMap(mapName) and mapName:match("^mods%.([^%.]+)") or nil;		-- a mod's map: not its own mod
+
+	local changing, others, seen = {}, {}, {};
+	local content = game.g_contentManager ~= nil and game.g_contentManager:getDataTable("map", "", mapName) or nil;
+	local class = content ~= nil and content.class or nil;
+	while type(class) == "table" and not seen[class] and game.getfenv ~= nil do
+		seen[class] = true;
+		for name, value in pairs(class) do
+			if type(value) == "function" and buildsTheMap(name) then
+				local ok, env = pcall(game.getfenv, value);
+				local mod = ok and mods[env] or nil;
+				if mod ~= nil and mod ~= own then
+					changing[mod] = true;
+				end;
+			end;
+		end;
+		local meta = getmetatable(class);
+		class = meta ~= nil and meta.__index or nil;
+	end;
+	for _, mod in pairs(mods) do
+		if mod ~= own and not changing[mod] then
+			others[mod] = true;
+		end;
+	end;
+	return sortedKeys(changing), sortedKeys(others);
+end;
+
+--- The server's reason for turning the player away; for the map, with the mod that is to
+--- blame, or else the mods that could be.
+function MP_MapCheck.explain(reason, mapName)
+	-- the words of the server's map check (mapcheck.rs)
+	if type(reason) ~= "string" or reason:find("is not the server's", 1, true) == nil then
+		return reason;
+	end;
+	local ok, changing, others = pcall(MP_MapCheck.modsOf, mapName);
+	if not ok then
+		MP_Net.log("[MapCheck] mods: %s", tostring(changing));
+		return reason;
+	end;
+	MP_Net.log("[MapCheck] mods changing the map: %s; other mods: %s", table.concat(changing, ", "), table.concat(others, ", "));
+	if MP_Texts == nil then
+		return reason;
+	end;
+	MP_Texts.install();
+	if #changing > 0 then
+		return MP_Texts.get("$MP_Map_ModChanges", table.concat(changing, ", "));
+	elseif #others > 0 and not isModMap(mapName) then
+		return reason .. "\n\n" .. MP_Texts.get("$MP_Map_OtherMods", table.concat(others, ", "));
+	end;
+	return reason;
 end;
 
 --- Once per session, when the map has loaded and its signals are there.

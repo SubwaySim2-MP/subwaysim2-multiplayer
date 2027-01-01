@@ -179,7 +179,8 @@ than 0.9.35, which send no key, can't join.
   reason. Only the contents count: closed beta, public beta and release play together as long
   as their maps are the same. Other tracks in the same build of the game (a DLC, Hamburg's
   construction sites) and other signals only show up in the log. After an update that changes
-  the map, export it again. `check_map = false` lets everybody in and only logs.
+  the map, export it again. `check_map = false` lets everybody in and only logs. A player who
+  is turned away is told which of their mods changes the map, if the game can tell.
 - **Mods:** see [Mods the players need](#mods-the-players-need).
 - **Idle players:** a player who stands although the departure time is past and the signal
   is clear gets a warning, and a minute later the AI drives the train in that player's game,

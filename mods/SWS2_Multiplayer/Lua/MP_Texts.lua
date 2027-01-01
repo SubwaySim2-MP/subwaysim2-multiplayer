@@ -56,6 +56,9 @@ MP_Texts.en = {
 	MP_Lost_Timeout				= "The connection to the server timed out",
 	MP_Lost_ServerClosed		= "The server was closed",
 	MP_Lost_LeaveCloses			= "If you leave the server, the game closes.",
+	-- turned away for the map (MP_MapCheck.explain)
+	MP_Map_ModChanges			= "You have a mod installed which changes the map: %s. Remove it from your Mods folder, restart the game and join again.",
+	MP_Map_OtherMods			= "One of your mods may change the map: %s",
 	-- main menu: the tile and the server list (MP_ServerBrowser)
 	MP_MainMenu_Tile			= "Multiplayer",
 	MP_Browser_Title			= "Multiplayer - Servers",
@@ -129,6 +132,8 @@ MP_Texts.de = {
 	MP_Lost_Timeout				= "Zeitüberschreitung bei der Verbindung zum Server",
 	MP_Lost_ServerClosed		= "Der Server wurde beendet",
 	MP_Lost_LeaveCloses			= "Wenn du den Server verlässt, wird das Spiel beendet.",
+	MP_Map_ModChanges			= "Du hast eine Mod installiert, die die Karte verändert: %s. Entferne sie aus deinem Mods-Ordner, starte das Spiel neu und tritt wieder bei.",
+	MP_Map_OtherMods			= "Eine deiner Mods verändert vielleicht die Karte: %s",
 	MP_MainMenu_Tile			= "Mehrspieler",
 	MP_Browser_Title			= "Mehrspieler - Server",
 	MP_Browser_Join				= "Beitreten",

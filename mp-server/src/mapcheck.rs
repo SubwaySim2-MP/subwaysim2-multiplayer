@@ -6,6 +6,8 @@
 //! a mod's mod.lua says little (authors rarely change it, loose files replace the pak's), so
 //! the contents are compared: the game sends fingerprints of its own map (the mod's
 //! Lua/MP_MapCheck.lua), this makes the same ones from the export. Hosts need no new export.
+//! The game also looks for "is not the server's" in a reason to turn a player down, and then
+//! names the mod that changes the map.
 //!
 //! - timetables: with JOIN_REQUEST, so another version is turned down before the map loads
 //! - track (segments, how they are joined, total length): with MAP_CHECK when it has loaded
