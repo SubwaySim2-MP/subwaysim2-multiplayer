@@ -54,6 +54,23 @@ rather than the kit's own build: that one puts 155 MB of the kit's shared assets
 
 Launchers offer the update once the release is published.
 
+The workflow signs `mp-launcher.exe` and `mp-server.exe` and fails without the certificate:
+make it once with `tools\NewSigningCert.ps1`, which also says how to give it to GitHub.
+
+### Checking a download
+
+The Windows programs of a release are signed with our own certificate. Windows doesn't trust it
+and still says the publisher is unknown, but you can see whether a file is ours and unchanged
+(PowerShell):
+
+```
+$s = Get-AuthenticodeSignature .\mp-launcher.exe; $s.Status; $s.SignerCertificate.Thumbprint
+```
+
+The fingerprint must be exactly `92EEFA3842DB55A84BBACCCA6EACA2BBFB13AAE8`, and the status must
+not be `HashMismatch` (the file was changed) or `NotSigned`. `UnknownError` is normal: it means
+Windows doesn't know the certificate. A signature under our name with another fingerprint is not ours.
+
 ## The server's data
 
 The server needs two files per map. Both are made in the game by the

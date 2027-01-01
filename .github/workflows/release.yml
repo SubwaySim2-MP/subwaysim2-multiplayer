@@ -39,6 +39,12 @@ jobs:
         run: |
           export MP_RELEASE="${GITHUB_REF_NAME#v}"
           cargo build --release -p mp-server -p mp-launcher
+      - name: Sign
+        shell: pwsh
+        env:
+          SIGNING_PFX: ${{ secrets.SIGNING_PFX }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: ./tools/Sign.ps1 -Files target/release/mp-launcher.exe, target/release/mp-server.exe
       - name: Upload
         shell: pwsh
         run: |
