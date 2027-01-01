@@ -177,10 +177,9 @@ than 0.9.35, which send no key, can't join.
   signals once the map has loaded (`Lua/MP_MapCheck.lua`); the server compares them with its
   own data (`mp-server/src/mapcheck.rs`) and turns down who has another version, with the
   reason. Only the contents count: closed beta, public beta and release play together as long
-  as their maps are the same. Other tracks or signals in the same build of the game (a DLC,
-  Hamburg's construction sites) and other signals of a mod's map only show up in the log.
-  After an update that changes the map, export it again. `check_map = false` lets everybody
-  in and only logs.
+  as their maps are the same. Other tracks in the same build of the game (a DLC, Hamburg's
+  construction sites) and other signals only show up in the log. After an update that changes
+  the map, export it again. `check_map = false` lets everybody in and only logs.
 - **Mods:** see [Mods the players need](#mods-the-players-need).
 - **Idle players:** a player who stands although the departure time is past and the signal
   is clear gets a warning, and a minute later the AI drives the train in that player's game,

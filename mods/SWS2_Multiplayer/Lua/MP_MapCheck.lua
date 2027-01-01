@@ -20,8 +20,8 @@
 -- For the game's own maps the build of the game follows ("7776:<hash> df3001"). It decides
 -- nothing by itself, as most builds and branches have the same maps; the server names it to
 -- the player, and tells by it what a DLC or the date changes from what an update did. Of
--- their signals only the main signals count ("main 480:<hash> df3001"): others come and go
--- with the DLC of the U4 and Hamburg's construction sites.
+-- their signals only the main signals are sent ("main 480:<hash> df3001"): others come and go
+-- while the game runs. Signals are only logged.
 --
 -- A fingerprint is "<count>:<hash>". Every record (a timetable, a segment, a signal) is
 -- hashed by itself and the results are added up, so the order does not matter: pairs()

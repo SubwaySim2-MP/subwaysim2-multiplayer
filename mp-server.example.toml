@@ -51,10 +51,10 @@ web_map = false
 # min_mod_version = "0.9.1"
 
 # Players need the same map as the one that was exported, of the game or of a mod: the server
-# compares the timetables when they join and the tracks and signals once their map has loaded,
-# and tells those who have another one. The build or beta branch of the game doesn't matter as
-# long as the map is the same. After an update that changes it, export the map again. false
-# lets everybody in and only writes the differences to the log.
+# compares the timetables when they join and the tracks once their map has loaded, and tells
+# those who have another one. Signals are only written to the log. The build or beta branch of
+# the game doesn't matter as long as the map is the same. After an update that changes it,
+# export the map again. false lets everybody in and only writes the differences to the log.
 # check_map = true
 
 # Players also need the same version of the mods whose checksums are in MP_Mods.toml in the data

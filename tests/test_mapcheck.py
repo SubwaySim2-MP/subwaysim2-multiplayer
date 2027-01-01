@@ -214,13 +214,16 @@ def game_map(folder, data, track):
         fewer["signals"] = [s for s in track["signals"] if s is not mains[0]]
         next(s for s in tracks["segments"] if s["id"] == 1)["length"] += 5
         signs["signals"].append({"id": "Construction sign", "segment": 1})
-        for who, t, what in (("Olga", fewer, "the signals differ"), ("Pia", tracks, "the tracks differ")):
-            c = player(who, t=t, build="df2997")
-            check(join(c) and not load(c) and what in reason(c), f"older game: {reason(c)[:90]}")
-            c = player(who + "2", t=t)
-            check(join(c) and load(c), "  the same game (a DLC, the date): may stay")
-            check(H.wait(3, lambda: server.has(f"{who}2: the"), [c]), "  noted in the server's log")
-            leave(c)
+        c = player("Olga", t=fewer, build="df2997")
+        check(join(c) and load(c), f"a main signal less (the U4's DLC), older game: may stay {reason(c)}")
+        check(H.wait(3, lambda: server.has("Olga: the track is the same"), [c]), "  noted in the server's log")
+        leave(c)
+        c = player("Pia", t=tracks, build="df2997")
+        check(join(c) and not load(c) and "the tracks differ" in reason(c), f"older game: {reason(c)[:90]}")
+        c = player("Pia2", t=tracks)
+        check(join(c) and load(c), "  the same game (a DLC, the date): may stay")
+        check(H.wait(3, lambda: server.has("Pia2: the"), [c]), "  noted in the server's log")
+        leave(c)
         c = player("Rita", t=signs, build="df2997")
         check(join(c) and load(c), "another sign in an older game: only main signals count")
         leave(c)

@@ -9,13 +9,14 @@
 //!
 //! - timetables: with JOIN_REQUEST, so another version is turned down before the map loads
 //! - track (segments, how they are joined, total length): with MAP_CHECK when it has loaded
-//! - signals: with MAP_CHECK. The game may add and remove some while it runs, so for a mod's
-//!   map they are only logged, and of the game's own only the main signals count.
+//! - signals: with MAP_CHECK, only logged. The game adds and removes some while it runs, with
+//!   a DLC (the U4) and with the date (construction sites), and the mod skips a route of a
+//!   signal it doesn't have.
 //!
 //! On the game's own maps a player's game also names its build ("df3001"). Another one is no
 //! reason to turn anybody down: closed beta, public beta and release often have the same maps.
-//! But where the builds are the same, other tracks or signals come from a DLC or the date
-//! (data layers), not from an update, and are only logged.
+//! But where the builds are the same, other tracks come from a DLC or the date (data layers),
+//! not from an update, and are only logged.
 
 use crate::gamedata::{GameData, Timetable};
 use crate::mapdata::MapData;
@@ -153,7 +154,7 @@ pub struct MapCheck {
     pub timetables: String,
     pub segments: String,
     pub track_length: f64,
-    /// of a mod's map all, else the main signals
+    /// of a mod's map all, else the main signals (only logged)
     pub signals: String,
 }
 
@@ -185,16 +186,13 @@ impl MapCheck {
         }
     }
 
-    /// Do the player and the export have the same build of the game? None: one doesn't say.
-    fn same_build(&self, theirs: Option<&str>) -> Option<bool> {
-        Some(self.game_version.as_deref()? == theirs?)
+    fn builds(&self, theirs: Option<&str>) -> String {
+        let ours = self.game_version.as_deref().unwrap_or("an unknown version");
+        format!("your game is {}, the server's map is from {ours}", theirs.unwrap_or("an unknown version"))
     }
 
+    /// Timetables or tracks that don't go together.
     fn different(&self, what: &str, theirs: &str, ours: &str, build: Option<&str>) -> Verdict {
-        let builds = || {
-            let ours = self.game_version.as_deref().unwrap_or("an unknown version");
-            format!("your game is {}, the server's map is from {ours}", build.unwrap_or("an unknown version"))
-        };
         if !self.enforce {
             Verdict::Warn(format!("{what} in the {} differ: {theirs}, the server has {ours}", self.what))
         } else if self.mod_name.is_some() {
@@ -203,14 +201,15 @@ impl MapCheck {
                  uses; if you have it, the host has to export the map again",
                 self.what
             ))
-        } else if self.same_build(build) == Some(true) {
+        } else if build.is_some() && build == self.game_version.as_deref() {
             Verdict::Reject(format!("Your {} is not the server's ({what} differ), although the game is the same: does one of your mods change it?", self.what))
         } else {
             Verdict::Reject(format!(
                 "Your {} is not the server's ({what} differ; {}). Update the game or choose another beta branch in \
-                 Steam; if yours is the newer one, the host has to export the map again",
+                 Steam, or turn off mods that change the map; if your game is the newer one, the host has to export \
+                 the map again",
                 self.what,
-                builds()
+                self.builds(build)
             ))
         }
     }
@@ -242,7 +241,7 @@ impl MapCheck {
         // of the game's own maps: "main <fingerprint> <build>"
         let mut words = signals.strip_prefix("main ").unwrap_or(signals).split_whitespace();
         let (signals, build) = (words.next().unwrap_or(UNKNOWN), words.next());
-        let same_build = self.mod_name.is_none() && self.same_build(build) == Some(true);
+        let same_build = self.mod_name.is_none() && build.is_some() && build == self.game_version.as_deref();
         if segments != self.segments || (length - self.track_length).abs() > LENGTH_TOLERANCE {
             let text = |s: &str, l: f64| format!("{s}, {l:.1} m");
             let (theirs, ours) = (text(segments, length), text(&self.segments, self.track_length));
@@ -252,9 +251,6 @@ impl MapCheck {
             return self.different("the tracks", &theirs, &ours, build);
         }
         if signals != self.signals {
-            if self.mod_name.is_none() && self.same_build(build) == Some(false) && signals != UNKNOWN {
-                return self.different("the signals", signals, &self.signals, build);
-            }
             return Verdict::Warn(format!(
                 "the track is the same, but not all signals of the {} are: {signals}, the server has {}",
                 self.what, self.signals
@@ -306,14 +302,21 @@ mod tests {
         assert!(matches!(c.check_join("? df3001"), Verdict::Warn(_)));
 
         assert_eq!(c.check_track("4:bb", 101.0, "main 5:cc df2997"), Verdict::Ok);
-        assert!(rejects(c.check_track("4:bc", 100.0, "main 5:cc df2997"), "tracks differ"));
-        assert!(rejects(c.check_track("4:bb", 100.0, "main 5:cd df2997"), "signals differ"));
+        assert!(rejects(c.check_track("4:bc", 100.0, "main 5:cc df2997"), "your game is df2997, the server's map is from df3001"));
+        assert!(rejects(berlin(None).check_track("4:bc", 100.0, "main 5:cc df2997"), "tracks differ"), "an export without a build");
         // a DLC or the date
         assert!(matches!(c.check_track("4:bc", 100.0, "main 5:cc df3001"), Verdict::Warn(_)));
-        assert!(matches!(c.check_track("4:bb", 100.0, "main 5:cd df3001"), Verdict::Warn(_)));
-        assert!(matches!(berlin(None).check_track("4:bb", 100.0, "main 5:cd df3001"), Verdict::Warn(_)), "can't tell");
+        // signals: the U4's DLC, whatever the build
+        for signals in ["main 5:cd df2997", "main 5:cd df3001", "main 5:cd"] {
+            assert!(matches!(c.check_track("4:bb", 100.0, signals), Verdict::Warn(_)), "{signals}");
+        }
         assert!(matches!(c.check_track("4:bb", 100.0, "?"), Verdict::Warn(_)));
         let lax = MapCheck { enforce: false, ..c };
-        assert!(matches!(lax.check_join("3:ab df2997"), Verdict::Warn(_)));
+        assert!(matches!(lax.check_track("4:bc", 100.0, "main 5:cc df2997"), Verdict::Warn(_)));
+
+        let modded = MapCheck { mod_name: Some("TestMod".into()), what: "map mod TestMod".into(), ..lax };
+        let modded = MapCheck { enforce: true, ..modded };
+        assert!(rejects(modded.check_join("3:ab"), "timetables differ"));
+        assert!(matches!(modded.check_track("4:bb", 100.0, "5:cd"), Verdict::Warn(_)));
     }
 }
