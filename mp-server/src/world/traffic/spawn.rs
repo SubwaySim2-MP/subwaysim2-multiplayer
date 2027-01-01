@@ -11,7 +11,7 @@ use super::authority::conflicts;
 use super::planning::StopSpec;
 use super::train::{Doors, Held, Leg, Player, State, StopKey, Train};
 use super::{RemoveReason, Traffic};
-use crate::gamedata::{in_the_way, Timetable};
+use crate::gamedata::{in_the_way, waits_for_the_morning, Timetable};
 use crate::mapdata::SegId;
 use crate::world::routing::{Piece, Pos};
 use crate::world::selfblock::{taken, Occupancy};
@@ -68,7 +68,12 @@ impl Traffic {
         let trips: Vec<Arc<Timetable>> = all.into_iter().filter(runs).chain(night).collect();
         let mut chains = self.data.circulations(&trips);
         if has_night {
-            chains.retain(|c| !in_the_way(c));
+            for chain in &mut chains {
+                while chain.last().is_some_and(|t| waits_for_the_morning(t)) {
+                    chain.pop();
+                }
+            }
+            chains.retain(|c| !c.is_empty() && !in_the_way(c));
         }
         let places: HashMap<i64, i64> = trips.iter().zip(0..).map(|(t, i)| (t.id, i)).collect();
         self.list_length = self.list_length.max(trips.len() as i64);

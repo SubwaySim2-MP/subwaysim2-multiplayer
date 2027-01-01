@@ -28,7 +28,7 @@ use crate::json::{arr, as_f64, as_i64, as_str, entries, ints, obj_get, read_file
 use crate::mapdata::MapData;
 
 use timetable::value_text;
-pub use night::{in_the_way, NightService};
+pub use night::{in_the_way, waits_for_the_morning, NightService};
 pub use timetable::{CustomDestination, Detour, Stop, Timetable, Waypoint};
 
 pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
@@ -410,7 +410,9 @@ impl GameData {
         let by_id: HashMap<i64, &Arc<Timetable>> = trips.iter().map(|t| (t.id, t)).collect();
         let mut chains = Vec::new();
         for t in trips {
-            if t.source_id.and_then(|s| by_id.get(&s)).is_some_and(|s| all || s.continues) {
+            // a link to another day stays cut: before a weekday the list has night trips of
+            // Saturday, which Friday's own trips lead to as well
+            if t.source_id.and_then(|s| by_id.get(&s)).is_some_and(|s| (all || s.continues) && s.days_until(t) == 0) {
                 continue;
             }
             let mut chain = Vec::new();
@@ -421,7 +423,7 @@ impl GameData {
                     break;
                 }
                 chain.push(c.clone());
-                cur = c.followup_id.filter(|_| all || c.continues).and_then(|f| by_id.get(&f).copied());
+                cur = c.followup_id.filter(|_| all || c.continues).and_then(|f| by_id.get(&f).copied()).filter(|n| c.days_until(n) == 0);
             }
             chains.push(chain);
         }

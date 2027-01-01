@@ -1,6 +1,8 @@
 //! Night service before weekdays (config `night_service`, off unless the host asks for it):
-//! the game runs trains through the night only at weekends. With it, a weekday gets the
-//! trips of the coming Saturday that fit between its own last trains and its first ones.
+//! the game runs trains through the night only at weekends. With it, the nights before
+//! Monday to Friday get trips of the coming Saturday. Such a night is in two day plans: the
+//! day before runs Saturday's trips from after midnight (24:45, 25:03, ...) on from its own
+//! last trains, and the weekday itself those from early in the morning up to its first ones.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -14,6 +16,8 @@ use crate::dates;
 const NIGHT_SPLIT: f64 = 150.0;
 /// min: a night trip starts before this
 const NIGHT_LIMIT: f64 = 360.0;
+/// min: a day's own trains may be over from this on
+const EVENING: f64 = 1380.0;
 /// min a night trip keeps to the weekday's own trips of the same way
 const NIGHT_MARGIN: f64 = 5.0;
 /// empty runs in a row between two trips of a night train (into the siding and out again)
@@ -67,6 +71,12 @@ pub fn in_the_way(chain: &[Arc<Timetable>]) -> bool {
         })
 }
 
+/// An empty train's last run, which only waits in a siding for the morning (on Gesamt from
+/// 0:55 to 4:07). Night trains turn in those sidings.
+pub fn waits_for_the_morning(t: &Timetable) -> bool {
+    t.is_service_run && t.followup_id.is_none() && t.stops.len() == 1 && !t.real.is_empty() && t.real_time(0) - t.real_arrival(0) >= LONG_WAIT
+}
+
 /// (line, first station, last station)
 type Way<'a> = (&'a str, &'a str, &'a str);
 
@@ -99,34 +109,51 @@ impl Gap {
 }
 
 impl GameData {
-    /// The trips a day runs at night besides its own plan: none unless it is a Monday to
-    /// Friday and `night_service` is on. In the order of Saturday's plan, linked only among
-    /// each other.
+    /// The trips a day runs at night besides its own plan (`night_service`): before a Monday
+    /// to Friday, that night's part after midnight (times from 1440 on, Sunday to Thursday),
+    /// and on a Monday to Friday its part up to the first own trains. In the order of
+    /// Saturday's plan, linked among each other and over midnight.
     pub fn night_trips(&self, unix_day: i64) -> Vec<Arc<Timetable>> {
         let wday = dates::lua_wday(unix_day); // Sunday = 1
-        if !self.night_service.is_on() || !(2..=6).contains(&wday) {
+        if !self.night_service.is_on() || wday == 7 {
             return Vec::new();
         }
+        let (morning, evening) = (wday >= 2, wday <= 5);
         let own = self.trips_for(unix_day);
         let saturday = self.trips_for(unix_day + 7 - wday);
         let mut ways: HashMap<Way, Gap> = HashMap::new();
         let mut lines: HashMap<&str, Gap> = HashMap::new();
+        // the last own departure, per line and per first station of a line
+        let mut last_of_line: HashMap<&str, f64> = HashMap::new();
+        let mut last_from: HashMap<(&str, &str), f64> = HashMap::new();
         for t in own.iter().filter(|t| is_service(t)) {
-            ways.entry(way(t)).or_default().add(t.first_arrival());
-            lines.entry(t.line.as_str()).or_default().add(t.first_arrival());
+            let start = t.first_arrival();
+            ways.entry(way(t)).or_default().add(start);
+            lines.entry(t.line.as_str()).or_default().add(start);
+            let (line, from, _) = way(t);
+            for last in [last_of_line.entry(line).or_insert(start), last_from.entry((line, from)).or_insert(start)] {
+                *last = last.max(start);
+            }
         }
         let own_keys: HashSet<String> = own.iter().map(|t| t.game_key()).collect();
         let own_ids: HashSet<i64> = own.iter().map(|t| t.id).collect();
         let new = |t: &Timetable| !own_ids.contains(&t.id) && !own_keys.contains(&t.game_key());
 
+        let in_the_morning = |t: &Timetable| {
+            // a way the weekday doesn't have goes by its line
+            let gap = ways.get(&way(t)).filter(|g| g.morning.is_some()).or_else(|| lines.get(t.line.as_str()));
+            gap.is_some_and(|g| g.holds(t.first_arrival()))
+        };
+        let after_the_last = |t: &Timetable| {
+            let (line, from, _) = way(t);
+            let last = last_from.get(&(line, from)).filter(|&&m| m >= EVENING).or_else(|| last_of_line.get(line));
+            let start = t.first_arrival();
+            (EVENING..1440.0 + NIGHT_LIMIT).contains(&start) && last.is_some_and(|&m| start > m + NIGHT_MARGIN)
+        };
         let trips: HashSet<i64> = saturday
             .iter()
             .filter(|t| is_service(t) && new(t) && self.night_service.includes(&t.line))
-            .filter(|t| {
-                // a way the weekday doesn't have goes by its line
-                let gap = ways.get(&way(t)).filter(|g| g.morning.is_some()).or_else(|| lines.get(t.line.as_str()));
-                gap.is_some_and(|g| g.holds(t.first_arrival()))
-            })
+            .filter(|t| (morning && in_the_morning(t)) || (evening && after_the_last(t)))
             .map(|t| t.id)
             .collect();
         // and the empty runs that take a train from one of them to the next
@@ -151,9 +178,11 @@ impl GameData {
             .iter()
             .filter(|t| chosen.contains(&t.id))
             .map(|t| {
+                // a train runs on over midnight: those links stay (`next_day_trip`)
                 let mut trip = Timetable::clone(t);
-                trip.source_id = trip.source_id.filter(|i| chosen.contains(i));
-                trip.followup_id = trip.followup_id.filter(|i| chosen.contains(i));
+                let other = |i: i64| self.timetables.get(&i);
+                trip.source_id = trip.source_id.filter(|&i| chosen.contains(&i) || other(i).is_some_and(|o| o.days_until(t) == 1));
+                trip.followup_id = trip.followup_id.filter(|&i| chosen.contains(&i) || other(i).is_some_and(|o| t.days_until(o) == 1));
                 Arc::new(trip)
             })
             .collect()
@@ -219,8 +248,36 @@ mod tests {
         g.night_service = NightService::Lines(vec!["u2".into()]);
         assert_eq!(ids(&g.night_trips(monday)), [16]);
         for (date, what) in [("2026-12-19", "Saturday"), ("2026-12-20", "Sunday")] {
-            assert!(g.night_trips(dates::parse_iso(date).unwrap()).is_empty(), "{what} has its own");
+            let night = g.night_trips(dates::parse_iso(date).unwrap());
+            assert!(night.iter().all(|t| t.first_arrival() >= EVENING), "{what} has its own morning");
         }
+    }
+
+    /// The night after a weekday starts on that day's own plan: Saturday's late trips go on
+    /// from its last trains.
+    #[test]
+    fn after_the_last_trains() {
+        let game = json!({
+            "format": "SWS2_Multiplayer.gamedata", "version": 1, "mapName": "Testmap",
+            "stations": {},
+            "timetables": {
+                "1": trip("U1", "A", "B", 240, None, false),
+                "3": trip("U1", "A", "B", 1470, None, false),
+                // Saturday: as the weekday until 24:30, then on
+                "11": trip("U1", "A", "B", 1470, None, false),
+                "12": trip("U1", "A", "B", 1480, None, false),
+                "13": trip("U1", "A", "B", 1575, None, false),
+            },
+            "dayPlans": { "1": [1, 3], "5": [1, 3], "6": [1, 3], "7": [11, 12, 13] },
+        });
+        let mut g = GameData::from_value(&game, "test".into()).unwrap();
+        g.night_service = NightService::All(true);
+        // Thursday 31 December 2026 and Sunday 3 January 2027: the next day is a weekday
+        for date in ["2026-12-31", "2027-01-03"] {
+            assert_eq!(ids(&g.night_trips(dates::parse_iso(date).unwrap())), [12, 13], "{date}");
+        }
+        // Friday's own plan goes on into Saturday in the game
+        assert!(g.night_trips(dates::parse_iso("2027-01-01").unwrap()).is_empty());
     }
 
     #[test]
