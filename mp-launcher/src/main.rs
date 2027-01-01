@@ -3,13 +3,15 @@
 //! Without arguments: the window (server list, name, Play). Play checks that the
 //! mod's pak is in the game's Mods folder, starts the relay (UDP 47830 <-> the server's
 //! WebSocket), writes MP_Launch.lua and starts the game through Steam; the game joins
-//! from its main menu.
+//! from its main menu. The window also offers to update the launcher and the pak from the
+//! GitHub releases (update.rs).
 //!
 //! For scripts and tests, without a window:
 //!   mp-launcher info <address>           server info as JSON, ping, URL
 //!   mp-launcher scan                     servers on the LAN
 //!   mp-launcher play <address> --name N [--password PW] [--no-game] [--relay-port P]
 //!   mp-launcher mods [--out FILE]        for hosts: the checksums of the installed mods
+//!   mp-launcher update [--check]         install what the latest release has (--check: only say)
 //! MP_GAME_DIR overrides the game folder (Documents/My Games/SubwaySim 2).
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -20,6 +22,7 @@ mod discord;
 mod games;
 mod lang;
 mod mods;
+mod update;
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -41,6 +44,12 @@ enum Command {
     Info { address: String },
     /// list the servers on the LAN
     Scan,
+    /// update the launcher and the mod from the latest GitHub release
+    Update {
+        /// only say what there is
+        #[arg(long)]
+        check: bool,
+    },
     /// for hosts: write MP_Mods.toml, the checksums of the mods in the game's Mods folder
     Mods {
         /// (default: MP_Mods.toml in Documents/My Games/SubwaySim 2, where the map exports are)
@@ -81,6 +90,24 @@ async fn headless(cmd: Command) -> Result<(), String> {
             for s in core::scan_lan(Duration::from_millis(1500)).await? {
                 out(format!("{}  {}  map {}  {}/{}  protocol {}", s.addr, s.name, s.map, s.players, s.max_players, s.protocol));
             }
+        }
+        Command::Update { check } => {
+            let game_dir = core::game_dir().ok_or("no game folder")?;
+            tokio::task::spawn_blocking(move || {
+                let found = update::check(&game_dir)?;
+                if found.is_empty() {
+                    out("up to date");
+                } else {
+                    out(format!("{} available: {}", found.version, found.what()));
+                    if !check {
+                        update::install(&found, &game_dir)?;
+                        out("installed");
+                    }
+                }
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
         }
         Command::Mods { out: file } => {
             let game_dir = core::game_dir().ok_or("no game folder")?;
@@ -148,6 +175,7 @@ fn main() -> ExitCode {
         };
     }
     lang::follow_system();
+    update::clean_up();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).expect("icon.png is a PNG");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

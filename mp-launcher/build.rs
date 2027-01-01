@@ -7,7 +7,13 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    winresource::WindowsResource::new()
+    println!("cargo:rerun-if-env-changed=MP_RELEASE");
+    let mut resources = winresource::WindowsResource::new();
+    // the release workflow names the version (the crate's own says nothing about it)
+    if let Ok(release) = std::env::var("MP_RELEASE") {
+        resources.set("FileVersion", &release).set("ProductVersion", &release);
+    }
+    resources
         .set_icon("icon.ico")
         .set("ProductName", "SubwaySim 2 Multiplayer")
         .set("FileDescription", "SubwaySim 2 Multiplayer Launcher")

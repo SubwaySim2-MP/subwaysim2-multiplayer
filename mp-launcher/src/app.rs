@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use crate::core::{self, PlayOptions, Report, ServerInfo};
 use crate::discord::{self, Presence};
 use crate::lang::{german, tr};
+use crate::update::{self, Update};
 
 const MAX_LOG: usize = 300;
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
@@ -118,7 +119,19 @@ enum Phase {
     Failed(String),
 }
 
+#[derive(Default)]
+enum Updating {
+    #[default]
+    Nothing,
+    Offered(Update),
+    Installing,
+    Failed(Update, String),
+    /// the new launcher, to be started as this one closes
+    Restart(PathBuf),
+}
+
 struct Shared {
+    update: Updating,
     servers: BTreeMap<String, Entry>,
     scanning: bool,
     log: Vec<String>,
@@ -180,8 +193,9 @@ impl Launcher {
             servers.insert(core::server_url(s), Entry { label: s.clone(), saved: true, ..Default::default() });
         }
         let game_dir = core::game_dir();
-        let mut shared = Shared { servers, scanning: false, log: Vec::new(), log_file: open_log_file(), phase: Phase::Idle };
-        shared.log(format!("SWS2_Multiplayer launcher {} (protocol {}), UTC times", env!("CARGO_PKG_VERSION"), mp_proto::PROTOCOL_VERSION));
+        let mut shared = Shared { update: Updating::Nothing, servers, scanning: false, log: Vec::new(), log_file: open_log_file(), phase: Phase::Idle };
+        let release = update::this_release().unwrap_or("(own build)");
+        shared.log(format!("SWS2_Multiplayer launcher {release} (protocol {}), UTC times", mp_proto::PROTOCOL_VERSION));
         match &game_dir {
             Some(d) => shared.log(format!("Game folder: {}", d.display())),
             None => shared.log("The Documents folder was not found: the game cannot be told to join."),
@@ -200,7 +214,102 @@ impl Launcher {
             ctx: cc.egui_ctx.clone(),
         };
         app.refresh();
+        app.check_for_update();
         app
+    }
+
+    fn check_for_update(&self) {
+        let Some(game_dir) = self.game_dir.clone() else { return };
+        let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
+        self.rt.spawn_blocking(move || {
+            let found = update::check(&game_dir);
+            let mut s = shared.lock().unwrap();
+            match found {
+                Ok(found) if !found.is_empty() => {
+                    s.log(format!("Release {} has an update: {}", found.version, found.what()));
+                    s.update = Updating::Offered(found);
+                }
+                Ok(_) => {}
+                // playing works without: only for the log
+                Err(e) => s.log(format!("Update check failed: {e}")),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_update(&self, found: Update) {
+        let Some(game_dir) = self.game_dir.clone() else { return };
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.log(format!("Installing release {}", found.version));
+            s.update = Updating::Installing;
+        }
+        let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
+        self.rt.spawn_blocking(move || {
+            let done = update::install(&found, &game_dir);
+            let mut s = shared.lock().unwrap();
+            s.update = match done {
+                Ok(Some(launcher)) => Updating::Restart(launcher),
+                Ok(None) => {
+                    s.log("Installed.");
+                    Updating::Nothing
+                }
+                Err(e) => {
+                    s.log(format!("Update failed: {e}"));
+                    Updating::Failed(found, e)
+                }
+            };
+            ctx.request_repaint();
+        });
+    }
+
+    /// The line above the server list that offers an update, if there is one.
+    fn update_bar(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let mut install = None;
+        let mut restart = None;
+        {
+            let s = self.shared.lock().unwrap();
+            let (found, error) = match &s.update {
+                Updating::Nothing => return,
+                Updating::Offered(found) => (Some(found), None),
+                Updating::Failed(found, e) => (Some(found), Some(e)),
+                Updating::Installing => (None, None),
+                Updating::Restart(launcher) => {
+                    restart = Some(launcher.clone());
+                    (None, None)
+                }
+            };
+            ui.horizontal(|ui| match found {
+                Some(found) => {
+                    match error {
+                        Some(e) => ui.colored_label(RED, format!("{}: {e}", tr("Update failed", "Update fehlgeschlagen"))),
+                        None => ui.colored_label(
+                            Color32::LIGHT_YELLOW,
+                            format!("{} {}: {}", tr("Update available", "Update verfügbar"), found.version, found.what()),
+                        ),
+                    };
+                    // not while playing: the game holds the pak, and a restart would end the session
+                    if ui.add_enabled(!busy, egui::Button::new(tr("Update", "Aktualisieren"))).clicked() {
+                        install = Some(found.clone());
+                    }
+                }
+                None => {
+                    ui.spinner();
+                    ui.label(tr("Updating...", "Aktualisiere..."));
+                }
+            });
+        }
+        ui.add_space(4.0);
+        if let Some(found) = install {
+            self.install_update(found);
+        }
+        if let Some(launcher) = restart {
+            self.shared.lock().unwrap().update = Updating::Nothing;
+            match std::process::Command::new(&launcher).spawn() {
+                Ok(_) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.shared.lock().unwrap().log(format!("Please start {} again: {e}", launcher.display())),
+            }
+        }
     }
 
     fn query(&self, url: String) {
@@ -469,6 +578,7 @@ impl eframe::App for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let phase = self.shared.lock().unwrap().phase.clone();
         let busy = matches!(phase, Phase::Starting(_) | Phase::Running { .. });
+        let updating = matches!(self.shared.lock().unwrap().update, Updating::Installing | Updating::Restart(_));
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
@@ -484,6 +594,7 @@ impl eframe::App for Launcher {
                 });
             });
             ui.add_space(4.0);
+            self.update_bar(ui, busy);
         });
 
         egui::Panel::bottom("bottom").show(ui, |ui| {
@@ -523,6 +634,7 @@ impl eframe::App for Launcher {
                                 .is_some_and(|p| !p.is_empty());
                         }
                         let can = self.selected.is_some()
+                            && !updating
                             && self.game_dir.is_some()
                             && !self.settings.name.trim().is_empty()
                             && password_ok;

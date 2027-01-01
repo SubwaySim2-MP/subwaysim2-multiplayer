@@ -247,6 +247,14 @@ A server with a password doesn't answer the LAN search: add it by its address.
 
 The launcher's window is in German on a German Windows and in English otherwise.
 
+### Updates
+
+At its start the launcher asks GitHub for the latest release. If that has a newer launcher or another
+pak than the one installed, it offers **Update**: the pak goes into the `Mods` folder (with the game
+closed), a new launcher replaces itself and starts again. A download that doesn't have the checksum
+GitHub gives for it is thrown away. `mp-launcher update` does the same without the window
+(`--check` only says what there is). A launcher built by yourself updates the pak, never itself.
+
 ### Discord
 
 While the launcher is open, your Discord profile shows what you do (Discord's desktop app
