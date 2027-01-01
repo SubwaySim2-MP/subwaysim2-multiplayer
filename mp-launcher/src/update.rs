@@ -116,6 +116,8 @@ pub struct Update {
     pub page: Option<String>,
     pub launcher: Option<Asset>,
     pub pak: Option<Asset>,
+    /// no update, but the mod isn't installed at all
+    pub missing: bool,
 }
 
 impl Update {
@@ -148,7 +150,8 @@ pub fn plan(release: &Release, own: Option<&str>, pak_sum: Option<&str>, loose: 
     let notes = notes(release.body.as_deref().unwrap_or(""), crate::lang::german());
     // only a page of GitHub is opened in the browser
     let page = release.html_url.clone().filter(|u| u.starts_with("https://github.com/"));
-    Update { version, notes, page, launcher, pak }
+    let missing = launcher.is_none() && pak.is_some() && pak_sum.is_none();
+    Update { version, notes, page, launcher, pak, missing }
 }
 
 fn agent() -> ureq::Agent {
@@ -310,7 +313,8 @@ mod tests {
         assert!(u.launcher.is_some() && u.pak.is_some() && u.version == "0.9.40");
         assert!(up(Some("0.9.40"), Some(SUM), false).is_empty(), "all there");
         let u = up(Some("0.9.40"), None, false);
-        assert!(u.launcher.is_none() && u.pak.is_some(), "the mod is missing");
+        assert!(u.launcher.is_none() && u.pak.is_some() && u.missing, "the mod is missing");
+        assert!(!up(Some("0.9.40"), Some("old"), false).missing && !up(Some("0.9.39"), None, false).missing);
         assert!(up(Some("0.9.41"), Some("old"), false).is_empty(), "never back");
         let u = up(None, Some("old"), false);
         assert!(u.launcher.is_none() && u.pak.is_some(), "an own build stays");

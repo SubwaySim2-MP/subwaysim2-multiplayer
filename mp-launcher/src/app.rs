@@ -132,6 +132,7 @@ enum Updating {
         version: String,
         /// the launcher is replaced and starts again
         restarts: bool,
+        missing: bool,
     },
     Failed(Update, String),
     /// the new launcher, to be started as this one closes
@@ -256,7 +257,7 @@ impl Launcher {
             let mut s = self.shared.lock().unwrap();
             s.log(format!("Installing release {}", found.version));
             let (version, restarts) = (found.version.clone(), found.launcher.is_some());
-            s.update = Updating::Installing { version, restarts };
+            s.update = Updating::Installing { version, restarts, missing: found.missing };
         }
         let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
         self.rt.spawn_blocking(move || {
@@ -290,8 +291,8 @@ impl Launcher {
                 Updating::Nothing => return,
                 Updating::Offered(found) => (Some(found), None),
                 Updating::Failed(found, e) => (Some(found), Some(e)),
-                Updating::Installing { version, restarts } => {
-                    installing = Some((version.clone(), *restarts));
+                Updating::Installing { version, restarts, missing } => {
+                    installing = Some((version.clone(), *restarts, *missing));
                     (None, None)
                 }
                 Updating::Restart(launcher) => {
@@ -309,7 +310,10 @@ impl Launcher {
                         .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(title(&found.version));
+                                match found.missing {
+                                    true => ui.label(mod_missing()),
+                                    false => ui.label(title(&found.version)),
+                                };
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     // opens the dialog again
                                     if ui.button(tr("Show", "Anzeigen")).clicked() {
@@ -326,8 +330,8 @@ impl Launcher {
                         ui.set_width(420.0);
                         ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
                         let Some(found) = found else {
-                            if let Some((version, restarts)) = &installing {
-                                update_running(ui, version, *restarts);
+                            if let Some((version, restarts, missing)) = &installing {
+                                update_running(ui, version, *restarts, *missing);
                             }
                             return;
                         };
@@ -345,6 +349,7 @@ impl Launcher {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let text = match error {
                                     Some(_) => tr("Try again", "Erneut versuchen"),
+                                    None if found.missing => tr("Install", "Installieren"),
                                     None => tr("Update now", "Jetzt aktualisieren"),
                                 };
                                 let main = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT);
@@ -866,14 +871,16 @@ mod tests {
 /// The upper part of the update dialog: the versions, what is installed, and what is new.
 fn update_details(ui: &mut egui::Ui, found: &Update, error: Option<&str>) {
     let title = match error {
+        Some(_) if found.missing => tr("Installation failed", "Installation fehlgeschlagen"),
         Some(_) => tr("Update failed", "Update fehlgeschlagen"),
+        None if found.missing => mod_missing(),
         None => tr("A new version is ready", "Eine neue Version ist da"),
     };
     ui.label(RichText::new(title).size(21.0).strong());
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         match update::this_release() {
-            Some(own) if own != found.version => {
+            Some(own) if own != found.version && !found.missing => {
                 ui.label(RichText::new(own).weak());
                 ui.label(RichText::new(egui_phosphor::regular::ARROW_RIGHT).weak());
                 ui.label(RichText::new(&found.version).weak());
@@ -919,13 +926,18 @@ fn update_details(ui: &mut egui::Ui, found: &Update, error: Option<&str>) {
     });
 }
 
+fn mod_missing() -> &'static str {
+    tr("The mod is not installed", "Die Mod ist nicht installiert")
+}
+
 /// The dialog while an update is downloaded and installed.
-fn update_running(ui: &mut egui::Ui, version: &str, restarts: bool) {
+fn update_running(ui: &mut egui::Ui, version: &str, restarts: bool, missing: bool) {
     ui.vertical_centered(|ui| {
         ui.add_space(10.0);
         ui.add(egui::Spinner::new().size(40.0).color(ACCENT));
         ui.add_space(16.0);
-        let title = format!("{} {version}", tr("Updating to", "Aktualisiere auf"));
+        let doing = if missing { tr("Installing version", "Installiere Version") } else { tr("Updating to", "Aktualisiere auf") };
+        let title = format!("{doing} {version}");
         ui.label(RichText::new(title).size(19.0).strong());
         ui.add_space(4.0);
         let hint = if restarts {
