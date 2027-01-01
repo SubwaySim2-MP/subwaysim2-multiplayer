@@ -22,6 +22,7 @@ mod discord;
 mod games;
 mod lang;
 mod mods;
+mod signature;
 mod update;
 
 use std::io::Write as _;

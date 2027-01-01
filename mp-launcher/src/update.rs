@@ -2,7 +2,8 @@
 //!
 //! A release is a tag `v<version>` with `mp-launcher.exe` (built by the release workflow) and
 //! the mod's pak (built by hand and attached before the release is published). Nothing is
-//! installed that doesn't have the SHA-256 GitHub gives for it. A release still being put
+//! installed that doesn't have the SHA-256 GitHub gives for it, and no launcher without our
+//! signature (signature.rs). A release still being put
 //! together is a draft, which `releases/latest` doesn't show.
 
 use std::cmp::Ordering;
@@ -16,6 +17,7 @@ use serde::Deserialize;
 
 use crate::core;
 use crate::lang::tr;
+use crate::signature;
 
 const LATEST: &str = "https://api.github.com/repos/SubwaySim2-MP/subwaysim2-multiplayer/releases/latest";
 const LAUNCHER_ASSET: &str = "mp-launcher.exe";
@@ -174,14 +176,24 @@ fn beside(exe: &Path, ending: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// Replace `exe`, which may be running: Windows lets it be renamed, not overwritten.
-fn install_launcher(asset: &Asset, exe: &Path) -> Result<(), String> {
-    let (new, old) = (beside(exe, ".new"), beside(exe, ".old"));
+/// The new launcher, downloaded beside `exe` and only left there if `verify` takes it.
+fn fetch_launcher(asset: &Asset, exe: &Path, verify: fn(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
+    let new = beside(exe, ".new");
     download(asset, &new)?;
+    verify(&new).inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })?;
+    Ok(new)
+}
+
+/// Put `new` in the place of `exe`, which may be running: Windows lets it be renamed, not
+/// overwritten.
+fn replace(exe: &Path, new: &Path) -> Result<(), String> {
+    let old = beside(exe, ".old");
     let failed = |e: std::io::Error| format!("{}: {e}", exe.display());
     let _ = std::fs::remove_file(&old);
     std::fs::rename(exe, &old).map_err(failed)?;
-    std::fs::rename(&new, exe).map_err(|e| {
+    std::fs::rename(new, exe).map_err(|e| {
         let _ = std::fs::rename(&old, exe);
         failed(e)
     })
@@ -199,13 +211,20 @@ pub fn clean_up() {
 /// Install all of `update`. Returns the launcher to start in place of this one, if that was
 /// replaced. Blocks.
 pub fn install(update: &Update, game_dir: &Path) -> Result<Option<PathBuf>, String> {
-    // the pak first: a launcher that is replaced starts anew and asks again
-    if let Some(pak) = &update.pak {
-        install_pak(pak, game_dir)?;
-    }
-    let Some(launcher) = &update.launcher else { return Ok(None) };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    install_launcher(launcher, &exe)?;
+    // the launcher is fetched and checked before anything changes: a release with one that
+    // isn't ours installs nothing
+    let new = update.launcher.as_ref().map(|l| fetch_launcher(l, &exe, signature::verify)).transpose()?;
+    // the pak before the launcher: a launcher that is replaced starts anew and asks again
+    if let Some(pak) = &update.pak {
+        install_pak(pak, game_dir).inspect_err(|_| {
+            if let Some(new) = &new {
+                let _ = std::fs::remove_file(new);
+            }
+        })?;
+    }
+    let Some(new) = new else { return Ok(None) };
+    replace(&exe, &new)?;
     Ok(Some(exe))
 }
 
@@ -263,12 +282,15 @@ mod tests {
         let exe = dir.join("mp-launcher.exe");
         std::fs::write(&exe, "before").unwrap();
 
-        for damaged in ["hellO", "hello and more"] {
-            assert!(install_launcher(&asset("mp-launcher.exe", Some(SUM), &serve(damaged)), &exe).is_err());
+        let ours: fn(&Path) -> Result<(), String> = |_| Ok(());
+        let not_ours: fn(&Path) -> Result<(), String> = |_| Err("not ours".into());
+        for (answer, verify) in [("hellO", ours), ("hello and more", ours), ("hello", not_ours)] {
+            assert!(fetch_launcher(&asset("mp-launcher.exe", Some(SUM), &serve(answer)), &exe, verify).is_err());
             assert_eq!(std::fs::read_to_string(&exe).unwrap(), "before");
             assert!(!beside(&exe, ".new").exists());
         }
-        install_launcher(&asset("mp-launcher.exe", Some(SUM), &serve("hello")), &exe).unwrap();
+        let new = fetch_launcher(&asset("mp-launcher.exe", Some(SUM), &serve("hello")), &exe, ours).unwrap();
+        replace(&exe, &new).unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "hello");
         assert_eq!(std::fs::read_to_string(beside(&exe, ".old")).unwrap(), "before");
         std::fs::remove_dir_all(&dir).unwrap();

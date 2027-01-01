@@ -277,7 +277,8 @@ The launcher's window is in German on a German Windows and in English otherwise.
 At its start the launcher asks GitHub for the latest release. If that has a newer launcher or another
 pak than the one installed, it offers **Update**: the pak goes into the `Mods` folder (with the game
 closed), a new launcher replaces itself and starts again. A download that doesn't have the checksum
-GitHub gives for it is thrown away. `mp-launcher update` does the same without the window
+GitHub gives for it is thrown away, and so is a launcher without our signature
+([Checking a download](#checking-a-download)). `mp-launcher update` does the same without the window
 (`--check` only says what there is). A launcher built by yourself updates the pak, never itself.
 
 ### Discord
