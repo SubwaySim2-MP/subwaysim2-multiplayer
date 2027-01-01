@@ -1,9 +1,10 @@
-//! Is a downloaded launcher ours? It has to carry the signature of the releases' certificate
-//! and be unchanged since it was signed (tools/Sign.ps1).
+//! May a downloaded launcher be installed? Yes if it is unchanged since it was signed, and
+//! either Windows trusts the signature or it is from the releases' own certificate
+//! (tools/Sign.ps1).
 //!
-//! The certificate is self-signed, so Windows never trusts it: what counts here is that the
-//! signature fits the file and that the certificate is this one. A release signed with a new
-//! certificate is refused by the launchers before it; players then download it by hand.
+//! Our own certificate is self-signed, so Windows never trusts it: it is known by its
+//! fingerprint. A certificate bought from an authority passes as it is, so releases can be
+//! signed with one without the launchers before having to know it.
 
 use std::path::Path;
 
@@ -29,16 +30,16 @@ fn judge(status: i32, signer: Option<&str>) -> Result<(), String> {
     use crate::lang::tr;
 
     // "fits the file, but I don't know who that is" is what a self-signed certificate gets
-    let fits = [0, CERT_E_UNTRUSTEDROOT, CERT_E_CHAINING].contains(&status);
-    match signer {
-        Some(signer) if fits && signer == RELEASE_CERT => Ok(()),
-        _ => Err(format!(
-            "{} (0x{:08X}, {})",
-            tr("the new launcher is not signed by us or was changed", "der neue Launcher ist nicht von uns signiert oder wurde verändert"),
-            status as u32,
-            signer.unwrap_or("-")
-        )),
+    let unknown = status == CERT_E_UNTRUSTEDROOT || status == CERT_E_CHAINING;
+    if status == 0 || (unknown && signer == Some(RELEASE_CERT)) {
+        return Ok(());
     }
+    Err(format!(
+        "{} (0x{:08X}, {})",
+        tr("the new launcher has no signature to trust, or was changed", "der neue Launcher hat keine vertrauenswürdige Signatur oder wurde verändert"),
+        status as u32,
+        signer.unwrap_or("-")
+    ))
 }
 
 #[cfg(windows)]
@@ -50,7 +51,7 @@ fn read(file: &Path) -> (i32, Option<String>) {
     use windows_sys::Win32::Security::Cryptography::{CertGetCertificateContextProperty, CERT_SHA1_HASH_PROP_ID};
     use windows_sys::Win32::Security::WinTrust::{
         WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-        WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
         WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
 
@@ -68,7 +69,6 @@ fn read(file: &Path) -> (i32, Option<String>) {
         data.dwUnionChoice = WTD_CHOICE_FILE;
         data.Anonymous.pFile = &mut info;
         data.dwStateAction = WTD_STATEACTION_VERIFY;
-        data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
 
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
         let status = WinVerifyTrust(null_mut(), &mut action, (&raw mut data).cast());
@@ -98,14 +98,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_our_untouched_signature() {
+    fn trusted_or_our_untouched_signature() {
         let untrusted = 0x800B0109_u32 as i32;
         let changed = 0x80096010_u32 as i32;
         assert!(judge(untrusted, Some(RELEASE_CERT)).is_ok());
         assert!(judge(0, Some(RELEASE_CERT)).is_ok());
         assert!(judge(changed, Some(RELEASE_CERT)).is_err());
-        assert!(judge(untrusted, Some("5F4B722FE2B461D8DD4A6C4BF26B23E65BF69233")).is_err());
-        assert!(judge(0, None).is_err());
+        let other = Some("5F4B722FE2B461D8DD4A6C4BF26B23E65BF69233");
+        assert!(judge(0, other).is_ok(), "one Windows trusts");
+        assert!(judge(untrusted, other).is_err() && judge(changed, other).is_err());
+        assert!(judge(0x800B0100_u32 as i32, None).is_err(), "not signed");
         // the test program itself is signed by nobody
         assert!(verify(&std::env::current_exe().unwrap()).is_err());
     }

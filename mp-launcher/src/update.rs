@@ -2,8 +2,8 @@
 //!
 //! A release is a tag `v<version>` with `mp-launcher.exe` (built by the release workflow) and
 //! the mod's pak (built by hand and attached before the release is published). Nothing is
-//! installed that doesn't have the SHA-256 GitHub gives for it, and no launcher without our
-//! signature (signature.rs). A release still being put
+//! installed that doesn't have the SHA-256 GitHub gives for it, and no launcher without a
+//! signature to trust (signature.rs). A release still being put
 //! together is a draft, which `releases/latest` doesn't show.
 
 use std::cmp::Ordering;
