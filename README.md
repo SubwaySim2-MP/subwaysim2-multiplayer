@@ -6,7 +6,7 @@ game is only a client.
 
 | Program | Runs on | Does |
 |---|---|---|
-| `mp-server` | a PC on the LAN, or a server anywhere (Linux VPS, Windows) | world clock, AI traffic, players |
+| `mp-server` | a PC on the LAN, or a server anywhere (Linux x86_64 and arm64, Windows) | world clock, AI traffic, players |
 | `mp-launcher` | each player's PC (Windows, [Linux with Proton](#players-on-linux)) | server list, checks the mod, relay, starts the game, which joins by itself |
 | `mp-relay` | a player's PC, without the launcher | the game's UDP port <-> the server over WebSocket |
 | `mp-sim` | anywhere | runs the AI traffic for hours without players and reports problems |
@@ -51,14 +51,16 @@ rather than the kit's own build: that one puts 155 MB of the kit's shared assets
 
 1. Set the mod's new version (mod.lua, MP_Config.lua, the .uplugin), write what is new into
    `changelog/<version>.en.md` and `.de.md`, and push the tag `v<version>`.
-2. The release workflow builds the server (Windows, Linux) and `mp-launcher.exe` into a **draft**
-   release, with the changelog as its description.
+2. The release workflow builds the server (Windows, Linux x86_64 and arm64) and the launcher
+   (`mp-launcher.exe`, `mp-launcher-linux-x86_64`) into a **draft** release, with the changelog as its
+   description.
 3. Build the pak (`tools\BuildMod.bat`), attach `SWS2_Multiplayer_v1.pak` to the draft and publish it.
 
 Launchers offer the update once the release is published.
 
-The workflow signs `mp-launcher.exe` and `mp-server.exe` and fails without the certificate:
-make it once with `tools\NewSigningCert.ps1`, which also says how to give it to GitHub.
+The workflow signs `mp-launcher.exe`, `mp-server.exe` and the Linux launcher (with `tools/sign.sh`,
+into a `.sig` file next to it) and fails without the certificate: make it once with
+`tools\NewSigningCert.ps1`, which also says how to give it to GitHub.
 
 ### Checking a download
 
@@ -73,6 +75,18 @@ $s = Get-AuthenticodeSignature .\mp-launcher.exe; $s.Status; $s.SignerCertificat
 The fingerprint must be exactly `92EEFA3842DB55A84BBACCCA6EACA2BBFB13AAE8`, and the status must
 not be `HashMismatch` (the file was changed) or `NotSigned`. `UnknownError` is normal: it means
 Windows doesn't know the certificate. A signature under our name with another fingerprint is not ours.
+
+The Linux launcher has the same certificate's signature in a file of its own,
+`mp-launcher-linux-x86_64.sig`. With both files in one folder:
+
+```
+openssl smime -verify -noverify -binary -inform DER -in mp-launcher-linux-x86_64.sig \
+  -content mp-launcher-linux-x86_64 -signer signer.pem -out /dev/null &&
+  openssl x509 -in signer.pem -noout -fingerprint -sha1
+```
+
+It must say `Verification successful` and then the same fingerprint, here with colons
+(`92:EE:FA:...`). The Linux server has no signature.
 
 ## The server's data
 
@@ -355,7 +369,9 @@ A server and a relay on the same PC both need UDP 47820: start that server with 
 
 ## Linux VPS
 
-Copy `mp-server` (built on Linux, or with the Dockerfile), the data folder and your
+Each release has the server for x86_64 and for arm64
+(`sws2-multiplayer-server-<version>-linux-<arch>.tar.gz`, glibc 2.35 or newer: Ubuntu 22.04, Debian 12).
+Copy `mp-server` (from there, built on Linux yourself, or with the Dockerfile), the data folder and your
 `mp-server.toml` (put it into the data folder), for example to `/opt/mp-server/`. As a systemd service, `/etc/systemd/system/mp-server.service`:
 
 ```

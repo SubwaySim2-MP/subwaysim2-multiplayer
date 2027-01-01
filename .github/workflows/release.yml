@@ -77,15 +77,39 @@ jobs:
 
   linux:
     needs: draft
-    runs-on: ubuntu-latest
+    # the oldest runners, so the programs also run on Ubuntu 22.04 and Debian 12. GitHub removes them on
+    # 2027-04-17: then build in an ubuntu:22.04 container instead
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p mp-server
-      - run: |
-          dir="sws2-multiplayer-server-${GITHUB_REF_NAME}-linux-x86_64"
+      - name: Server
+        run: |
+          cargo build --release -p mp-server
+          dir="sws2-multiplayer-server-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
           mkdir -p "$dir/data"
           cp data/README.md "$dir/data/"
           cp target/release/mp-server mp-server.example.toml README.md LICENSE "$dir/"
           tar czf "$dir.tar.gz" "$dir"
           gh release upload "$GITHUB_REF_NAME" "$dir.tar.gz"
+      # players of the Proton game; there is none on arm64
+      - name: Launcher
+        if: matrix.arch == 'x86_64'
+        env:
+          SIGNING_PFX: ${{ secrets.SIGNING_PFX }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+          MP_RELEASE="${GITHUB_REF_NAME#v}" cargo build --release -p mp-launcher
+          cp target/release/mp-launcher mp-launcher-linux-x86_64
+          bash tools/sign.sh mp-launcher-linux-x86_64
+          gh release upload "$GITHUB_REF_NAME" mp-launcher-linux-x86_64 mp-launcher-linux-x86_64.sig
