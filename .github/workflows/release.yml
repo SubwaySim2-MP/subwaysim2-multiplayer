@@ -26,7 +26,25 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME, but mod.lua says $mod"
             exit 1
           fi
-      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+      # what the launcher shows: the part of the player's language (changelog/README.md)
+      - name: The changelog, in both languages
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for file in "changelog/$version.en.md" "changelog/$version.de.md"; do
+            if [ ! -s "$file" ]; then
+              echo "::error::$file is missing"
+              exit 1
+            fi
+          done
+          {
+            echo "# English"
+            sed '1s/^\xEF\xBB\xBF//' "changelog/$version.en.md"
+            echo
+            echo "# Deutsch"
+            sed '1s/^\xEF\xBB\xBF//' "changelog/$version.de.md"
+            echo
+          } > "$RUNNER_TEMP/notes.md"
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --notes-file "$RUNNER_TEMP/notes.md" --generate-notes --title "$GITHUB_REF_NAME"
 
   windows:
     needs: draft

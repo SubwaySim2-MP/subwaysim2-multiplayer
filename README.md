@@ -48,8 +48,10 @@ rather than the kit's own build: that one puts 155 MB of the kit's shared assets
 
 ### Releases
 
-1. Set the mod's new version (mod.lua, MP_Config.lua, the .uplugin) and push the tag `v<version>`.
-2. The release workflow builds the server (Windows, Linux) and `mp-launcher.exe` into a **draft** release.
+1. Set the mod's new version (mod.lua, MP_Config.lua, the .uplugin), write what is new into
+   `changelog/<version>.en.md` and `.de.md`, and push the tag `v<version>`.
+2. The release workflow builds the server (Windows, Linux) and `mp-launcher.exe` into a **draft**
+   release, with the changelog as its description.
 3. Build the pak (`tools\BuildMod.bat`), attach `SWS2_Multiplayer_v1.pak` to the draft and publish it.
 
 Launchers offer the update once the release is published.
