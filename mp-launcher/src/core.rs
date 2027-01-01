@@ -38,12 +38,28 @@ const BETTER_GRACE: Duration = Duration::from_millis(1500);
 /// for a look whether the other scheme would have worked
 const HINT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// `Documents/My Games/SubwaySim 2` (MP_GAME_DIR overrides it, for tests).
+/// `Documents/My Games/SubwaySim 2`, on Linux the one in the game's Proton prefix
+/// (MP_GAME_DIR overrides it).
 pub fn game_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("MP_GAME_DIR") {
         return Some(PathBuf::from(d));
     }
+    #[cfg(target_os = "linux")]
+    return crate::proton::game_dir(&dirs::home_dir()?);
+    #[cfg(not(target_os = "linux"))]
     Some(dirs::document_dir()?.join("My Games").join("SubwaySim 2"))
+}
+
+/// Why there is no `game_dir`.
+pub fn no_game_dir() -> &'static str {
+    if cfg!(target_os = "linux") {
+        tr(
+            "SubwaySim 2 was not found in Steam: start it once with Proton, then start the launcher again",
+            "SubwaySim 2 wurde in Steam nicht gefunden: starte es einmal mit Proton und dann den Launcher neu",
+        )
+    } else {
+        tr("the Documents folder was not found", "der Ordner Dokumente wurde nicht gefunden")
+    }
 }
 
 pub fn mod_dir(game_dir: &Path) -> PathBuf {
@@ -436,7 +452,11 @@ pub fn game_running() -> bool {
         }
         false
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        games::running(&games::game_processes())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
@@ -448,7 +468,12 @@ pub fn start_game() -> Result<(), String> {
     #[cfg(windows)]
     let r = hidden(&mut std::process::Command::new("cmd")).args(["/C", "start", "", &url]).spawn();
     #[cfg(not(windows))]
-    let r = std::process::Command::new("xdg-open").arg(&url).spawn();
+    let r = {
+        use std::process::{Command, Stdio};
+        // Steam writes a lot into the terminal the launcher may run in
+        let open = |program: &str| Command::new(program).arg(&url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        open("xdg-open").or_else(|_| open("steam"))
+    };
     r.map(|_| ()).map_err(|e| format!("{}: {e}", tr("could not start Steam", "Steam konnte nicht gestartet werden")))
 }
 

@@ -25,6 +25,10 @@ clap = { version = "4", features = ["derive", "env"] }
 [build-dependencies]
 winresource = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# the signature of a downloaded launcher; native-tls links the system's OpenSSL anyway
+openssl = "0.10"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

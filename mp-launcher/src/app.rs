@@ -43,7 +43,8 @@ pub struct Settings {
     pub hide_from_discord: bool,
 }
 
-/// `%APPDATA%/SWS2_Multiplayer/launcher.json` (MP_LAUNCHER_CONFIG overrides it).
+/// `%APPDATA%/SWS2_Multiplayer/launcher.json`, on Linux under `~/.config`
+/// (MP_LAUNCHER_CONFIG overrides it).
 fn settings_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MP_LAUNCHER_CONFIG") {
         return Some(PathBuf::from(p));
@@ -209,7 +210,7 @@ impl Launcher {
         shared.log(format!("SWS2_Multiplayer launcher {release} (protocol {}), UTC times", mp_proto::PROTOCOL_VERSION));
         match &game_dir {
             Some(d) => shared.log(format!("Game folder: {}", d.display())),
-            None => shared.log("The Documents folder was not found: the game cannot be told to join."),
+            None => shared.log(format!("The game cannot be told to join: {}.", core::no_game_dir())),
         }
         let presence = Arc::new(Presence::new(!settings.hide_from_discord));
         presence.show(discord::idle(discord::texts()));
@@ -671,6 +672,10 @@ impl eframe::App for Launcher {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 match &phase {
+                    // why Play stays off
+                    Phase::Idle if self.game_dir.is_none() => {
+                        ui.colored_label(AMBER, core::no_game_dir());
+                    }
                     Phase::Idle => {
                         ui.label(if self.selected.is_some() { tr("Ready.", "Bereit.") } else { tr("Pick a server.", "Wähle einen Server.") });
                     }

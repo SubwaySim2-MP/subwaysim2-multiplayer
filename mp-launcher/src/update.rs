@@ -1,6 +1,6 @@
 //! Updates of the launcher and the mod's pak, from the latest GitHub release.
 //!
-//! A release is a tag `v<version>` with `mp-launcher.exe` (built by the release workflow) and
+//! A release is a tag `v<version>` with the launchers (built by the release workflow) and
 //! the mod's pak (built by hand and attached before the release is published). Nothing is
 //! installed that doesn't have the SHA-256 GitHub gives for it, and no launcher without a
 //! signature to trust (signature.rs). A release still being put
@@ -20,7 +20,9 @@ use crate::lang::tr;
 use crate::signature;
 
 const LATEST: &str = "https://api.github.com/repos/SubwaySim2-MP/subwaysim2-multiplayer/releases/latest";
-const LAUNCHER_ASSET: &str = "mp-launcher.exe";
+const LAUNCHER_ASSET: &str = if cfg!(windows) { "mp-launcher.exe" } else { "mp-launcher-linux-x86_64" };
+/// A Linux launcher's signature is a file of its own; Windows' is inside the .exe.
+const SIGNATURE_ASSET: Option<&str> = if cfg!(windows) { None } else { Some("mp-launcher-linux-x86_64.sig") };
 /// No download of ours is near this.
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
 
@@ -115,6 +117,8 @@ pub struct Update {
     /// the release's page
     pub page: Option<String>,
     pub launcher: Option<Asset>,
+    /// of the launcher, where that is a file of its own
+    pub signature: Option<Asset>,
     pub pak: Option<Asset>,
     /// no update, but the mod isn't installed at all
     pub missing: bool,
@@ -138,9 +142,13 @@ pub fn plan(release: &Release, own: Option<&str>, pak_sum: Option<&str>, loose: 
     let version = release.tag_name.trim_start_matches('v').to_string();
     let order = own.and_then(|own| version::compare(&version, own));
     let usable = |a: &&Asset| a.sha256().is_some() && a.size <= MAX_SIZE;
-    let launcher = (order == Some(Ordering::Greater))
-        .then(|| release.assets.iter().filter(usable).find(|a| a.name == LAUNCHER_ASSET).cloned())
+    let find = |name: &str| release.assets.iter().filter(usable).find(|a| a.name == name).cloned();
+    let signature = SIGNATURE_ASSET.and_then(find);
+    // without its signature a launcher could not be installed: don't offer it
+    let launcher = (order == Some(Ordering::Greater) && signature.is_some() == SIGNATURE_ASSET.is_some())
+        .then(|| find(LAUNCHER_ASSET))
         .flatten();
+    let signature = signature.filter(|_| launcher.is_some());
     // never the pak of a release older than this launcher
     let pak = (order != Some(Ordering::Less) && !(loose && pak_sum.is_none()))
         .then(|| release.assets.iter().filter(usable).find(|a| mods::mod_of_pak(&a.name) == Some(core::MOD_NAME)))
@@ -151,7 +159,7 @@ pub fn plan(release: &Release, own: Option<&str>, pak_sum: Option<&str>, loose: 
     // only a page of GitHub is opened in the browser
     let page = release.html_url.clone().filter(|u| u.starts_with("https://github.com/"));
     let missing = launcher.is_none() && pak.is_some() && pak_sum.is_none();
-    Update { version, notes, page, launcher, pak, missing }
+    Update { version, notes, page, launcher, signature, pak, missing }
 }
 
 fn agent() -> ureq::Agent {
@@ -253,6 +261,12 @@ fn fetch_launcher(asset: &Asset, exe: &Path, verify: fn(&Path) -> Result<(), Str
 fn replace(exe: &Path, new: &Path) -> Result<(), String> {
     let old = beside(exe, ".old");
     let failed = |e: std::io::Error| format!("{}: {e}", exe.display());
+    // a download can't be started on Linux until it is marked as a program
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755)).map_err(failed)?;
+    }
     let _ = std::fs::remove_file(&old);
     std::fs::rename(exe, &old).map_err(failed)?;
     std::fs::rename(new, exe).map_err(|e| {
@@ -264,7 +278,7 @@ fn replace(exe: &Path, new: &Path) -> Result<(), String> {
 /// What the launcher before this one left behind.
 pub fn clean_up() {
     if let Ok(exe) = std::env::current_exe() {
-        for ending in [".old", ".new"] {
+        for ending in [".old", ".new", ".new.sig"] {
             let _ = std::fs::remove_file(beside(&exe, ending));
         }
     }
@@ -276,7 +290,18 @@ pub fn install(update: &Update, game_dir: &Path) -> Result<Option<PathBuf>, Stri
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // the launcher is fetched and checked before anything changes: a release with one that
     // isn't ours installs nothing
-    let new = update.launcher.as_ref().map(|l| fetch_launcher(l, &exe, signature::verify)).transpose()?;
+    let new = match &update.launcher {
+        Some(launcher) => {
+            let detached = beside(&exe, ".new.sig");
+            if let Some(signature) = &update.signature {
+                download(signature, &detached)?;
+            }
+            let new = fetch_launcher(launcher, &exe, signature::verify);
+            let _ = std::fs::remove_file(&detached);
+            Some(new?)
+        }
+        None => None,
+    };
     // the pak before the launcher: a launcher that is replaced starts anew and asks again
     if let Some(pak) = &update.pak {
         install_pak(pak, game_dir).inspect_err(|_| {
@@ -307,7 +332,9 @@ mod tests {
 
     #[test]
     fn what_to_update() {
-        let both = release("v0.9.40", &["mp-launcher.exe", "SWS2_Multiplayer_v1.pak", "server.zip"]);
+        let mut assets = vec![LAUNCHER_ASSET, "SWS2_Multiplayer_v1.pak", "server.zip"];
+        assets.extend(SIGNATURE_ASSET);
+        let both = release("v0.9.40", &assets);
         let up = |own, sum, loose| plan(&both, own, sum, loose);
         let u = up(Some("0.9.39"), Some("old"), false);
         assert!(u.launcher.is_some() && u.pak.is_some() && u.version == "0.9.40");
@@ -319,8 +346,10 @@ mod tests {
         let u = up(None, Some("old"), false);
         assert!(u.launcher.is_none() && u.pak.is_some(), "an own build stays");
         assert!(up(Some("0.9.40"), None, true).is_empty(), "loose scripts");
-        assert!(plan(&release("v0.9.40", &["mp-launcher.exe"]), Some("0.9.39"), Some("old"), false).pak.is_none(), "no pak yet");
-        let unchecked = Release { tag_name: "v1.0".into(), assets: vec![asset("mp-launcher.exe", None, "")], ..Release::default() };
+        let alone = release("v0.9.40", &[LAUNCHER_ASSET]);
+        assert!(plan(&alone, Some("0.9.39"), Some("old"), false).pak.is_none(), "no pak yet");
+        assert_eq!(plan(&alone, Some("0.9.39"), None, false).launcher.is_some(), SIGNATURE_ASSET.is_none(), "Linux needs the .sig");
+        let unchecked = Release { tag_name: "v1.0".into(), assets: vec![asset(LAUNCHER_ASSET, None, "")], ..Release::default() };
         assert!(plan(&unchecked, Some("0.9.0"), None, false).is_empty(), "nothing without a checksum");
     }
 

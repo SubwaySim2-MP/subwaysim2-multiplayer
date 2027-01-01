@@ -330,8 +330,18 @@ fn open() -> Option<std::fs::File> {
 
 #[cfg(unix)]
 fn open() -> Option<std::os::unix::net::UnixStream> {
-    let dir = ["XDG_RUNTIME_DIR", "TMPDIR"].iter().find_map(std::env::var_os).unwrap_or_else(|| "/tmp".into());
-    (0..10).find_map(|i| std::os::unix::net::UnixStream::connect(std::path::Path::new(&dir).join(format!("discord-ipc-{i}"))).ok())
+    let set = ["XDG_RUNTIME_DIR", "TMPDIR"].iter().filter_map(std::env::var_os).map(std::path::PathBuf::from);
+    open_in(set.chain(["/tmp".into()]))
+}
+
+/// Discord's socket in one of these folders. A sandboxed Discord has it in a folder of its own below:
+/// the Flatpak one forwards it there, the Snap one only sees that folder.
+#[cfg(unix)]
+fn open_in(dirs: impl Iterator<Item = std::path::PathBuf>) -> Option<std::os::unix::net::UnixStream> {
+    const FOLDERS: [&str; 3] = ["", "app/com.discordapp.Discord", "snap.discord"];
+    dirs.flat_map(|dir| FOLDERS.map(|folder| dir.join(folder)))
+        .flat_map(|dir| (0..10).map(move |i| dir.join(format!("discord-ipc-{i}"))))
+        .find_map(|socket| std::os::unix::net::UnixStream::connect(socket).ok())
 }
 
 enum Order {
@@ -434,6 +444,24 @@ mod tests {
 
     fn lines(a: &Value) -> (&str, &str) {
         (a["details"].as_str().unwrap_or(""), a["state"].as_str().unwrap_or(""))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_discords_socket() {
+        let dir = std::env::temp_dir().join(format!("mp-discord-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let found = || open_in(std::iter::once(dir.clone())).is_some();
+        assert!(!found(), "no Discord runs");
+        for folder in ["", "app/com.discordapp.Discord", "snap.discord"] {
+            let socket = dir.join(folder).join("discord-ipc-0");
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let _discord = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            assert!(found(), "in {folder:?}");
+            std::fs::remove_file(&socket).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

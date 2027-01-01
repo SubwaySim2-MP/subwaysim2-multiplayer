@@ -7,12 +7,13 @@ game is only a client.
 | Program | Runs on | Does |
 |---|---|---|
 | `mp-server` | a PC on the LAN, or a server anywhere (Linux VPS, Windows) | world clock, AI traffic, players |
-| `mp-launcher` | each player's PC | server list, checks the mod, relay, starts the game, which joins by itself |
+| `mp-launcher` | each player's PC (Windows, [Linux with Proton](#players-on-linux)) | server list, checks the mod, relay, starts the game, which joins by itself |
 | `mp-relay` | a player's PC, without the launcher | the game's UDP port <-> the server over WebSocket |
 | `mp-sim` | anywhere | runs the AI traffic for hours without players and reports problems |
 | `mp-compare` | anywhere | compares a recorded singleplayer game with the server's AI traffic |
 
 Build: `cargo build --release` (Rust 1.82 or newer). The programs are in `target/release/`.
+On Linux the launcher needs `pkg-config` and OpenSSL's headers (`libssl-dev`) to build.
 
 ## This repository
 
@@ -272,7 +273,26 @@ itself is never sent); for `https`, use the same [reverse proxy](#behind-a-rever
 Each player runs **`mp-launcher`**: servers on the LAN show up in the list on their own.
 A server with a password doesn't answer the LAN search: add it by its address.
 
-The launcher's window is in German on a German Windows and in English otherwise.
+The launcher's window is in German on a German Windows or Linux and in English otherwise.
+
+### Players on Linux
+
+There is a launcher for x86_64 Linux, for the game run by Steam with Proton. Start the game once
+from Steam first, then:
+
+```
+chmod +x mp-launcher-linux-x86_64
+./mp-launcher-linux-x86_64
+```
+
+It finds the game's folder in the Proton prefix (`steamapps/compatdata/2707070`, also in another
+Steam library and with the Flatpak or Snap Steam). The mod's pak belongs into
+`pfx/drive_c/users/steamuser/Documents/My Games/SubwaySim 2/Mods` there; the launcher's **Update**
+puts it in. If the launcher doesn't find the game, set `MP_GAME_DIR` to that `SubwaySim 2` folder.
+**Play** starts the game through Steam. The [Discord status](#discord) also works with the Flatpak and
+Snap Discord.
+
+It needs glibc 2.35 and OpenSSL 3 (Ubuntu 22.04, Debian 12 or newer). **Not tried:** a game under Proton.
 
 ### Updates
 
@@ -280,7 +300,8 @@ At its start the launcher asks GitHub for the latest release. If that has a newe
 pak than the one installed, it offers **Update**: the pak goes into the `Mods` folder (with the game
 closed), a new launcher replaces itself and starts again. A download that doesn't have the checksum
 GitHub gives for it is thrown away, and so is a launcher that is neither signed
-by us ([Checking a download](#checking-a-download)) nor with a certificate Windows trusts. `mp-launcher update` does the same without the window
+by us ([Checking a download](#checking-a-download)) nor, on Windows, with a certificate Windows
+trusts. `mp-launcher update` does the same without the window
 (`--check` only says what there is). A launcher built by yourself updates the pak, never itself.
 
 ### Discord
@@ -325,7 +346,7 @@ mp-relay --server ws://my-server.example.org:47820 [--password <password>]
 ```
 
 The relay holds UDP port 47820 on the player's PC, so the game finds it. The game can only search
-with a broadcast, which a VPN or an inactive network adapter may swallow. On Windows the launcher then finds
+with a broadcast, which a VPN or an inactive network adapter may swallow. On Windows and Linux the launcher then finds
 the game itself and has its relay call it over 127.0.0.1; the plain relay only waits for the broadcast. The players need
 no open ports. For TLS (`wss://`), put the server [behind a reverse proxy](#behind-a-reverse-proxy).
 

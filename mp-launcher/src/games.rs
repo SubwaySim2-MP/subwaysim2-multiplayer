@@ -1,4 +1,4 @@
-//! The UDP sockets of the game on this PC, looked up in Windows.
+//! The UDP sockets of the game on this PC, looked up in Windows or, with Proton, in Linux.
 //!
 //! The game can only search with a broadcast to 255.255.255.255. Windows sends it out
 //! through one network adapter, and with a VPN or an inactive adapter in first place it
@@ -6,7 +6,7 @@
 //! and has its relay call it over loopback, which no adapter is involved in.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mp_relay::RelayEvent;
@@ -83,25 +83,83 @@ pub fn game_processes() -> Vec<String> {
 }
 
 /// Where the UDP sockets (IPv4, as the game's) of these programs can be reached from this PC.
-#[cfg(windows)]
 pub fn udp_sockets(processes: &[String]) -> Vec<SocketAddr> {
-    use std::net::Ipv4Addr;
+    own_sockets(processes)
+        .into_iter()
+        .filter(|(_, port)| *port != GAME_OWN_PORT && *port != 0)
+        .map(|(ip, port)| SocketAddr::from((if ip.is_unspecified() { Ipv4Addr::LOCALHOST } else { ip }, port)))
+        .collect()
+}
 
+#[cfg(windows)]
+fn own_sockets(processes: &[String]) -> Vec<(Ipv4Addr, u16)> {
     let pids = windows::process_ids(processes);
     if pids.is_empty() {
         return Vec::new();
     }
-    windows::udp_table()
-        .into_iter()
-        .filter(|(_, port, pid)| pids.contains(pid) && *port != GAME_OWN_PORT && *port != 0)
-        .map(|(ip, port, _)| SocketAddr::from((if ip.is_unspecified() { Ipv4Addr::LOCALHOST } else { ip }, port)))
-        .collect()
+    windows::udp_table().into_iter().filter(|(_, _, pid)| pids.contains(pid)).map(|(ip, port, _)| (ip, port)).collect()
 }
 
-#[cfg(not(windows))]
-pub fn udp_sockets(_processes: &[String]) -> Vec<SocketAddr> {
-    let _ = GAME_OWN_PORT;
+#[cfg(target_os = "linux")]
+fn own_sockets(processes: &[String]) -> Vec<(Ipv4Addr, u16)> {
+    linux::udp_sockets(&linux::process_ids(processes))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn own_sockets(_processes: &[String]) -> Vec<(Ipv4Addr, u16)> {
     Vec::new()
+}
+
+/// Is one of these programs running?
+#[cfg(target_os = "linux")]
+pub fn running(processes: &[String]) -> bool {
+    !linux::process_ids(processes).is_empty()
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    /// Processes with one of these programs in their command line: under Proton the game is a
+    /// Wine process, whose first argument is the .exe with its Windows path.
+    pub fn process_ids(names: &[String]) -> HashSet<u32> {
+        let Ok(proc) = std::fs::read_dir("/proc") else { return HashSet::new() };
+        proc.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| runs(&c, names)))
+            .collect()
+    }
+
+    /// `cmdline`: the arguments, each ended by a zero byte.
+    pub fn runs(cmdline: &[u8], names: &[String]) -> bool {
+        cmdline.split(|b| *b == 0).any(|arg| {
+            let arg = String::from_utf8_lossy(arg);
+            let program = arg.rsplit(['/', '\\']).next().unwrap_or("");
+            names.iter().any(|n| n.eq_ignore_ascii_case(program))
+        })
+    }
+
+    pub fn udp_sockets(pids: &HashSet<u32>) -> Vec<(Ipv4Addr, u16)> {
+        let inodes: HashSet<u64> = pids.iter().flat_map(|pid| socket_inodes(*pid)).collect();
+        let Ok(table) = std::fs::read_to_string("/proc/net/udp") else { return Vec::new() };
+        table.lines().filter_map(udp_row).filter(|(_, _, inode)| inodes.contains(inode)).map(|(ip, port, _)| (ip, port)).collect()
+    }
+
+    fn socket_inodes(pid: u32) -> Vec<u64> {
+        let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+        open.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
+            .collect()
+    }
+
+    /// A line of /proc/net/udp: address and port of a socket, and its inode. None for the head.
+    pub fn udp_row(line: &str) -> Option<(Ipv4Addr, u16, u64)> {
+        let mut fields = line.split_whitespace();
+        let (ip, port) = fields.nth(1)?.split_once(':')?;
+        // the address as the kernel holds it: in this PC's byte order
+        let ip = Ipv4Addr::from(u32::from_str_radix(ip, 16).ok()?.to_ne_bytes());
+        let port = u16::from_str_radix(port, 16).ok()?;
+        Some((ip, port, fields.nth(7)?.parse().ok()?))
+    }
 }
 
 #[cfg(windows)]
@@ -206,7 +264,7 @@ mod tests {
         assert_eq!(c.due(vec![game], at(62500)), [game]);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn finds_sockets_by_program() {
         let own = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
@@ -216,5 +274,17 @@ mod tests {
         assert!(!udp_sockets(&["no-such-game.exe".into()]).contains(&reach));
         drop(socket);
         assert!(!udp_sockets(&[own]).contains(&reach), "closed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_proton_processes() {
+        let names = game_processes();
+        assert!(linux::runs(b"Z:\\games\\SubwaySim2\\Binaries\\Win64\\SubwaySim2-Win64-Shipping.exe\0-flag\0", &names));
+        assert!(linux::runs(b"proton\0waitforexitandrun\0/games/SubwaySim 2/SubwaySim2.exe\0", &names));
+        assert!(!linux::runs(b"/usr/bin/grep\0SubwaySim2\0", &names));
+        let row = "  12: 0100007F:C350 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 4242 2 0000000000000000 0";
+        assert_eq!(linux::udp_row(row), Some((Ipv4Addr::LOCALHOST, 50000, 4242)));
+        assert_eq!(linux::udp_row("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"), None);
     }
 }

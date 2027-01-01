@@ -5,6 +5,9 @@
 //! Our own certificate is self-signed, so Windows never trusts it: it is known by its
 //! fingerprint. A certificate bought from an authority passes as it is, so releases can be
 //! signed with one without the launchers before having to know it.
+//!
+//! A Linux program can't carry a signature and Linux trusts no publisher. The Linux launcher
+//! comes with `<file>.sig` beside it (tools/sign.sh), and only our certificate counts.
 
 use std::path::Path;
 
@@ -17,9 +20,51 @@ pub fn verify(file: &Path) -> Result<(), String> {
     judge(status, signer.as_deref())
 }
 
-#[cfg(not(windows))]
+/// `file`, with its signature in `<file>.sig`.
+#[cfg(target_os = "linux")]
+pub fn verify(file: &Path) -> Result<(), String> {
+    let read = |path: &Path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut signature = file.as_os_str().to_os_string();
+    signature.push(".sig");
+    let signer = signer(&read(file)?, &read(Path::new(&signature))?);
+    match signer {
+        Ok(signer) if signer == RELEASE_CERT => Ok(()),
+        Ok(signer) => Err(refused(&signer)),
+        Err(e) => Err(refused(e.errors().first().and_then(|e| e.reason()).unwrap_or("-"))),
+    }
+}
+
+/// The fingerprint of the certificate that signed `content`; an error if `signature` (PKCS#7,
+/// DER, apart from the content) doesn't fit it.
+#[cfg(target_os = "linux")]
+fn signer(content: &[u8], signature: &[u8]) -> Result<String, openssl::error::ErrorStack> {
+    use openssl::hash::MessageDigest;
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    use openssl::stack::Stack;
+    use openssl::x509::store::X509StoreBuilder;
+
+    let signature = Pkcs7::from_der(signature)?;
+    let (none, store) = (Stack::new()?, X509StoreBuilder::new()?.build());
+    // NOVERIFY: ours is self-signed; who signed is checked by the fingerprint
+    signature.verify(&none, &store, Some(content), None, Pkcs7Flags::NOVERIFY | Pkcs7Flags::BINARY)?;
+    let signers = signature.signers(&none, Pkcs7Flags::empty())?;
+    // one signer, and that one is who the check above was for
+    let (Some(certificate), 1) = (signers.get(0), signers.len()) else { return Ok(String::new()) };
+    Ok(certificate.digest(MessageDigest::sha1())?.iter().map(|b| format!("{b:02X}")).collect())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn verify(_file: &Path) -> Result<(), String> {
-    Err("releases have a launcher for Windows only".into())
+    Err("releases have a launcher for Windows and Linux only".into())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn refused(why: &str) -> String {
+    let text = crate::lang::tr(
+        "the new launcher has no signature to trust, or was changed",
+        "der neue Launcher hat keine vertrauenswürdige Signatur oder wurde verändert",
+    );
+    format!("{text} ({why})")
 }
 
 /// `status`: what WinVerifyTrust says. `signer`: the fingerprint of the signing certificate.
@@ -27,19 +72,12 @@ pub fn verify(_file: &Path) -> Result<(), String> {
 fn judge(status: i32, signer: Option<&str>) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CERT_E_CHAINING, CERT_E_UNTRUSTEDROOT};
 
-    use crate::lang::tr;
-
     // "fits the file, but I don't know who that is" is what a self-signed certificate gets
     let unknown = status == CERT_E_UNTRUSTEDROOT || status == CERT_E_CHAINING;
     if status == 0 || (unknown && signer == Some(RELEASE_CERT)) {
         return Ok(());
     }
-    Err(format!(
-        "{} (0x{:08X}, {})",
-        tr("the new launcher has no signature to trust, or was changed", "der neue Launcher hat keine vertrauenswürdige Signatur oder wurde verändert"),
-        status as u32,
-        signer.unwrap_or("-")
-    ))
+    Err(refused(&format!("0x{:08X}, {}", status as u32, signer.unwrap_or("-"))))
 }
 
 #[cfg(windows)]
@@ -110,5 +148,55 @@ mod tests {
         assert!(judge(0x800B0100_u32 as i32, None).is_err(), "not signed");
         // the test program itself is signed by nobody
         assert!(verify(&std::env::current_exe().unwrap()).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    use openssl::pkey::PKey;
+    use openssl::rsa::Rsa;
+    use openssl::stack::Stack;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+
+    use super::*;
+
+    /// A signature of `content` with a new self-signed certificate, and that one's fingerprint.
+    fn sign(content: &[u8]) -> (Vec<u8>, String) {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "test").unwrap();
+        let name = name.build();
+        let mut cert = X509Builder::new().unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        let flags = Pkcs7Flags::DETACHED | Pkcs7Flags::BINARY;
+        let signature = Pkcs7::sign(&cert, &key, &Stack::new().unwrap(), content, flags).unwrap();
+        let print = cert.digest(MessageDigest::sha1()).unwrap().iter().map(|b| format!("{b:02X}")).collect();
+        (signature.to_der().unwrap(), print)
+    }
+
+    #[test]
+    fn only_a_fitting_signature_names_its_signer() {
+        let (signature, print) = sign(b"the launcher");
+        assert_eq!(signer(b"the launcher", &signature).unwrap(), print);
+        assert!(signer(b"the launcher, changed", &signature).is_err());
+        assert!(signer(b"the launcher", b"no signature").is_err());
+        // fits, but it is not the releases' certificate
+        let dir = std::env::temp_dir().join(format!("mp-signature-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("launcher");
+        std::fs::write(&file, b"the launcher").unwrap();
+        assert!(verify(&file).is_err(), "no .sig beside it");
+        std::fs::write(dir.join("launcher.sig"), &signature).unwrap();
+        assert!(verify(&file).unwrap_err().contains(&print));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

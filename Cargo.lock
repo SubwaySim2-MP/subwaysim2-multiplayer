@@ -1762,6 +1762,7 @@ dependencies = [
  "futures-util",
  "mp-proto",
  "mp-relay",
+ "openssl",
  "serde",
  "serde_json",
  "tokio",

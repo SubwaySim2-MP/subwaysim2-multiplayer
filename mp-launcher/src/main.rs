@@ -22,6 +22,8 @@ mod discord;
 mod games;
 mod lang;
 mod mods;
+#[cfg(any(target_os = "linux", test))]
+mod proton;
 mod signature;
 mod update;
 
@@ -93,7 +95,7 @@ async fn headless(cmd: Command) -> Result<(), String> {
             }
         }
         Command::Update { check } => {
-            let game_dir = core::game_dir().ok_or("no game folder")?;
+            let game_dir = core::game_dir().ok_or_else(core::no_game_dir)?;
             tokio::task::spawn_blocking(move || {
                 let found = update::check(&game_dir)?;
                 if found.is_empty() {
@@ -111,7 +113,7 @@ async fn headless(cmd: Command) -> Result<(), String> {
             .map_err(|e| e.to_string())??;
         }
         Command::Mods { out: file } => {
-            let game_dir = core::game_dir().ok_or("no game folder")?;
+            let game_dir = core::game_dir().ok_or_else(core::no_game_dir)?;
             let (text, remarks) = mods::checksum_file(&game_dir.join("Mods"))?;
             let file = file.unwrap_or_else(|| game_dir.join(mods::FILE_NAME));
             std::fs::write(&file, text).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
@@ -119,7 +121,7 @@ async fn headless(cmd: Command) -> Result<(), String> {
             out(format!("Wrote {}", file.display()));
         }
         Command::Play { address, name, no_game, relay_port, password } => {
-            let game_dir = core::game_dir().ok_or("no game folder")?;
+            let game_dir = core::game_dir().ok_or_else(core::no_game_dir)?;
             let opts = core::PlayOptions {
                 address,
                 name,
