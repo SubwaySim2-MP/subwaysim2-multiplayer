@@ -1,7 +1,9 @@
 name: Release
 
-# Push a tag such as v0.9.0 (same version as Cargo.toml and the mods). The mod paks are
-# built by hand in the modding kit and attached to the release.
+# Push a tag v<version>, the version in the mod's mod.lua. The workflow builds the server and
+# the launcher and puts them into a DRAFT release. The mod paks are built by hand
+# (tools/BuildMod.bat): attach them to the draft, then publish it. Launchers offer the update
+# from that moment (mp-launcher/src/update.rs); they don't see drafts.
 on:
   push:
     tags: ["v*"]
@@ -9,34 +11,57 @@ on:
 permissions:
   contents: write
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the mod's version
+        run: |
+          mod=$(sed -nE 's/^\s*version\s*=\s*"([^"]+)".*/\1/p' mods/SWS2_Multiplayer/Lua/mod.lua)
+          if [ "v$mod" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but mod.lua says $mod"
+            exit 1
+          fi
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+
   windows:
+    needs: draft
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p mp-server -p mp-relay -p mp-launcher
-      - shell: pwsh
+      - name: Build
+        shell: bash
         run: |
-          $dir = "sws2-multiplayer-${{ github.ref_name }}-windows"
-          New-Item -ItemType Directory $dir | Out-Null
-          Copy-Item target/release/mp-server.exe, target/release/mp-relay.exe, target/release/mp-launcher.exe, target/release/mp-sim.exe, target/release/mp-compare.exe, mp-server.example.toml, README.md $dir
+          export MP_RELEASE="${GITHUB_REF_NAME#v}"
+          cargo build --release -p mp-server -p mp-launcher
+      - name: Upload
+        shell: pwsh
+        run: |
+          $dir = "sws2-multiplayer-server-${{ github.ref_name }}-windows"
+          New-Item -ItemType Directory $dir, $dir/data | Out-Null
+          # where the host puts the map files
+          Copy-Item data/README.md $dir/data
+          Copy-Item target/release/mp-server.exe, mp-server.example.toml, README.md, LICENSE $dir
           Compress-Archive $dir "$dir.zip"
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: sws2-multiplayer-*-windows.zip
+          # the launcher on its own: players download it, and it updates itself from it
+          gh release upload "${{ github.ref_name }}" target/release/mp-launcher.exe "$dir.zip"
 
   linux:
+    needs: draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p mp-server -p mp-relay
+      - run: cargo build --release -p mp-server
       - run: |
-          dir="sws2-multiplayer-${GITHUB_REF_NAME}-linux-x86_64"
-          mkdir "$dir"
-          cp target/release/mp-server target/release/mp-relay target/release/mp-sim target/release/mp-compare mp-server.example.toml README.md "$dir/"
+          dir="sws2-multiplayer-server-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "$dir/data"
+          cp data/README.md "$dir/data/"
+          cp target/release/mp-server mp-server.example.toml README.md LICENSE "$dir/"
           tar czf "$dir.tar.gz" "$dir"
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: sws2-multiplayer-*-linux-x86_64.tar.gz
+          gh release upload "$GITHUB_REF_NAME" "$dir.tar.gz"

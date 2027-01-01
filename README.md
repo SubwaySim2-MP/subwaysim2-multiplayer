@@ -46,6 +46,14 @@ Set `MODDING_KIT` to the kit's folder first, or put `set "MODDING_KIT=C:\path\to
 into `tools\BuildMod.local.bat`. The pak ends up in the kit's `Output` folder. Use this script
 rather than the kit's own build: that one puts 155 MB of the kit's shared assets into every pak.
 
+### Releases
+
+1. Set the mod's new version (mod.lua, MP_Config.lua, the .uplugin) and push the tag `v<version>`.
+2. The release workflow builds the server (Windows, Linux) and `mp-launcher.exe` into a **draft** release.
+3. Build the pak (`tools\BuildMod.bat`), attach `SWS2_Multiplayer_v1.pak` to the draft and publish it.
+
+Launchers offer the update once the release is published.
+
 ## The server's data
 
 The server needs two files per map. Both are made in the game by the
