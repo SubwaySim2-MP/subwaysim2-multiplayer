@@ -220,7 +220,7 @@ than 0.9.35, which send no key, can't join.
   departure boards and waiting passengers. Off by default, as singleplayer has nothing like it.
   Only lines that run on Saturday nights can (in Berlin not the U4). Empty trains that the
   weekday leaves waiting on a line for hours are left out on those nights, they would hold up
-  the night trains. Players need mod 0.9.36 or newer.
+  the night trains.
 - **Absent players:** who touches no key, mouse or controller for 20 minutes is removed;
   two minutes before, a message in the game asks whether they are there. They can join again.
   `afk_kick = 20` sets the minutes, 0 switches it off. Riding along or watching the AI drive

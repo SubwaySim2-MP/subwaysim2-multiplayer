@@ -107,7 +107,7 @@ web_map = false
 # Night service before weekdays. The game runs trains through the night only on Saturdays and
 # Sundays; with this, the named lines also run Saturday's night trips in the nights before
 # Monday to Friday, between the last and the first trains of the weekday. true: every line
-# that runs on Saturday nights. Players need mod 0.9.36 or newer.
+# that runs on Saturday nights.
 # night_service = ["U1", "U2", "U3"]
 
 # Repaints: for a train composition the timetables ask for, the compositions the server

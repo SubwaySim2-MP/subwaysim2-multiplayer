@@ -7,9 +7,6 @@ use std::cmp::Ordering;
 /// its own). A host can ask for a newer one with `min_mod_version` in mp-server.toml.
 pub const MIN_MOD_VERSION: &str = "0.9.38";
 
-/// The oldest mod for a server with `night_service`: older ones don't know the night trips.
-pub const NIGHT_MOD_VERSION: &str = "0.9.36";
-
 /// "0.9.10" -> [0, 9, 10]; None if it is no version. Zeros at the end don't count.
 fn parse(version: &str) -> Option<Vec<u32>> {
     let mut parts = version
@@ -72,6 +69,5 @@ mod tests {
         assert_eq!(value("Lua/mod.lua", "version"), version, "mod.lua");
         assert_eq!(value("SWS2_Multiplayer.uplugin", "\"VersionName\""), version, ".uplugin");
         assert!(is_new_enough(&version, MIN_MOD_VERSION), "the server turns down this mod {version}");
-        assert!(is_new_enough(&version, NIGHT_MOD_VERSION), "a server with night_service turns down this mod {version}");
     }
 }

@@ -29,7 +29,6 @@ use std::sync::Arc;
 use chrono::{Datelike, Local, Timelike};
 use clap::Parser;
 
-use mp_proto::version;
 use mp_server::config::FileConfig;
 use mp_server::gamedata::{GameData, NightService};
 use mp_server::mapcheck::MapCheck;
@@ -211,7 +210,7 @@ fn describe_night(game: &GameData, day: i64) -> Vec<String> {
     }
     lines.push(match running.is_empty() {
         true => "Night service before weekdays: no line of this map has trips for it".to_string(),
-        false => format!("Night service before weekdays: {} (players need mod {} or newer)", running.join(", "), version::NIGHT_MOD_VERSION),
+        false => format!("Night service before weekdays: {}", running.join(", ")),
     });
     lines
 }
