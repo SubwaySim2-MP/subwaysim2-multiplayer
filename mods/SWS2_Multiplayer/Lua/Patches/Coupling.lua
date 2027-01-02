@@ -3,7 +3,7 @@
 -- SubwaySim 2 Multiplayer
 -- Module Patches/Coupling.lua
 --
--- No coupling and uncoupling in multiplayer.
+-- No coupling and uncoupling in multiplayer, but where the server has it planned (MP_Coupling).
 --
 -- Patched game code, to be checked after a game update:
 --   RailVehicle: requestUncouple, setElectricalCouplingTarget, onVehicleHit
@@ -33,7 +33,7 @@ function MP_GameMode.blockCoupling()
 	-- RailVehicle:detach, the DT4's key, the LB6's buttons outside)
 	local requestUncouple = RailVehicle.requestUncouple;
 	RailVehicle.requestUncouple = function(vehicle, isFrontTC, ...)
-		if not isBlocked() then
+		if not isBlocked() or MP_Coupling ~= nil and MP_Coupling.uncoupling then
 			return requestUncouple(vehicle, isFrontTC, ...);
 		end;
 		if vehicle:getNeighborVehicle(isFrontTC) ~= nil then
@@ -60,6 +60,16 @@ function MP_GameMode.blockCoupling()
 	RailVehicle.onVehicleHit = function(vehicle, isFront, hitVehicle, hitFront, speedDifference, ...)
 		if not isBlocked() then
 			return onVehicleHit(vehicle, isFront, hitVehicle, hitFront, speedDifference, ...);
+		end;
+		if MP_Coupling ~= nil then
+			if MP_Coupling:allowsContact(vehicle, hitVehicle) then
+				if MP_Coupling:isTooFast(vehicle:getTrainComposition(), isFront, speedDifference) then
+					return true;		-- no push either: the unit stays where it is
+				end;
+				return onVehicleHit(vehicle, isFront, hitVehicle, hitFront, speedDifference, ...);
+			elseif MP_Coupling:allowsContact(hitVehicle, vehicle) then
+				return true;		-- the unit looks first: it waits for the train, which takes it in
+			end;
 		end;
 		if speedDifference > RailVehicle.MAX_COUPLE_SPEED / 3.6 then
 			vehicle:getTrainComposition():onCollided(hitVehicle, hitFront);

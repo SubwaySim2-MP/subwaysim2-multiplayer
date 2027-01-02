@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 /// The oldest mod this server works with. Raise it when a change in the mod's scripts is
 /// needed although the protocol stays the same (a protocol change turns down older mods on
 /// its own). A host can ask for a newer one with `min_mod_version` in mp-server.toml.
-pub const MIN_MOD_VERSION: &str = "0.9.35";
+pub const MIN_MOD_VERSION: &str = "0.9.38";
 
 /// The oldest mod for a server with `night_service`: older ones don't know the night trips.
 pub const NIGHT_MOD_VERSION: &str = "0.9.36";

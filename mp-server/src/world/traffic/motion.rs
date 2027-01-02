@@ -379,6 +379,7 @@ impl Traffic {
         train.front = (rev, self.router.length(tail_seg) - tail_lo);
         train.trail = pieces.iter().filter_map(|&(s, _, _)| self.router.reverse(s)).collect();
         train.rear_leads = !train.rear_leads;
+        train.list_turned = !train.list_turned;
         self.cancel_all_routes(train); // everything ahead was for the other direction
         // the game's route into the platform stays locked until the train has left it again
         train.held.iter_mut().for_each(|h| h.turned = true);

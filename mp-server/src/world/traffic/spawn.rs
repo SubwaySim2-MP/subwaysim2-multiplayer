@@ -187,12 +187,17 @@ impl Traffic {
         Train {
             id,
             cars: vec![],
+            list_turned: false,
             course,
             days: vec![day; chain.len()],
             chain,
             composition,
             base_composition,
             length: comp.0,
+            told_length: comp.0,
+            formed_at: None,
+            arrived_leads: false,
+            planned: None,
             vmax: comp.1,
             rng: StdRng::seed_from_u64(seed),
             trip_index: 0,
@@ -413,8 +418,10 @@ impl Traffic {
         }
         train.trip_index += 1;
         train.stop_index = 0;
-        if train.trip().is_none() {
-            return false;
+        let Some(trip) = train.trip().cloned() else { return false };
+        // a trip for longer or shorter trains, which it would have coupled or split for (formation.rs)
+        if !trip.compositions.is_empty() && !trip.compositions.iter().any(|(name, weight)| *weight > 0.0 && *name == train.base_composition) {
+            self.pick_with_numbers(train);
         }
         self.catch_up(train, SPAWN_UNTIL);
         true
@@ -612,6 +619,7 @@ impl Traffic {
             train.route = vec![pos.0];
             train.leg = Some(Leg { segments: Arc::new(vec![pos.0]), length: 0.0, stop: key, reverse_first: false, platform, direction, vias: vec![], stranded: false });
             train.target = Some(0.0);
+            train.formed_at = Some(key); // it appears with the length it has to have
             train.state = State::Dwell;
             train.speed = 0.0;
             train.odo = 0.0;
@@ -632,6 +640,7 @@ impl Traffic {
                 (train.turning_until, train.ready_at) = (0.0, now);
             }
             train.cab_rear_leads = train.rear_leads;
+            (train.list_turned, train.told_length) = (false, train.length);
             if train.stop_index > 0 && train.carries_on() {
                 // appears under way (server start): people on board
                 train.load = self.boarding(&mut train) * 1.5;

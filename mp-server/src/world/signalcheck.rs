@@ -121,7 +121,8 @@ impl Watcher {
         for (kind, d) in events {
             let id = d.int("trainId") as u16;
             match *kind {
-                msg::TRAIN_SPAWN | msg::TRAIN_REMOVE => {
+                // (TRAIN_SPAWN for a train that is there: coupled or split, it keeps its routes)
+                msg::TRAIN_REMOVE => {
                     self.trains.remove(&id);
                 }
                 msg::ROUTE_SET => self.route_set(traffic, id, d),

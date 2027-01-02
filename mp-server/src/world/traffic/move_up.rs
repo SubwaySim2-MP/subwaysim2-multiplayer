@@ -32,13 +32,15 @@ impl Traffic {
     pub(super) fn reversed_ahead(&self, train: &Train, d: f64) -> Vec<SegId> {
         let mut left = d - (self.router.length(train.front.0) - train.front.1);
         let mut out = Vec::new();
-        for &seg in train.route.iter().skip(1) {
-            if left <= 0.0 {
-                break;
-            }
+        let mut last = train.front.0;
+        // behind the end of its route as the track goes on
+        let mut ahead = train.route.iter().skip(1).copied();
+        while left > 0.0 {
+            let Some(seg) = ahead.next().or_else(|| self.switches.next(last)) else { break };
             let Some(back) = self.router.reverse(seg) else { break };
             out.insert(0, back);
             left -= self.router.length(seg);
+            last = seg;
         }
         out
     }

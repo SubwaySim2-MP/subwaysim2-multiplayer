@@ -303,6 +303,7 @@ impl Traffic {
         self.reverse_at_stop(train);
         self.stats.turnarounds += 1;
         if train.driver.is_none() {
+            self.change_formation(train);
             let leaves = train.stopped_since.unwrap_or(now) + TURN_DEACTIVATE / 60.0;
             Self::change_cab(train, now.max(leaves));
         }
@@ -313,7 +314,7 @@ impl Traffic {
     fn reverse_at_stop(&mut self, train: &mut Train) {
         let short = (train.stop_odo - train.odo).max(0.0);
         let exit = self.exit_passed(train, short);
-        let up_to_stop = self.reversed_ahead(train, short);
+        let up_to_stop = self.reversed_ahead(train, short + self.room_to_couple(train));
         self.reverse(train);
         train.short = short;
         train.exit_behind = exit.map(|x| train.odo - x);
@@ -333,6 +334,7 @@ impl Traffic {
         train.state = State::Dwell;
         train.speed = 0.0;
         train.stopped_since = Some(now);
+        train.arrived_leads = train.rear_leads;
         if let Some((from, at)) = train.left.take() {
             if train.driver.is_none() {
                 self.learn_run(train, from, train.stop_key(), now - at);

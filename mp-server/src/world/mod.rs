@@ -179,6 +179,13 @@ impl World {
 
     /// Traffic events as reliable messages.
     fn drain_events(&mut self) -> Vec<Out> {
+        for (_, d) in self.traffic.events.iter().filter(|e| e.0 == msg::TRAIN_SPAWN) {
+            // a train that was coupled or split: its cars count anew, its driver's client reports them again
+            let train_id = d.int("trainId") as u16;
+            self.relay.released(train_id);
+            self.uses.forget(train_id);
+            self.motions.remove(&train_id); // its front may be another one now
+        }
         let mut out: Vec<Out> = self.traffic.events.drain(..).map(|(t, d)| Out::reliable(t, d)).collect();
         out.extend(self.traffic.notices.drain(..).map(|(player, t, d)| Out::reliable_to(t, d, vec![player])));
         out
@@ -215,6 +222,13 @@ impl World {
             out.extend(self.uses.messages(train_id).into_iter().map(|d| Out::reliable(msg::TRAIN_USE, d)));
         }
         (ok, out)
+    }
+
+    /// PLAYER_COUPLING: a player's game has coupled the unit, or left one.
+    pub fn player_coupling(&mut self, player_id: u16, d: &Data) -> Vec<Out> {
+        let train_id = d.int("trainId") as u16;
+        self.traffic.player_coupling(train_id, player_id, d.int("change"));
+        self.drain_events()
     }
 
     /// Players who held up others or drove badly since the last call: (player, train, what). Trains to take

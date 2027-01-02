@@ -20,6 +20,13 @@ pub struct CarDraw {
     pool: String,
 }
 
+#[cfg(test)]
+impl CarDraw {
+    pub(super) fn new(key: &str, value: &str) -> CarDraw {
+        CarDraw { key: key.into(), value: value.into(), pool: String::new() }
+    }
+}
+
 /// Draws as the game does: a pool vehicle by weight among the types that have free numbers,
 /// a number among the free ones (any if there are none). `used`: (pool, number) taken.
 fn draw_list(draws: &[Draw], rng: &mut StdRng, used: &mut HashSet<(String, String)>, out: &mut Vec<CarDraw>) {
@@ -133,15 +140,25 @@ impl Traffic {
 
     /// Is a train of this composition possible now, with numbers no other train has?
     pub(super) fn has_numbers_for(&self, composition: &str, base: &str) -> bool {
+        self.has_numbers_besides(composition, base, &self.used_numbers())
+    }
+
+    /// The same, with these numbers taken: (pool, number).
+    pub(super) fn has_numbers_besides(&self, composition: &str, base: &str, used: &HashSet<(String, String)>) -> bool {
         let Some(all) = &self.data.composition_draws else { return true };
         let known = if self.data.compositions.contains_key(composition) { composition } else { base };
         let Some(draws) = all.get(known) else { return true };
-        has_free_numbers(draws, &self.used_numbers())
+        has_free_numbers(draws, used)
     }
 
-    /// (pool, number) of all cars on the map.
-    fn used_numbers(&self) -> HashSet<(String, String)> {
-        self.trains.values().flat_map(|t| &t.cars).map(|c| (c.pool.clone(), c.value.clone())).collect()
+    /// (pool, number) of all cars on the map, also of the units that wait for a player to couple them.
+    pub(super) fn used_numbers(&self) -> HashSet<(String, String)> {
+        self.trains.values().flat_map(Self::numbers_of).collect()
+    }
+
+    pub(super) fn numbers_of(train: &Train) -> impl Iterator<Item = (String, String)> + '_ {
+        let waiting = train.planned.iter().filter_map(|p| p.unit.as_ref()).flat_map(|u| &u.cars);
+        train.cars.iter().chain(waiting).map(|c| (c.pool.clone(), c.value.clone()))
     }
 
     /// No numbers are left for the composition drawn for a train: one of its trip's others, as the
@@ -199,11 +216,16 @@ impl Traffic {
 
     /// Draw a train's car types and numbers (none: the game data has no draws for it).
     pub(super) fn draw_cars(&mut self, composition: &str, base: &str) -> Vec<CarDraw> {
+        let used = self.used_numbers();
+        self.draw_cars_besides(composition, base, used)
+    }
+
+    /// The same, with these numbers taken.
+    pub(super) fn draw_cars_besides(&mut self, composition: &str, base: &str, mut used: HashSet<(String, String)>) -> Vec<CarDraw> {
         let data = self.data.clone();
         // a repaint missing from the game data has the cars of its base
         let known = if data.compositions.contains_key(composition) { composition } else { base };
         let Some(draws) = data.composition_draws.as_ref().and_then(|d| d.get(known)) else { return vec![] };
-        let mut used = self.used_numbers();
         let mut out = Vec::new();
         draw_list(draws, &mut self.car_rng, &mut used, &mut out);
         out

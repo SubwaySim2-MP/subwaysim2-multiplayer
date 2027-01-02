@@ -18,6 +18,8 @@ const TIMETABLE: &[&str] = &[
     "dayMask", "stops", "isServiceRun", "isPISTimetable", "isRegistered", "line", "sourceTimetable", "followupTimetable", "startsInDepot", "endsInDepot",
     "dlcName", "elaRouteIdOverride", "publicDestination", "publicLine", "uniqueId", "platformInfoOverride", "serviceNo", "datePrefix", "_timeOffset",
     "_densityPriority", "_lengthRegular", "_noShiftInfo", "_isParking", "_dataLayers", "_dataLayerLoadTime", "_dontSplitInClosure",
+    // UBahnSimBerlin_Gesamt: which trains may run the trip; its compositions say that already
+    "compositionGroup",
 ];
 
 const STOP: &[&str] = &[
@@ -25,6 +27,8 @@ const STOP: &[&str] = &[
     "turnAround", "fastTurnAround", "useFastTurnaround", "abortHere", "forceOnSight", "allowOnSight", "shuntingMode", "waitForDeparture",
     "waitForDepartureApproval", "routeSettingMaxETA", "routeSettingWaitTimer", "forceShowPIS", "pisData", "pisImportance", "platformTerminating",
     "platformAltStart", "postTerminationStops", "postTerminationTurnaround", "aiTakeover", "leaveCab", "cargoState", "login", "logout", "radioTrack",
+    // UBahnSimBerlin_Gesamt: coupling and splitting (formation.rs)
+    "coupleStanding", "couplingMaxLength", "uncoupleFrontUnits", "uncouplingMinLength",
 ];
 
 const STOP_PIS: &[&str] = &["pisImportance", "customPlatformText", "customDestination", "customDestinationText", "excludeVia"];

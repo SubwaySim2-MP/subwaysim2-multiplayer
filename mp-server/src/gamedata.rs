@@ -45,6 +45,8 @@ const DEFAULT_MAX_BLOCKS_AHEAD: i64 = 3;
 pub struct Composition {
     pub length: Option<f64>,
     pub vmax: Option<f64>,
+    /// its units (or cars), as the game lists them
+    pub vehicles: Vec<String>,
     /// s from the closing warning until all doors are closed
     pub door_time: f64,
     /// the type as the game names it ("H97 / 01", its vehicle group's title); None: an older export
@@ -56,6 +58,7 @@ impl Composition {
         Composition {
             length: as_f64(obj_get(v, "length")),
             vmax: as_f64(obj_get(v, "vmax")),
+            vehicles: arr(obj_get(v, "vehicles")).iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
             title: as_str(obj_get(v, "title")).map(str::to_string),
             door_time: door_time(arr(obj_get(v, "vehicles")).iter().filter_map(|v| v.as_str())),
         }

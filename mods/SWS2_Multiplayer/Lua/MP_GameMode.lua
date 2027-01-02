@@ -16,8 +16,8 @@
 --     Control while the local AI drives our train) and Release Train (MP_Takeover),
 --     Players and Server; texts from the game or MP_Texts; no spawning
 --     trains, no changing time and weather
---   * off: snapshots, random vehicle faults, coupling and uncoupling (blockCoupling); server
---     trains are taken over via MP_Takeover
+--   * off: snapshots, random vehicle faults, coupling and uncoupling (blockCoupling) except
+--     where the server has it planned (MP_Coupling); server trains are taken over via MP_Takeover
 --   * pause menu: "Main menu" becomes "Leave server" (closes the game: the launcher
 --     starts it again for the next session; back to the main menu if the player joined from
 --     its server list), "Restart" becomes "Reconnect" (ends the
@@ -158,8 +158,8 @@ local function defineScenarioClass()
 	end;
 
 	-- the game only asks this below 1.5 km/h, see blockCoupling
-	function Scenario:allowCouplingOnContact()
-		return false;
+	function Scenario:allowCouplingOnContact(vehicle, hitVehicle)
+		return MP_Coupling ~= nil and MP_Coupling:allowsContact(vehicle, hitVehicle);
 	end;
 
 	function Scenario:isFreePlay()
@@ -191,18 +191,20 @@ function MP_GameMode.registerServerTrain(composition, requiredDirection)
 end;
 
 ---------------------------------------------------------------------------------------
--- no coupling and uncoupling: the server and the others know a train only with its fixed cars
+-- coupling and uncoupling only where the server has it planned (MP_Coupling): elsewhere it and the
+-- others know a train only with the cars it has
 
 MP_GameMode.NO_COUPLING = "$MP_NoCoupling";
 
 --- Tells the player that trains can't be coupled here, not more often than they can read it.
-function MP_GameMode.refuseCoupling()
+---@param message string|nil another reason
+function MP_GameMode.refuseCoupling(message)
 	local now = MP_Net.now();
 	if MP_GameMode.couplingRefusedAt ~= nil and now < MP_GameMode.couplingRefusedAt + COUPLING_MESSAGE_PAUSE then
 		return;
 	end;
 	MP_GameMode.couplingRefusedAt = now;
-	g_scenario.freePlay:showMessage(MP_GameMode.NO_COUPLING);
+	g_scenario.freePlay:showMessage(message or MP_GameMode.NO_COUPLING);
 end;
 
 ---------------------------------------------------------------------------------------

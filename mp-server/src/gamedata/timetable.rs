@@ -94,6 +94,12 @@ pub struct Stop {
     pub turn_around: bool,
     /// the driver needs at most 3 s to the other cab
     pub fast_turn_around: bool,
+    /// the train couples the unit that stands here, unless it is longer than this (m)
+    pub couple_standing: bool,
+    pub coupling_max_length: Option<f64>,
+    /// so many units at the front stay here, unless the train is no longer than this (m)
+    pub uncouple_front_units: usize,
+    pub uncoupling_min_length: Option<f64>,
     pub off_map: bool,
 }
 
@@ -146,6 +152,10 @@ impl Stop {
             direction: as_i64(obj_get(v, "direction")).filter(|d| (1..=2).contains(d)).map(|d| d as usize),
             turn_around: truthy(obj_get(v, "turnAround")),
             fast_turn_around: truthy(obj_get(v, "fastTurnAround")),
+            couple_standing: truthy(obj_get(v, "coupleStanding")),
+            coupling_max_length: as_f64(obj_get(v, "couplingMaxLength")),
+            uncouple_front_units: as_i64(obj_get(v, "uncoupleFrontUnits")).map_or(0, |n| n.max(0) as usize),
+            uncoupling_min_length: as_f64(obj_get(v, "uncouplingMinLength")),
             off_map: false,
         }
     }

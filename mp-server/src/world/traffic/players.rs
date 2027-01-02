@@ -52,6 +52,7 @@ impl Traffic {
             return false;
         }
         train.driver = None;
+        (train.planned, train.formed_at) = (None, None); // the server does what its player has not done
         train.player.report = None;
         train.player.turning = None;
         self.stats.handed_back += 1;
@@ -317,6 +318,7 @@ impl Traffic {
         self.watch_idle(train, dt, now);
         self.watch_slow(train, real, now);
 
+        self.plan_change(train);
         if train.state == State::Running {
             let s_eoa = train.eoa - train.odo;
             if s_eoa < -1.0 && train.eoa_is_signal {
@@ -352,6 +354,9 @@ impl Traffic {
             // the routes out as for any train: the game sets them for its player's train too
             if train.turn_pending && self.player_turns(train, now) {
                 self.turn_at_stop(train, now);
+            }
+            if self.waits_for_coupling(train, dt, now) {
+                return; // its way out is planned for its new length
             }
             if !train.turn_pending && (train.has_way_on() || train.preclear_at.is_some_and(|p| now >= p)) {
                 self.preclear(train, occupancy);

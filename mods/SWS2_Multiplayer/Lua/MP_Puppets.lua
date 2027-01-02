@@ -114,6 +114,7 @@ local TIMETABLE_RETRY	= 5.0;		-- s until a trip that wasn't found is looked up a
 local INDEX_REBUILD		= 30.0;		-- s between rebuilds of the timetable index
 local LIMIT_WARN_OVER	= 5 / 3.6;	-- m/s the server may drive above the game's limit before it is logged
 local LIMIT_WARN_TIME	= 3.0;		-- s it has to last
+local SAME_LENGTH		= 2.0;		-- m a train coupled or split is longer or shorter at least
 local PLACE_AFTER		= 5.0;		-- s a train stands at its stop until its place is compared with the server's
 local PLACE_LATE		= 30.0;		-- s it may take to get there after the server's train
 local PLACE_GAP			= 3.0;		-- m it may be off
@@ -1633,7 +1634,7 @@ function MP_Puppets:spawn(train)
 	MP_Identity.apply(train, composition);
 	MP_Puppets.overrideHandlers(composition, controller);
 
-	self.puppets[train.id] = { id = train.id, composition = composition, controller = controller };
+	self.puppets[train.id] = { id = train.id, composition = composition, controller = controller, formation = train.formation };
 	controller:applyLoad(train.load);		-- still without bodies: only numbers
 	self.stats.spawned = self.stats.spawned + 1;
 	return true;
@@ -1703,6 +1704,19 @@ function MP_Puppets.isActive()
 		and g_controlCenter ~= nil and RailwaySystem ~= nil and RailwaySystem.isRailwaySystemPresent();
 end;
 
+--- Was the train coupled or split since the puppet was made? It stays as it is while the player
+--- here is aboard, and until the server's position is newer than that.
+function MP_Puppets:isFormedAnew(puppet, train)
+	if puppet.formation == train.formation or puppet.composition.killPending then
+		return false;
+	end;
+	if math.abs((puppet.composition:getLength() or 0) - (train.length or 0)) < SAME_LENGTH then
+		puppet.formation = train.formation;		-- by the player here, who drove it
+		return false;
+	end;
+	return (train.statesAt or 0) > (train.formedAt or 0) and (MP_Avatars == nil or MP_Avatars.ownTrainId ~= train.id);
+end;
+
 function MP_Puppets:manage()
 	local time = now();
 
@@ -1715,6 +1729,8 @@ function MP_Puppets:manage()
 			end;
 		elseif train == nil or self:isLeftOut(train) then
 			self:remove(id);
+		elseif self:isFormedAnew(puppet, train) then
+			self:remove(id);		-- made anew below, with its cars of now
 		elseif puppet.composition.killPending or puppet.controller.needsRespawn then
 			logPlace("Train %s is set down anew where the server has it: %s", trainName(id),
 				puppet.controller ~= nil and puppet.controller.respawnReason or "the game took it off the track");

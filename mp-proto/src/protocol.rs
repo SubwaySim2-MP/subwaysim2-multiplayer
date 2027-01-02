@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 30;
+pub const PROTOCOL_VERSION: u16 = 31;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -50,6 +50,7 @@ pub mod msg {
     pub const RUNS_CANCELLED: u8 = 46;
     pub const PLAYER_PLACES: u8 = 47;
     pub const NIGHT_TRIPS: u8 = 48;
+    pub const TRAIN_COUPLING: u8 = 49;
     pub const TAKEOVER_REQUEST: u8 = 50;
     pub const TAKEOVER_REPLY: u8 = 51;
     pub const HANDBACK: u8 = 52;
@@ -63,6 +64,7 @@ pub mod msg {
     pub const MAP_CHECK: u8 = 60;
     pub const PLAYER_IDLE: u8 = 61;
     pub const PLAYER_USE: u8 = 62;
+    pub const PLAYER_COUPLING: u8 = 63;
 }
 
 pub const NAMES: &[(u8, &str)] = &[
@@ -111,6 +113,8 @@ pub const NAMES: &[(u8, &str)] = &[
     (msg::PLAYER_IDLE, "PLAYER_IDLE"),
     (msg::PLAYER_USE, "PLAYER_USE"),
     (msg::PLAYER_KEY, "PLAYER_KEY"),
+    (msg::TRAIN_COUPLING, "TRAIN_COUPLING"),
+    (msg::PLAYER_COUPLING, "PLAYER_COUPLING"),
 ];
 
 pub fn name(t: u8) -> String {
@@ -324,6 +328,19 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::PLAYER_VEHICLE | msg::TRAIN_VEHICLE => VEHICLE,
         // v25: asked of the server; passed on to the train's driver, or to everyone when nobody drives
         msg::PLAYER_USE | msg::TRAIN_USE => USE,
+        // v31, to a train's driver: what to do at a stop ahead. change 0 nothing, 1 couple the unit
+        // (composition, cars as in TRAIN_SPAWN), 2 leave one
+        msg::TRAIN_COUPLING => &[
+            ("trainId", U16),
+            ("change", U8),
+            ("tripKey", Str),
+            ("tripDay", U32),
+            ("stopIndex", U8),
+            ("composition", Str),
+            ("cars", Str),
+        ],
+        // its driver's game has done it; the train's new TRAIN_SPAWN says that it counts
+        msg::PLAYER_COUPLING => &[("trainId", U16), ("change", U8)],
         msg::INTEREST => &[("trains", List(INTEREST_TRAIN))],
         msg::PLAYER_AVATAR => AVATAR,
         msg::AVATARS => &[("avatars", List(AVATAR_ITEM))],

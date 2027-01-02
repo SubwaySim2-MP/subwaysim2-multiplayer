@@ -435,6 +435,19 @@ function MP_Takeover:onPassedRed(composition, signal)
 		and string.format(". %s %s", tostring(type(signal) == "table" and signal.persistentId or signal), MP_Signals:describeRoute(driving.trainId, signal)) or "");
 end;
 
+--- The player's train has driven into the unit it is to couple, too fast (MP_Coupling): put back as
+--- well, or it would stand inside the unit.
+---@param direction integer the way it was going: 1 its front leads, -1 its rear
+function MP_Takeover:putBackFromUnit(composition, direction)
+	local driving = self.driving;
+	if not MP_Takeover.isDrivingComposition(composition) or driving.mode ~= "player" or self.putBack ~= nil then
+		return;
+	end;
+	self.putBack = { driving = driving, since = now(), limit = driving.signalLimit, direction = direction, message = "$MP_Coupling_TooFast" };
+	composition:setCurrentSpeed(0);
+	fade(1, FADE_OUT);
+end;
+
 --- The train stands until the screen is back; in the dark it is put back. Also when the
 --- train isn't ours any more: the screen must not stay dark.
 ---@return boolean busy no reports of the train's position now
@@ -1023,6 +1036,9 @@ function MP_Takeover:report()
 	if segment == nil then
 		return;
 	end;
+	if MP_Coupling ~= nil then
+		segment, distance = MP_Coupling:reportedEnd(driving, direction, segment, distance);
+	end;
 	local doors = doorsOpen(composition);
 	driving.lastReport = {
 		trainId		= driving.trainId,
@@ -1122,6 +1138,16 @@ function MP_Takeover:updateNoPause(dt)
 			return;
 		end;
 		self:updatePlayerStop();
+	end;
+	if MP_Coupling ~= nil then
+		local done, problem = pcall(MP_Coupling.updateDriving, MP_Coupling, driving);
+		if self.driving ~= driving then
+			return;
+		end;
+		if not done and not driving.couplingWarned then
+			driving.couplingWarned = true;
+			log("Error coupling or splitting the train: %s", tostring(problem));
+		end;
 	end;
 
 	local looked, problem = pcall(self.watchExit, self, dt);

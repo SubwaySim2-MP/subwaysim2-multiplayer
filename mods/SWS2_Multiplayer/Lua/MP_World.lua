@@ -158,6 +158,7 @@ function MP_World:onMessage(msgType, data)
 			local train = self.trains[state.id];
 			if train ~= nil then
 				train.rearLeads	= state.rearLeads == 1;
+				train.statesAt	= MP_Net.now();
 				self:applyPosition(train, state, (data.serverTime - state.age) % 4294967296);
 			end;
 		end;
@@ -207,11 +208,28 @@ local function setTrip(train, tripKey, tripDay)
 		math.floor(minute / 60), minute % 60, first, last);
 end;
 
+--- TRAIN_SPAWN for a train that is there: it was coupled or split. It goes on where it is, with
+--- other cars: what is known about single ones doesn't count any more.
+function MP_World:changeFormation(train, data)
+	train.composition, train.baseComposition = data.composition, data.baseComposition;
+	train.cars, train.course = data.cars, data.course;
+	train.length, train.load = data.length, data.load;
+	train.formation		= (train.formation or 0) + 1;
+	train.formedAt		= MP_Net.now();
+	train.doorMirror, train.vehicleMirror, train.vehicleEvents, train.vehicleChanged = nil, nil, nil, nil;
+	train.used, train.doorUses, train.leaves, train.closingCabs = nil, nil, nil, nil;
+	if MP_Coupling ~= nil then
+		MP_Coupling:onFormation(train);
+	end;
+end;
+
 function MP_World:onReliableMessage(msgType, data)
 	if msgType == MP_Msg.TRAIN_SPAWN then
-		if self.trains[data.trainId] == nil then
-			self.trainCount = self.trainCount + 1;
+		if self.trains[data.trainId] ~= nil then
+			self:changeFormation(self.trains[data.trainId], data);
+			return true;
 		end;
+		self.trainCount = self.trainCount + 1;
 		self.trains[data.trainId] = {
 			id			= data.trainId,
 			line		= data.line,
@@ -327,6 +345,12 @@ function MP_World:onReliableMessage(msgType, data)
 	elseif msgType == MP_Msg.TAKEOVER_REPLY then
 		if MP_Takeover ~= nil then
 			MP_Takeover:onReply(data);
+		end;
+		return true;
+
+	elseif msgType == MP_Msg.TRAIN_COUPLING then
+		if MP_Coupling ~= nil then
+			MP_Coupling:onPlanned(data);
 		end;
 		return true;
 

@@ -614,7 +614,7 @@ function MP_Session:getStatusText()
 
 	return string.format("%s, server '%s', player %s, RTT %d ms, clock offset %d ms, %d unacked | players: %s | %s | %s",
 		self.state, server.serverName or "?", tostring(server.playerId), server.rtt or 0, math.floor(server.clockOffset or 0),
-		MP_Net:getPendingCount(server.connection), self:getPlayerListText(), MP_World:getStatusText() .. (MP_Puppets ~= nil and (", " .. MP_Puppets:getStatusText()) or "") .. (MP_Signals ~= nil and (", signals: " .. MP_Signals:getStatusText()) or "") .. (MP_Takeover ~= nil and (", take-over: " .. MP_Takeover:getStatusText()) or "") .. (MP_Doors ~= nil and (", " .. MP_Doors.getStatusText()) or "") .. (MP_Vehicle ~= nil and (", " .. MP_Vehicle.getStatusText()) or "") .. (MP_Use ~= nil and (", " .. MP_Use.getStatusText()) or "") .. (MP_Avatars ~= nil and (", " .. MP_Avatars.getStatusText()) or ""), traffic);
+		MP_Net:getPendingCount(server.connection), self:getPlayerListText(), MP_World:getStatusText() .. (MP_Puppets ~= nil and (", " .. MP_Puppets:getStatusText()) or "") .. (MP_Signals ~= nil and (", signals: " .. MP_Signals:getStatusText()) or "") .. (MP_Takeover ~= nil and (", take-over: " .. MP_Takeover:getStatusText()) or "") .. (MP_Coupling ~= nil and (", " .. MP_Coupling.getStatusText()) or "") .. (MP_Doors ~= nil and (", " .. MP_Doors.getStatusText()) or "") .. (MP_Vehicle ~= nil and (", " .. MP_Vehicle.getStatusText()) or "") .. (MP_Use ~= nil and (", " .. MP_Use.getStatusText()) or "") .. (MP_Avatars ~= nil and (", " .. MP_Avatars.getStatusText()) or ""), traffic);
 end;
 
 ---------------------------------------------------------------------------------------

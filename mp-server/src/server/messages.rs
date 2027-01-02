@@ -330,6 +330,16 @@ impl Server {
                     }
                 }
             }
+            msg::PLAYER_COUPLING => {
+                if !peer.changes.take() {
+                    return;
+                }
+                if let Some(w) = self.world.as_mut() {
+                    let out = w.player_coupling(pid, &data);
+                    self.world_log();
+                    self.send_world(out);
+                }
+            }
             msg::HANDBACK => {
                 let train_id = data.int("trainId") as u16;
                 if let Some(w) = self.world.as_mut() {

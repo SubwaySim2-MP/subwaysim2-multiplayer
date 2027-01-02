@@ -45,6 +45,7 @@ mod conduct;
 mod detours;
 mod driving;
 mod forecast;
+mod formation;
 mod layout;
 mod locks;
 mod messages;
@@ -290,6 +291,9 @@ impl Traffic {
         }
         if now >= train.cab_change_at || train.state != State::Dwell {
             train.cab_rear_leads = train.rear_leads;
+            if train.told_length != train.length {
+                self.tell_formation(train);
+            }
         }
         if train.state == State::Dwell {
             if !train.turn_pending && now >= train.turning_until && self.next_trip_starts_at_once(train) {
@@ -304,6 +308,7 @@ impl Traffic {
             if train.turn_pending {
                 self.turn_at_stop(train, now);
             }
+            self.change_formation(train); // (handed back before its player did it)
             if !train.turn_pending && (train.has_way_on() || train.preclear_at.is_some_and(|p| now >= p)) {
                 self.preclear(train, occupancy);
             }
@@ -408,7 +413,7 @@ impl Traffic {
 
     /// The rear of the train, looking away from it: its front once it has changed ends.
     fn rear_end(&self, train: &Train) -> Option<Pos> {
-        let &(seg, lo, _) = self.router.tail_of(train.front, &train.trail, train.length).last()?;
+        let &(seg, lo, _) = self.router.tail_of(train.front, &train.trail, train.told_length).last()?;
         Some((self.router.reverse(seg)?, self.router.length(seg) - lo))
     }
 

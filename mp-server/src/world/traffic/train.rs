@@ -8,6 +8,7 @@ use rand::rngs::StdRng;
 use super::cars::CarDraw;
 use super::driving::Driving;
 use super::forecast::Late;
+use super::formation::Planned;
 use super::motion::LimitChange;
 use super::PLAYER_BACK;
 use crate::gamedata::{Stop, Timetable};
@@ -154,6 +155,8 @@ pub(super) struct Player {
     pub(super) idle_seen: f64,
     /// s (real time) since its driver's game was told to let the AI drive
     pub(super) relieved: Option<f64>,
+    /// s (real time) it has been standing where its player is to couple or split it
+    pub(super) coupling: f64,
     /// s (real time) a player has been changing ends, until the driver is in the other cab
     pub(super) turning: Option<f64>,
     /// m a player has driven where the train has no way, and s (real time) since the warning
@@ -187,6 +190,7 @@ impl Player {
             idle_odo: odo,
             idle_seen: odo,
             relieved: None,
+            coupling: 0.0,
             turning: other_cab.then_some(0.0),
             stray: 0.0,
             stray_for: None,
@@ -230,9 +234,20 @@ pub struct Train {
     pub base_composition: String,
     /// car types and numbers, drawn when it appears
     pub cars: Vec<CarDraw>,
+    /// the clients list its units from the end that is the tail now: it has changed ends since
+    /// it appeared (formation.rs)
+    pub(super) list_turned: bool,
     /// course number (Umlauf), 0 unknown
     pub course: u16,
     pub length: f64,
+    /// the length the clients know: they hear of another one once the driver is in the other cab
+    pub(super) told_length: f64,
+    /// the stop where its length was changed, or can't be
+    pub(super) formed_at: Option<StopKey>,
+    /// `rear_leads` when it arrived at its stop
+    pub(super) arrived_leads: bool,
+    /// what its player is to do at a stop ahead: couple a unit or leave one
+    pub(super) planned: Option<Planned>,
     pub vmax: f64,
     pub(super) rng: StdRng,
     pub trip_index: usize,

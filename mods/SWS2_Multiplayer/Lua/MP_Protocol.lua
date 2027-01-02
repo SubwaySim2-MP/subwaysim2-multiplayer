@@ -17,7 +17,7 @@
 --
 -- Author:	divadsn
 -- Date:	15/12/2026
--- Updated: divadsn - 30/12/2026 (PLAYER_KEY, protocol 30)
+-- Updated: divadsn - 02/01/2027 (TRAIN_COUPLING, PLAYER_COUPLING, protocol 31)
 --
 --
 
@@ -51,6 +51,7 @@ MP_Msg = {
 	TRAIN_DELAY		= 39,	-- server -> clients: how late a train departs from the stops ahead, for the departure boards
 	RUNS_CANCELLED	= 46,	-- server -> clients: runs no train will make, for the departure boards
 	NIGHT_TRIPS		= 48,	-- server -> clients: Saturday's trips a weekday runs at night too (MP_Night)
+	TRAIN_COUPLING	= 49,	-- server -> the train's driver: couple a unit or leave one at a stop ahead (MP_Coupling)
 	PLAYER_PLACES	= 47,	-- server -> clients, every 2 s: where all players are, for the track plan
 	TAKEOVER_REQUEST = 50,	-- client -> server: I want to drive this train
 	TAKEOVER_REPLY	= 51,	-- server -> client: granted or not, and why
@@ -63,6 +64,7 @@ MP_Msg = {
 	PLAYER_LOOK		= 59,	-- both directions: a player's character (client: playerId 0; server: whose)
 	MAP_CHECK		= 60,	-- client -> server, once when a mod's map has loaded: its track
 	PLAYER_USE		= 62,	-- client -> server: a door, window or seat of a train the player doesn't drive, please (MP_Use)
+	PLAYER_COUPLING	= 63,	-- client -> server: that is done
 	TRAIN_USE		= 45,	-- server -> the train's driver, or everyone when nobody drives: do it
 	PLAYER_IDLE		= 61,	-- server -> the driver: may go on but stands; the AI drives in some seconds, or now
 
@@ -140,6 +142,11 @@ MP_Protocol.SCHEMA = {
 	-- 4 a cab's door as 2, only while nobody drives
 	[MP_Msg.PLAYER_USE]		= { {"trainId", "u16"}, {"car", "u8"}, {"kind", "u8"}, {"side", "u8"}, {"index", "u8"}, {"state", "u8"} },
 	[MP_Msg.TRAIN_USE]		= { {"trainId", "u16"}, {"car", "u8"}, {"kind", "u8"}, {"side", "u8"}, {"index", "u8"}, {"state", "u8"} },
+	-- v31. change: 0 nothing (any more), 1 couple the unit that waits there (composition, cars as in
+	-- TRAIN_SPAWN), 2 leave one. Done: the server sends the train's TRAIN_SPAWN anew
+	[MP_Msg.TRAIN_COUPLING]	= { {"trainId", "u16"}, {"change", "u8"}, {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"},
+								{"composition", "str"}, {"cars", "str"} },
+	[MP_Msg.PLAYER_COUPLING]	= { {"trainId", "u16"}, {"change", "u8"} },
 	-- per train another player drives: 1 near (outside seen), 2 cabs seen; missing: 0
 	[MP_Msg.INTEREST]		= { {"trains", "list", { {"id", "u16"}, {"level", "u8"} } } },
 	-- a player's avatar (MP_Avatars): state 0 none, 1 on foot, 2 in a train, 3 in a cab, 4 on

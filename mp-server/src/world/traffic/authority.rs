@@ -180,7 +180,7 @@ impl Traffic {
         let odo = train.odo;
         train.locks.extend(extra.into_iter().map(|(lock, s)| (lock, odo + s)));
         let known = train.signal_routes.len();
-        train.on_sight_now = blocker.is_some();
+        train.on_sight_now = blocker.is_some() || self.unit_waits(train, s_end);
         self.set_routes(train, s_eoa, s_end);
         train.on_sight_now = false;
         if train.signal_routes.len() > known {

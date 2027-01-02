@@ -21,11 +21,20 @@
 --    setting says (that one is off: MP_GameMode, getRandomVehicleFaultLevel). Faults that
 --    follow from what the driver does stay. To stay until the server decides the faults.
 --
+-- 4. Coupling and splitting trains only where the server has it planned for the player's train
+--    (MP_Coupling): the map mod would do it wherever the timetable says so, put its own units into
+--    the sidings, and ask a player for what can't be done. To stay.
+--
 -- Patched mod code, to be checked after a map mod update:
 --   DataTables/Vehicles/H97_01/MMS.lua (older releases: HN_N): MMS.updateAIDisplays
 --   DataTables/Daisys/USB_Daisy.lua: update, and that it calls map:getPlatformDisplayData, then
 --     setDisplayData and setDatafordouble for each row
 --   DataTables/Vehicles/H97_01/HUnterbau.lua: HUnterbau._ensureSpawnFaults, _checkRuntimeFaults
+--   Patches/USB_TrainCoupling.lua: handOverTrain, requestUncoupleFromCab, findStandingTrain,
+--     TrainAIController.updateApproach (and its _usbOriginalUpdateApproach)
+--   Patches/USB_CouplingTasks.lua: USB_TaskCoupleStanding.onTaskStarted, update; USB_TaskUncoupleUnits.onTaskStarted,
+--     isCompleted; both leave out a task that is `skipped`
+--   DataTables/Maps/USB_U8Units.lua: USB_U8Units.update; updateRadioCall, timer, UPDATE_INTERVAL, sidings
 --
 -- Remove a patch once every player has a map mod that does it itself.
 --
@@ -155,6 +164,140 @@ function MP_GesamtPatch.patchFaults(class)
 	end;
 end;
 
+local function isMultiplayer()
+	return MP_GameMode.isMultiplayerScenario(g_scenario);
+end;
+
+--- Who couples and splits what (USB_TrainCoupling), also when the game's AI drives the player's train.
+function MP_GesamtPatch.patchCoupling(class)
+	if class.mpCoupling then
+		return;
+	end;
+	class.mpCoupling = true;
+	local handOverTrain, requestUncouple = class.handOverTrain, class.requestUncoupleFromCab;
+	local findStandingTrain = class.findStandingTrain;
+
+	class.handOverTrain = function(standing, continuing, ...)
+		handOverTrain(standing, continuing, ...);
+		if isMultiplayer() then
+			MP_Coupling:onSplit(standing, continuing);
+		end;
+	end;
+
+	class.requestUncoupleFromCab = function(cab, ...)
+		if not isMultiplayer() or MP_Coupling.uncoupling then
+			return requestUncouple(cab, ...);
+		end;
+		local may, message = MP_Coupling:maySplit(cab);
+		if not may then
+			MP_GameMode.refuseCoupling(message);
+			return false;
+		end;
+		MP_Coupling.uncoupling = true;		-- past Patches/Coupling
+		local ok, result = pcall(requestUncouple, cab, ...);
+		MP_Coupling.uncoupling = nil;
+		if not ok then
+			error(result, 0);
+		end;
+		return result;
+	end;
+
+	-- never a train of the server's that stands in the siding
+	class.findStandingTrain = function(...)
+		local other, distance, direction = findStandingTrain(...);
+		if isMultiplayer() and other ~= nil and (MP_Coupling.unit == nil or MP_Coupling.unit.composition ~= other) then
+			return nil, -1, 0;
+		end;
+		return other, distance, direction;
+	end;
+
+	local original = TrainAIController._usbOriginalUpdateApproach;
+	if original ~= nil then
+		local updateApproach = TrainAIController.updateApproach;
+		TrainAIController.updateApproach = function(controller, ...)
+			if isMultiplayer() and not MP_Coupling:plansFor(controller.trainComposition, controller.timetable, controller.currentStopIndex) then
+				return original(controller, ...);
+			end;
+			return updateApproach(controller, ...);
+		end;
+	end;
+end;
+
+--- The player's tasks (USB_CouplingTasks): left out where there is nothing to do, so that nobody is
+--- stuck with one.
+function MP_GesamtPatch.patchCouplingTasks(couple, uncouple)
+	if couple.mpCoupling then
+		return;
+	end;
+	couple.mpCoupling = true;
+	local function isLeftOut(task, change)
+		return isMultiplayer() and not MP_Coupling:plansAt(task.timetable, task.stopIndex, change);
+	end;
+	for class, change in pairs({ [couple] = MP_Coupling.COUPLE, [uncouple] = MP_Coupling.SPLIT }) do
+		local onTaskStarted = class.onTaskStarted;
+		class.onTaskStarted = function(task, ...)
+			if isLeftOut(task, change) then
+				task.skipped = true;
+				return;
+			end;
+			return onTaskStarted(task, ...);
+		end;
+	end;
+	-- it may be off while the task is on: the server did it, or the plan has changed
+	local update, isCompleted = couple.update, uncouple.isCompleted;
+	couple.update = function(task, ...)
+		if task.skipped then
+			return;
+		end;
+		if isMultiplayer() and task.otherVehicle == nil and MP_Coupling.unit == nil and not isLeftOut(task, MP_Coupling.COUPLE) then
+			return;		-- the unit isn't there yet: a train that stands would be done with the task
+		end;
+		update(task, ...);
+		if not task.coupled and isMultiplayer() then
+			-- a train that stands and has no unit ahead is done with the task, also one that touches it
+			-- (driven into it too fast): here the unit is still to be coupled
+			task.skipped = isLeftOut(task, MP_Coupling.COUPLE) or task.skipped and MP_Coupling.unit == nil;
+		end;
+	end;
+	uncouple.isCompleted = function(task, ...)
+		if isCompleted(task, ...) then
+			return true;
+		end;
+		if isLeftOut(task, MP_Coupling.SPLIT) then
+			task.skipped = true;
+		end;
+		return task.skipped == true;
+	end;
+end;
+
+--- The units the map mod puts into the sidings by itself (USB_U8Units). Its radio call stays, for a
+--- train that is to couple or split.
+function MP_GesamtPatch.patchUnits(class)
+	if class.mpCoupling then
+		return;
+	end;
+	class.mpCoupling = true;
+	local update = class.update;
+	class.update = function(units, dt, ...)
+		if not isMultiplayer() then
+			return update(units, dt, ...);
+		end;
+		for composition in pairs(units.sidings or {}) do		-- put there before this
+			units.sidings[composition] = nil;
+			if not composition.killPending and MP_Coupling.left[composition] == nil and not composition:getIsPlayerInCab() then
+				composition:destroy(true);
+			end;
+		end;
+		units.timer = (units.timer or 0) - dt;
+		if units.timer <= 0 then
+			units.timer = class.UPDATE_INTERVAL or 2;
+			if MP_Coupling:isPlanned() then
+				units:updateRadioCall();
+			end;
+		end;
+	end;
+end;
+
 --- The classes appear when the map is loaded, and a new map is a new Lua VM.
 function MP_GesamtPatch:updateNoPause(dt)
 	if not self.done then
@@ -176,6 +319,21 @@ function MP_GesamtPatch:updateNoPause(dt)
 		if class ~= nil then
 			self.faultsDone = true;
 			self.patchFaults(class);
+		end;
+	end;
+	if not self.couplingDone then
+		local coupler = MP_Coupling ~= nil and self.findClass("USB_TrainCoupling", "handOverTrain") or nil;
+		if coupler ~= nil then
+			self.couplingDone = true;
+			self.patchCoupling(coupler);
+			local couple, uncouple = self.findClass("USB_TaskCoupleStanding", "update"), self.findClass("USB_TaskUncoupleUnits", "isCompleted");
+			if couple ~= nil and uncouple ~= nil then
+				self.patchCouplingTasks(couple, uncouple);
+			end;
+			local units = self.findClass("USB_U8Units", "updateRadioCall");
+			if units ~= nil then
+				self.patchUnits(units);
+			end;
 		end;
 	end;
 end;

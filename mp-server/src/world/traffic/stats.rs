@@ -45,6 +45,11 @@ pub struct Stats {
     /// signals that show another aspect than the one chosen when their route was set
     pub aspects_settled: u64,
     pub turnarounds: u64,
+    /// trains that coupled a unit, and that left one (formation.rs)
+    pub formed: [u64; 2],
+    pub not_formed: u64,
+    /// of them by the server, as the player took too long
+    pub formed_for_players: u64,
     /// times a train had to wait for a route, by the game's reason
     pub route_waits: BTreeMap<&'static str, u64>,
 }
@@ -55,7 +60,7 @@ impl std::fmt::Display for Stats {
             f,
             "spawned {}, finished {}, removed stuck {}, spawn skipped {}, same trip already running {}, spawn moved {}, stops passed {}, held by signal {}, unroutable {}, platform fallback {}, platform switches {}, detours {}, trips done {}, \
              routes set {} (cancelled {}, unmatched {}, partial {}), signals passed {} (without route {}), \
-             taken over {}, handed back {}, idle players {}, player off route {}, jumps {}, SPADs {}, moved back {}, moved up {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, route waits {:?}",
+             taken over {}, handed back {}, idle players {}, player off route {}, jumps {}, SPADs {}, moved back {}, moved up {}, signal limits {}, one-block aspects {}, aspects changed before shown {}, turnarounds {}, coupled {}, split {} (not possible {}, for players {}), route waits {:?}",
             self.spawned,
             self.finished,
             self.removed_stuck,
@@ -87,6 +92,10 @@ impl std::fmt::Display for Stats {
             self.one_block_aspects,
             self.aspects_settled,
             self.turnarounds,
+            self.formed[0],
+            self.formed[1],
+            self.not_formed,
+            self.formed_for_players,
             self.route_waits
         )
     }

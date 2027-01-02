@@ -96,7 +96,13 @@ MP_Texts.en = {
 	-- sandbox menu
 	MP_NotInMultiplayer			= "Not available in multiplayer: the server runs the trains and the world.",
 	-- coupling (MP_GameMode.blockCoupling)
-	MP_NoCoupling				= "Trains can't be coupled or uncoupled in multiplayer.",
+	MP_NoCoupling				= "In multiplayer, trains can only be coupled or uncoupled where the timetable plans it.",
+	MP_Coupling_OtherCab		= "The unit at the other end of the train stays here. Uncouple it from the cab there.",
+	MP_Coupling_TooFast			= "Too fast to couple: your train was put back a few metres. Try again slowly (below 13 km/h).",
+	MP_Coupling_BackOff			= "Too fast to couple. Back off a little and try again slowly (below 13 km/h).",
+	MP_Coupling_ServerCoupled	= "The server has coupled the unit for you, so the train can go on.",
+	MP_Coupling_ServerSplit		= "The server has uncoupled the unit for you, so the train can go on.",
+	MP_Coupling_Refused			= "The server didn't accept the coupling or uncoupling. The AI drives %s again.",
 };
 
 MP_Texts.de = {
@@ -165,7 +171,13 @@ MP_Texts.de = {
 	MP_Seats_None				= "Hier ist kein freier Sitzplatz.",
 	MP_Seats_Taken				= "Auf diesem Platz sitzt schon ein anderer Spieler.",
 	MP_NotInMultiplayer			= "Im Mehrspielermodus nicht verfügbar: Der Server fährt die Züge und bestimmt die Welt.",
-	MP_NoCoupling				= "Im Mehrspielermodus können Züge nicht gekuppelt oder getrennt werden.",
+	MP_NoCoupling				= "Im Mehrspielermodus können Züge nur dort gekuppelt oder getrennt werden, wo es der Fahrplan vorsieht.",
+	MP_Coupling_OtherCab		= "Hier bleibt der Zugteil am anderen Ende stehen. Kuppel ihn vom Führerstand dort ab.",
+	MP_Coupling_TooFast			= "Zu schnell zum Kuppeln: Dein Zug wurde ein paar Meter zurückgesetzt. Versuch es noch einmal langsam (unter 13 km/h).",
+	MP_Coupling_BackOff			= "Zu schnell zum Kuppeln. Fahr ein Stück zurück und versuch es noch einmal langsam (unter 13 km/h).",
+	MP_Coupling_ServerCoupled	= "Der Server hat den Zugteil für dich angekuppelt, damit es weitergeht.",
+	MP_Coupling_ServerSplit		= "Der Server hat den Zugteil für dich abgekuppelt, damit es weitergeht.",
+	MP_Coupling_Refused			= "Der Server hat das Kuppeln oder Trennen nicht angenommen. Die KI fährt %s wieder.",
 };
 
 --- Adds the texts to the game's text system (once per Lua VM).

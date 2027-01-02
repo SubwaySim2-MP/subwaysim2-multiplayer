@@ -2,6 +2,7 @@
 
 use mp_proto::{msg, Data};
 
+use super::formation::cars_text;
 use super::train::{Doors, RouteEntry, StopKey, Train};
 use super::Traffic;
 use crate::mapdata::round_half_even;
@@ -30,16 +31,17 @@ impl Traffic {
 
     pub fn spawn_message(&self, train: &Train) -> Data {
         let trip = train.trip().unwrap_or(&train.chain[0]);
+        let (composition, base, cars) = self.listed(train);
         let d = Data::new()
             .with("trainId", train.id)
             .with("line", &trip.line)
             .with("service", train.describe())
-            .with("composition", &train.composition)
+            .with("composition", composition)
             .with("length", train.length)
             .with("hidden", if trip.hidden { 1 } else { 0 })
             .with("load", round_half_even(train.load) as i64)
-            .with("baseComposition", &train.base_composition)
-            .with("cars", train.cars.iter().map(|c| format!("{}={}", c.key, c.value)).collect::<Vec<_>>().join("\n"))
+            .with("baseComposition", base)
+            .with("cars", cars_text(&cars))
             .with("course", train.course as i64);
         self.trip_fields(train, d)
     }
