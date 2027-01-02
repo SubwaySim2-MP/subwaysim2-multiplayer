@@ -126,12 +126,20 @@ impl Traffic {
             train.waiting_for = Some("maxBlocksAhead");
             return false;
         }
+        // up to the unit it couples there, on sight
+        let unit = self.unit_ahead(train, s_end).filter(|u| !is_signal && u.1 > s_eoa.max(0.0));
+        if let Some((_, point)) = unit {
+            Self::move_last_stop(train, point - s_end);
+            s_end = point;
+        }
         let mut pieces = self.pieces_along(train, s_eoa.max(0.0), s_end);
         let bare = |pieces: &[(SegId, f64, f64, f64)]| -> Vec<Piece> { pieces.iter().map(|&(s, lo, hi, _)| (s, lo, hi)).collect() };
         let mut plain = bare(&pieces);
-        let blocker = conflicts(&plain, occupancy, Some(train.id));
+        let mut blocker = conflicts(&plain, occupancy, Some(train.id));
         train.blocked_by = blocker;
-        if blocker.is_some() {
+        if blocker.is_none() && unit.is_some() {
+            blocker = unit.map(|u| u.0);
+        } else if blocker.is_some() {
             let Some(end) = self.on_sight_end(train, s_eoa.max(0.0), s_end) else { return false };
             pieces = self.pieces_along(train, s_eoa.max(0.0), end);
             plain = bare(&pieces);
@@ -180,7 +188,7 @@ impl Traffic {
         let odo = train.odo;
         train.locks.extend(extra.into_iter().map(|(lock, s)| (lock, odo + s)));
         let known = train.signal_routes.len();
-        train.on_sight_now = blocker.is_some() || self.unit_waits(train, s_end);
+        train.on_sight_now = blocker.is_some();
         self.set_routes(train, s_eoa, s_end);
         train.on_sight_now = false;
         if train.signal_routes.len() > known {

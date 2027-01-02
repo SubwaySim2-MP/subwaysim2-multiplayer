@@ -115,6 +115,9 @@ local INDEX_REBUILD		= 30.0;		-- s between rebuilds of the timetable index
 local LIMIT_WARN_OVER	= 5 / 3.6;	-- m/s the server may drive above the game's limit before it is logged
 local LIMIT_WARN_TIME	= 3.0;		-- s it has to last
 local SAME_LENGTH		= 2.0;		-- m a train coupled or split is longer or shorter at least
+local REFORM_MAX		= 10.0;		-- s a puppet may take to couple or split as the server's train did, else it is made anew
+local REFORM_NEAR		= 5.0;		-- m between it and the unit at most
+local REFORM_HOLD		= 1.0;		-- s it stands afterwards: positions from before may still come in
 local PLACE_AFTER		= 5.0;		-- s a train stands at its stop until its place is compared with the server's
 local PLACE_LATE		= 30.0;		-- s it may take to get there after the server's train
 local PLACE_GAP			= 3.0;		-- m it may be off
@@ -804,6 +807,14 @@ function MP_PuppetController:drive(dt)
 		composition:setCurrentSpeed(0);
 		return;
 	end;
+	state = self:followFormation(state);
+	if state == nil then
+		composition:setCurrentSpeed(0);
+		composition:limitDeltaWay(0);
+		self.lastSpeed = 0;
+		self:setAcceleration(0, dt);
+		return;
+	end;
 	self:recordServer(state);
 	local server = state;
 	state = self:updateDue(state);
@@ -1217,9 +1228,10 @@ end;
 --- Parked trains are dark, as with the game's AI (TrainAIController.updateDeactivateCab,
 --- updateWalkToOtherCab, updateCloseDoors): the lights inside go off, 10 s later the cab; the
 --- driver is back 5 min before the departure, the lights are automatic again when it leaves.
+--- A unit (MP_Coupling) has no driver and stays dark.
 function MP_PuppetController:updateParked(state)
 	local timetable = self.timetable;
-	local parked = timetable ~= nil and timetable.isParking ~= nil and timetable:isParking()
+	local parked = state.unit or timetable ~= nil and timetable.isParking ~= nil and timetable:isParking()
 		and state.driverId == nil and self:standsAtStop(state);
 	local composition = self.trainComposition;
 	if not parked then
@@ -1239,7 +1251,7 @@ function MP_PuppetController:updateParked(state)
 		self.parkedAt = now();
 		composition:callEvent("setInteriorLightState", EInteriorLightState.Off);
 	end;
-	if (timetable:getTimeUntilDeparture(self.currentStopIndex)) > PARKED_CAB_ON then
+	if state.unit or (timetable:getTimeUntilDeparture(self.currentStopIndex)) > PARKED_CAB_ON then
 		if not self.cabOff and now() - self.parkedAt >= PARKED_CAB_OFF then
 			self.cabOff = true;
 			local cab = composition:getActiveCab();
@@ -1679,6 +1691,175 @@ function MP_Puppets:adopt(trainId)
 	puppet.driven = false;
 end;
 
+--- The place of one end of a train of this game, and of the server's front.
+local function metresApart(composition, direction, train)
+	local location = RailwaySystem.getLocation(leadingEnd(composition, direction));
+	return (location - RailwaySystem.getLocation(train.segment, train.distance)):magnitude();
+end;
+
+--- Is the puppet still to couple or split as the server's train did? The id of the unit, or nil.
+function MP_Puppets.unitToReform(puppet, train)
+	if train == nil or puppet.driven or puppet.formation == train.formation or puppet.composition.killPending
+		or now() - (train.formedAt or 0) > REFORM_MAX then
+		return nil;
+	end;
+	return train.joins or train.leftUnit;
+end;
+
+--- The server's train has coupled or left a unit: this one does the same, with the game's own
+--- functions, so that the cars stay where they are. Until it can (it may still be on its way there)
+--- it follows the server's train as that stood before. If it takes too long or can't be done, the
+--- train is made anew (MP_Puppets:isFormedAnew).
+---@return table|nil state the one to follow, nil: stand still
+function MP_PuppetController:followFormation(state)
+	if self.reformedAt ~= nil then
+		if now() - self.reformedAt < REFORM_HOLD then
+			return nil;
+		end;
+		self.reformedAt = nil;
+	end;
+	local puppet = MP_Puppets.puppets[self.trainId];
+	local unitId = puppet ~= nil and puppet.controller == self and MP_Puppets.unitToReform(puppet, state) or nil;
+	if unitId == nil then
+		return state;
+	end;
+	local change = state.joins ~= nil and MP_Puppets.coupleUnit or MP_Puppets.leaveUnit;
+	local ok, done = pcall(change, MP_Puppets, puppet, state, unitId);
+	if not ok then
+		log("Train %d: cannot %s here, it is made anew: %s", self.trainId, state.joins ~= nil and "couple" or "split", tostring(done));
+		state.joins, state.leftUnit = nil, nil;
+		return state;
+	elseif done then
+		state.joins, state.leftUnit = nil, nil;
+		self.reformedAt = now();
+		return nil;
+	end;
+	if state.before == nil or state.before.segment == nil then
+		return state;
+	end;
+	return setmetatable({ segment = state.before.segment, distance = state.before.distance, speed = 0, accel = 0 }, { __index = state });
+end;
+
+--- Everything the puppet knows about its way and its cars starts anew.
+local function onReformed(puppet, train, hadCab)
+	local controller, composition = puppet.controller, puppet.composition;
+	puppet.formation = train.formation;
+	controller.lastSpeed, controller.lastStep = 0, 0;
+	controller.pathTimer, controller.gapSegment = 0, nil;
+	controller.places, controller.history, controller.due, controller.recorded = {}, {}, {}, nil;
+	controller.mpFrame, controller.doorsApplied, controller.arrivesLit = nil, nil, nil;
+	if hadCab and composition:getActiveCab() == nil and not controller.mirrorsCab then
+		controller.cabChangeAt = now();		-- that cab is at the other end or gone: its driver walks to the leading one (changeEnds)
+	end;
+	composition:callEvent("setInteriorLightState", controller.parkedAt ~= nil and EInteriorLightState.Off or EInteriorLightState.Auto);
+	MP_Identity.apply(train, composition);
+	MP_Puppets.stats.reformed = (MP_Puppets.stats.reformed or 0) + 1;
+end;
+
+local function endOf(composition, direction)
+	return direction > 0 and composition:getFirstVehicle(false) or composition:getLastVehicle(false);
+end;
+
+---@return boolean done false: not near enough yet
+function MP_Puppets:coupleUnit(puppet, train, unitId)
+	local other = self.puppets[unitId];
+	if other == nil or other.composition.killPending then
+		error("the unit is not here", 0);
+	end;
+	local composition, unit = puppet.composition, other.composition;
+	if math.abs(composition:getLength() + unit:getLength() - train.length) > SAME_LENGTH then
+		error("it has other cars", 0);
+	end;
+	local nearest, ours, theirs = math.huge, nil, nil;
+	for _, direction in ipairs({ 1, -1 }) do
+		local location = RailwaySystem.getLocation(leadingEnd(composition, direction));
+		for _, unitDirection in ipairs({ 1, -1 }) do
+			local metres = (location - RailwaySystem.getLocation(leadingEnd(unit, unitDirection))):magnitude();
+			if metres < nearest then
+				nearest, ours, theirs = metres, direction, unitDirection;
+			end;
+		end;
+	end;
+	if nearest > REFORM_NEAR then
+		return false;
+	end;
+	local hadCab = composition:getActiveCab() ~= nil;
+	composition:setCurrentSpeed(0);
+	composition:coupleCompositions(endOf(composition, ours), ours > 0, endOf(unit, theirs), theirs > 0);
+	self:forget(unitId);
+	onReformed(puppet, train, hadCab);
+	return true;
+end;
+
+---@return boolean done false: it doesn't stand there yet
+function MP_Puppets:leaveUnit(puppet, train, unitId)
+	local unit, whole, controller = MP_World.trains[unitId], puppet.composition, puppet.controller;
+	if unit == nil then
+		error("the unit is gone", 0);
+	end;
+	if unit.segment == nil or math.abs(controller.lastSpeed) > 0.1 then
+		return false;
+	end;
+	local front, rear = metresApart(whole, 1, unit), metresApart(whole, -1, unit);
+	if math.min(front, rear) > REFORM_NEAR then
+		return false;
+	end;
+	if math.abs(whole:getLength() - unit.length - train.length) > SAME_LENGTH then
+		error("it has other cars", 0);
+	end;
+	-- the last car of the part at the composition's front
+	local atFront = front <= rear;
+	local length, last = atFront and unit.length or train.length, 0;
+	while length > SAME_LENGTH / 2 and last < whole:getVehicleCount() - 1 do
+		last = last + 1;
+		length = length - whole:getVehicleByIndex(last):getLength();
+	end;
+	if math.abs(length) > SAME_LENGTH / 2 or last == 0 then
+		error("there is no coupling at that place", 0);
+	end;
+	local cab = whole:getActiveCab();
+	if cab ~= nil then
+		whole:deactivateCab(cab);		-- its driver goes to the other end now; with a cab on, the game brakes the other part
+	end;
+	local second = whole:splitComposition(whole:getVehicleByIndex(last), whole:getVehicleByIndex(last + 1));
+	local standing, continuing = whole, second;
+	if not atFront then
+		standing, continuing = second, whole;
+	end;
+	if continuing ~= whole then
+		-- the train goes on as the new composition, with its controller; its trip is assigned anew
+		continuing.mpTrainId, continuing.courseNumber = train.id, whole.courseNumber;
+		continuing:setIsAIControlled(true, true);
+		continuing.aiController = controller;
+		controller.trainComposition, controller.trip, controller.timetableRetryAt = continuing, nil, nil;
+		puppet.composition = continuing;
+		self.overrideHandlers(continuing, controller);
+	end;
+	standing.timetable = nil;
+	self:takeIn(unit, standing);
+	onReformed(puppet, train, cab ~= nil);
+	return true;
+end;
+
+--- A train that is here already is the server's train from now on: the unit the player's train
+--- has left (MP_Coupling).
+function MP_Puppets:takeIn(train, composition)
+	local isFront = metresApart(composition, 1, train) <= metresApart(composition, -1, train);
+	composition:setActiveDirection(isFront and 1 or -1);
+	composition.mpTrainId = train.id;
+	self.puppets[train.id] = { id = train.id, composition = composition, formation = train.formation };
+	self:adopt(train.id);
+	MP_Identity.apply(train, composition);
+end;
+
+--- The train is part of another one now, here too: nothing to remove.
+function MP_Puppets:forget(trainId)
+	self.puppets[trainId] = nil;
+	if MP_Signals ~= nil then
+		MP_Signals:onPuppetGone(trainId);
+	end;
+end;
+
 function MP_Puppets:remove(trainId)
 	local puppet = self.puppets[trainId];
 	self.puppets[trainId] = nil;
@@ -1714,11 +1895,24 @@ function MP_Puppets:isFormedAnew(puppet, train)
 		puppet.formation = train.formation;		-- by the player here, who drove it
 		return false;
 	end;
-	return (train.statesAt or 0) > (train.formedAt or 0) and (MP_Avatars == nil or MP_Avatars.ownTrainId ~= train.id);
+	return (train.statesAt or 0) > (train.formedAt or 0) and self.unitToReform(puppet, train) == nil and (MP_Avatars == nil or MP_Avatars.ownTrainId ~= train.id);
 end;
 
 function MP_Puppets:manage()
 	local time = now();
+
+	-- units whose cars are still in use here: coupled or left by a puppet that is to do the same
+	local inUse = {};
+	local gone = MP_World.unitGone;
+	if gone ~= nil and time - gone.at < MP_World.UNIT_GONE then
+		inUse[gone.id] = true;		-- the message about the train that took it comes next
+	end;
+	for id, puppet in pairs(self.puppets) do
+		local unitId = MP_Puppets.unitToReform(puppet, MP_World.trains[id]);
+		if unitId ~= nil then
+			inUse[unitId] = true;
+		end;
+	end;
 
 	for id, puppet in pairs(self.puppets) do
 		local train = MP_World.trains[id];
@@ -1727,6 +1921,10 @@ function MP_Puppets:manage()
 			if train == nil and not MP_Takeover.isDriving(id) then
 				self:remove(id);
 			end;
+		elseif MP_Coupling ~= nil and MP_Coupling:keeps(id) then
+			-- the unit our train couples: it takes it in
+		elseif train == nil and inUse[id] then
+			-- the unit another train couples
 		elseif train == nil or self:isLeftOut(train) then
 			self:remove(id);
 		elseif self:isFormedAnew(puppet, train) then
@@ -1740,9 +1938,9 @@ function MP_Puppets:manage()
 	end;
 
 	for id, train in pairs(MP_World.trains) do
-		if self.puppets[id] == nil and train.segment ~= nil
+		if self.puppets[id] == nil and train.segment ~= nil and not inUse[id]
 			and time - (train.updatedAt or 0) < STATE_TIMEOUT and (self.retryAt[id] or 0) <= time
-			and not self:isLeftOut(train) then
+			and not self:isLeftOut(train) and not (MP_Coupling ~= nil and MP_Coupling:hasUnit(train)) then
 			if not self:spawn(train) then
 				self.retryAt[id] = time + RETRY_SPAWN;
 			end;
@@ -1817,8 +2015,8 @@ function MP_Puppets:getStatusText()
 		end;
 	end;
 	local s = self.stats;
-	return string.format("puppets %d (%d with bodies), spawned %d, failed %d, respawned %d, reversed %d, doors opened %d, trips assigned %d, not found %d; stops checked %d, not at the platform %d, off by more than %d m %d",
-		count, visible, s.spawned, s.failed, s.respawned, s.reversed, s.doorsOpened, s.tripsAssigned, s.tripsMissing,
+	return string.format("puppets %d (%d with bodies), spawned %d, failed %d, respawned %d, coupled or split %d, reversed %d, doors opened %d, trips assigned %d, not found %d; stops checked %d, not at the platform %d, off by more than %d m %d",
+		count, visible, s.spawned, s.failed, s.respawned, s.reformed or 0, s.reversed, s.doorsOpened, s.tripsAssigned, s.tripsMissing,
 		s.placesChecked or 0, s.wrongPlatform or 0, PLACE_GAP, s.wrongPlace or 0);
 end;
 

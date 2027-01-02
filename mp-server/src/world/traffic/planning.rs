@@ -179,6 +179,7 @@ impl Traffic {
                 if stop.direction.is_some_and(|d| d != direction) {
                     continue;
                 }
+                let pos = self.coupling_point(train, stop.key, &platform, direction, pos);
                 let Some((length, segments)) = self.router.path_over(from, pos, &stop.via) else { continue };
                 let length = before + length;
                 let mut cost = length

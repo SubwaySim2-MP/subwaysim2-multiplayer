@@ -8,7 +8,8 @@ use rand::rngs::StdRng;
 use super::cars::CarDraw;
 use super::driving::Driving;
 use super::forecast::Late;
-use super::formation::Planned;
+use super::formation::{Change, Planned};
+use super::standing::Standing;
 use super::motion::LimitChange;
 use super::PLAYER_BACK;
 use crate::gamedata::{Stop, Timetable};
@@ -248,6 +249,10 @@ pub struct Train {
     pub(super) arrived_leads: bool,
     /// what its player is to do at a stop ahead: couple a unit or leave one
     pub(super) planned: Option<Planned>,
+    /// the unit it has coupled or left, until the clients are told
+    pub(super) changed_with: Option<(Change, u16)>,
+    /// it is a unit that stands in a siding
+    pub(super) standing: Option<Standing>,
     pub vmax: f64,
     pub(super) rng: StdRng,
     pub trip_index: usize,
@@ -365,6 +370,11 @@ impl Train {
     /// Have the clients been told that it runs late?
     pub fn is_late(&self) -> bool {
         !self.told_late.is_empty()
+    }
+
+    /// A unit that stands in a siding, without a trip of its own?
+    pub fn is_unit(&self) -> bool {
+        self.standing.is_some()
     }
 
     /// At a stop with open doors.

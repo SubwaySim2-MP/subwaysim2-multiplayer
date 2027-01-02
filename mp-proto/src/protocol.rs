@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::wire::{frame, Reader, WireError, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 31;
+pub const PROTOCOL_VERSION: u16 = 32;
 pub const HEADER: u8 = 180;
 /// Seconds a game that loads the map may stay silent: the server keeps the player, the relay
 /// its connection.
@@ -277,6 +277,8 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
             // one per line), and the course number (0 unknown)
             ("cars", Str),
             ("course", U16),
+            // v32: 1: a unit that stands in a siding, dark and without a trip
+            ("unit", U8),
         ],
         msg::TRAIN_STOP => &[
             ("trainId", U16),
@@ -328,16 +330,15 @@ pub fn schema(t: u8) -> Option<&'static [Field]> {
         msg::PLAYER_VEHICLE | msg::TRAIN_VEHICLE => VEHICLE,
         // v25: asked of the server; passed on to the train's driver, or to everyone when nobody drives
         msg::PLAYER_USE | msg::TRAIN_USE => USE,
-        // v31, to a train's driver: what to do at a stop ahead. change 0 nothing, 1 couple the unit
-        // (composition, cars as in TRAIN_SPAWN), 2 leave one
+        // v31, to a train's driver: what to do at a stop ahead. change 0 nothing, 1 couple the unit,
+        // 2 leave one. v32: the unit is a train, 0: none stands there (yet)
         msg::TRAIN_COUPLING => &[
             ("trainId", U16),
             ("change", U8),
             ("tripKey", Str),
             ("tripDay", U32),
             ("stopIndex", U8),
-            ("composition", Str),
-            ("cars", Str),
+            ("unitId", U16),
         ],
         // its driver's game has done it; the train's new TRAIN_SPAWN says that it counts
         msg::PLAYER_COUPLING => &[("trainId", U16), ("change", U8)],

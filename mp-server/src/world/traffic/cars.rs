@@ -151,14 +151,13 @@ impl Traffic {
         has_free_numbers(draws, used)
     }
 
-    /// (pool, number) of all cars on the map, also of the units that wait for a player to couple them.
+    /// (pool, number) of all cars on the map.
     pub(super) fn used_numbers(&self) -> HashSet<(String, String)> {
         self.trains.values().flat_map(Self::numbers_of).collect()
     }
 
     pub(super) fn numbers_of(train: &Train) -> impl Iterator<Item = (String, String)> + '_ {
-        let waiting = train.planned.iter().filter_map(|p| p.unit.as_ref()).flat_map(|u| &u.cars);
-        train.cars.iter().chain(waiting).map(|c| (c.pool.clone(), c.value.clone()))
+        train.cars.iter().map(|c| (c.pool.clone(), c.value.clone()))
     }
 
     /// No numbers are left for the composition drawn for a train: one of its trip's others, as the

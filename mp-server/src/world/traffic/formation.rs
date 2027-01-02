@@ -3,20 +3,18 @@
 //!
 //! The train comes in, and what happens is at its front: the unit standing there is coupled, or
 //! the first units stay there. Then it leaves the other way, so for the server the train gets
-//! longer or shorter at its tail once it has turned. Its other units keep their numbers.
+//! longer or shorter at its tail once it has turned. All units keep their numbers.
 //!
-//! The server has no trains for the units that wait in the siding or stay there. Only a player who
-//! drives such a train sees one: their game puts it there and does the coupling (TRAIN_COUPLING says
-//! what, PLAYER_COUPLING that it is done). If they don't, the server does it after the
-//! time a player's train may stand (`idle_takeover`).
-
-use std::collections::HashSet;
+//! The units that wait in the siding or stay there are trains of their own (standing.rs). Without one
+//! in the siding the train stays as it is, as in singleplayer. Players couple and split in their own
+//! game (TRAIN_COUPLING says what, PLAYER_COUPLING that it is done). If they don't, the server
+//! does it after the time a player's train may stand (`idle_takeover`).
 
 use mp_proto::{msg, Data};
-use rand::Rng;
 
 use super::authority::conflicts;
 use super::cars::CarDraw;
+use super::standing::NewUnit;
 use super::train::{State, StopKey, Train};
 use super::{Traffic, IDLE_TAKEOVER, PLAYER_STOP_TOLERANCE};
 use crate::world::routing::Piece;
@@ -29,19 +27,13 @@ pub(super) enum Change {
     Split = 2,
 }
 
-/// The unit a player's train is to couple.
-#[derive(Debug, Clone)]
-pub(super) struct Unit {
-    vehicle: String,
-    composition: String,
-    pub(super) cars: Vec<CarDraw>,
-}
-
+/// What a player's train is to do at a stop ahead.
 #[derive(Debug, Clone)]
 pub(super) struct Planned {
-    pub(super) key: StopKey,
+    key: StopKey,
     change: Change,
-    pub(super) unit: Option<Unit>,
+    /// the unit to couple, once it stands there
+    unit: Option<u16>,
     /// the player's game has done it: it counts as soon as the train stands
     done: bool,
 }
@@ -70,7 +62,7 @@ pub(super) fn cars_text(cars: &[CarDraw]) -> String {
 
 impl Traffic {
     /// What happens to the train at a stop of its chain, by the length it has now.
-    fn change_at(train: &Train, key: StopKey) -> Option<Change> {
+    pub(super) fn change_at(train: &Train, key: StopKey) -> Option<Change> {
         if train.formed_at == Some(key) {
             return None;
         }
@@ -82,6 +74,13 @@ impl Traffic {
         } else {
             None
         }
+    }
+
+    /// The changes ahead on the train's trip and the next one, from the stop it is at or runs to.
+    pub(super) fn changes(train: &Train) -> impl Iterator<Item = (StopKey, Change)> + '_ {
+        let here = (train.trip_index, train.stop_index);
+        let stops = (here.0..train.chain.len().min(here.0 + 2)).flat_map(|trip| (0..train.chain[trip].real.len()).map(move |real| StopKey { trip, real }));
+        stops.filter(move |k| (k.trip, k.real) >= here).filter_map(|k| Some((k, Self::change_at(train, k)?)))
     }
 
     /// The units of a train from its front to its tail; None: not known.
@@ -127,31 +126,16 @@ impl Traffic {
         (composition, base, parts.into_iter().flat_map(|p| p.1).collect())
     }
 
-    /// A unit the train can couple: of a type its composition exists with, with free numbers.
-    fn draw_unit(&mut self, train: &Train) -> Option<Unit> {
-        let mut used: HashSet<(String, String)> = self.used_numbers();
-        used.extend(Self::numbers_of(train)); // (it is out of the map while it is updated)
-        let parts = self.parts(train)?;
-        let mut units: Vec<(String, String)> = Vec::new();
-        for (name, composition) in &self.data.compositions {
-            let [vehicle] = composition.vehicles.as_slice() else { continue };
-            let longer = self.composition_of(parts.iter().map(|p| &p.0).chain([vehicle]));
-            if longer.is_some() && self.composition_of([vehicle].into_iter()).as_ref() == Some(name) && self.has_numbers_besides(name, name, &used) {
-                units.push((vehicle.clone(), name.clone()));
-            }
-        }
-        units.sort();
-        if units.is_empty() {
-            return None;
-        }
-        let (vehicle, composition) = units.swap_remove(self.car_rng.gen_range(0..units.len()));
-        let cars = self.draw_cars_besides(&composition, &composition, used);
-        Some(Unit { vehicle, composition, cars })
-    }
-
     /// Does the train at this stop still have to couple or leave a unit there?
     pub(super) fn is_to_change(&self, train: &Train) -> bool {
-        train.state == State::Dwell && train.stop_index < train.n_real() && Self::change_at(train, train.stop_key()).is_some()
+        if train.state != State::Dwell || train.stop_index >= train.n_real() {
+            return false;
+        }
+        let key = train.stop_key();
+        match Self::change_at(train, key) {
+            Some(Change::Couple) => self.unit_for(train, key).is_some(),
+            change => change.is_some(),
+        }
     }
 
     /// The track ahead of a train that is to couple here, for when it has turned: its tail will
@@ -162,15 +146,15 @@ impl Traffic {
 
     /// The train has turned at its stop: it gets its new length.
     pub(super) fn change_formation(&mut self, train: &mut Train) {
-        if !self.is_to_change(train) || train.turn_pending || train.rear_leads == train.arrived_leads {
+        if train.state != State::Dwell || train.stop_index >= train.n_real() || train.turn_pending || train.rear_leads == train.arrived_leads {
             return;
         }
         let key = train.stop_key();
-        let change = Self::change_at(train, key).unwrap();
-        let planned = train.planned.take().filter(|p| p.key == key).and_then(|p| p.unit);
+        let Some(change) = Self::change_at(train, key) else { return };
+        train.planned.take_if(|p| p.key == key);
         train.formed_at = Some(key);
         let old = train.composition.clone();
-        match self.form(train, change, planned) {
+        match self.form(train, key, change) {
             Ok(()) => {
                 self.stats.formed[change as usize - 1] += 1;
                 self.log.push(format!("{}: train {} ({}) {}: {} -> {}", self.clock, train.id, train.describe(), does(change), old, train.composition));
@@ -194,32 +178,45 @@ impl Traffic {
         }
     }
 
-    fn form(&mut self, train: &mut Train, change: Change, planned: Option<Unit>) -> Result<(), String> {
+    fn form(&mut self, train: &mut Train, key: StopKey, change: Change) -> Result<(), String> {
         let mut parts = self.parts(train).ok_or("its units are not known")?;
+        let old_rear = self.rear_of(train, train.length).ok_or("the track under it is not known")?;
+        let mut unit = None;
+        let mut left = vec![];
         match change {
             Change::Split => {
                 let stay = train.stop().map_or(0, |s| s.uncouple_front_units);
                 if stay >= parts.len() {
                     return Err("it has too few units".into());
                 }
-                parts.truncate(parts.len() - stay);
+                left = parts.split_off(parts.len() - stay);
+                left.reverse(); // from its front as the train came in
             }
             Change::Couple => {
-                let unit = planned.or_else(|| self.draw_unit(train)).ok_or("no unit fits it, or none has a free number")?;
-                parts.push((unit.vehicle, unit.cars));
+                let id = self.unit_for(train, key).ok_or("no unit stands there")?;
+                parts.extend(self.parts(&self.trains[&id]).ok_or("the units there are not known")?.into_iter().rev());
+                unit = Some(id);
             }
         }
         let name = self.composition_of(parts.iter().map(|p| &p.0)).ok_or("no composition of these units")?;
         let (length, vmax, door_time) = self.composition_data(&name, &name);
-        if change == Change::Couple {
+        if let Some(id) = unit {
             let under = self.router.tail_of(train.front, &train.trail, length);
             if under.iter().map(|p| p.2 - p.1).sum::<f64>() < length - 0.01 {
                 return Err("the track ends before its tail".into());
             }
             let under: Vec<Piece> = under.into_iter().map(|(s, lo, hi)| self.router.canonical_piece(s, lo, hi)).collect();
+            let unit = self.trains.remove(&id).unwrap();
             if let Some(other) = conflicts(&under, &self.occupancy(None), Some(train.id)) {
+                self.trains.insert(id, unit);
                 return Err(format!("train {other} is in the way"));
             }
+            train.changed_with = Some((change, id));
+        } else {
+            let composition = self.composition_of(left.iter().map(|p| &p.0)).ok_or("no composition of the units that stay")?;
+            let cars = left.into_iter().flat_map(|p| p.1).collect();
+            let new = NewUnit { composition, cars, front: old_rear, rear_leads: train.arrived_leads };
+            train.changed_with = Some((change, self.leave_unit(train, key, new)));
         }
         (train.length, train.vmax, train.door_time) = (length, vmax, door_time);
         (train.composition, train.base_composition) = (name.clone(), name); // (a repaint is only there for the old one)
@@ -233,6 +230,7 @@ impl Traffic {
     /// old one until it is gone).
     pub(super) fn tell_formation(&mut self, train: &mut Train) {
         train.told_length = train.length;
+        self.tell_unit_taken(train);
         let d = self.spawn_message(train);
         self.emit(msg::TRAIN_SPAWN, d);
         if let Some(driver) = train.driver {
@@ -246,27 +244,19 @@ impl Traffic {
             let d = self.delay_message(train);
             self.emit(msg::TRAIN_DELAY, d);
         }
+        self.tell_unit_left(train);
     }
 
     // -- players ---------------------------------------------------------------------------
 
     /// Tells the player of a train what they are to do on this trip or the next one.
     pub(super) fn plan_change(&mut self, train: &mut Train) {
-        let here = (train.trip_index, train.stop_index);
-        let stops = (here.0..train.chain.len().min(here.0 + 2)).flat_map(|trip| (0..train.chain[trip].real.len()).map(move |real| StopKey { trip, real }));
-        let next = stops.filter(|k| (k.trip, k.real) >= here).find_map(|k| Some((k, Self::change_at(train, k)?)));
-        if train.planned.as_ref().map(|p| (p.key, p.change)) == next {
+        let next = Self::changes(train).next();
+        let unit = next.filter(|n| n.1 == Change::Couple).and_then(|n| self.unit_for(train, n.0));
+        if train.planned.as_ref().map(|p| (p.key, p.change)) == next && train.planned.as_ref().and_then(|p| p.unit) == unit {
             return;
         }
-        train.planned = None;
-        if let Some((key, change)) = next {
-            let unit = if change == Change::Couple { self.draw_unit(train) } else { None };
-            if change == Change::Couple && unit.is_none() {
-                train.formed_at = Some(key); // it stays short
-            } else {
-                train.planned = Some(Planned { key, change, unit, done: false });
-            }
-        }
+        train.planned = next.map(|(key, change)| Planned { key, change, unit, done: false });
         self.tell_planned(train);
     }
 
@@ -274,7 +264,7 @@ impl Traffic {
         let Some(driver) = train.driver else { return };
         let mut d = Data::new().with("trainId", train.id);
         match &train.planned {
-            None => d = d.with("change", 0).with("tripKey", "").with("tripDay", 0).with("stopIndex", 0).with("composition", "").with("cars", ""),
+            None => d = d.with("change", 0).with("tripKey", "").with("tripDay", 0).with("stopIndex", 0).with("unitId", 0),
             Some(p) => {
                 let trip = &train.chain[p.key.trip];
                 d = d
@@ -282,18 +272,10 @@ impl Traffic {
                     .with("tripKey", trip.game_key())
                     .with("tripDay", self.clock.date_of_day(train.day_of(p.key.trip)))
                     .with("stopIndex", (trip.real[p.key.real] + 1).min(255))
-                    .with("composition", p.unit.as_ref().map_or("", |u| u.composition.as_str()))
-                    .with("cars", p.unit.as_ref().map_or(String::new(), |u| cars_text(&u.cars)));
+                    .with("unitId", p.unit.unwrap_or(0));
             }
         }
         self.notices.push((driver, msg::TRAIN_COUPLING, d));
-    }
-
-    /// Does a unit wait at route distance s, for the player who drives there? Then the route there
-    /// is on sight, as with the train that stands there in singleplayer.
-    pub(super) fn unit_waits(&self, train: &Train, s: f64) -> bool {
-        let Some(planned) = train.planned.as_ref().filter(|p| p.change == Change::Couple) else { return false };
-        train.stop_points().iter().any(|p| p.key == planned.key && (p.s - s).abs() < 0.5)
     }
 
     /// PLAYER_COUPLING: the player's game has coupled the unit, or left one. The server allows it only
@@ -316,7 +298,7 @@ impl Traffic {
             return false;
         }
         let at = (train.state == State::Dwell && train.stop_index < train.n_real()).then(|| train.stop_key());
-        let Some(planned) = train.planned.as_mut().filter(|p| p.change as i64 == change) else { return false };
+        let Some(planned) = train.planned.as_mut().filter(|p| p.change as i64 == change && (p.change == Change::Split || p.unit.is_some())) else { return false };
         let near = train.target.is_some_and(|t| t.abs() <= PLAYER_STOP_TOLERANCE);
         let there = match train.state {
             State::Dwell => at == Some(planned.key),
@@ -367,6 +349,8 @@ fn does(change: Change) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use super::super::testing::city;
     use crate::mapdata::SegId;
@@ -477,7 +461,18 @@ mod tests {
         }
 
         fn numbers(&self) -> Vec<String> {
-            self.train().cars.iter().map(|c| c.value.clone()).collect()
+            numbers_of(self.train())
+        }
+
+        /// The unit its player was told last.
+        fn unit(&self) -> u16 {
+            self.told.last().unwrap().int("unitId") as u16
+        }
+
+        /// The trains the clients hear of, as (gone, train).
+        fn comes_and_goes(&self) -> Vec<(bool, u16)> {
+            let told = self.events.iter().filter(|e| [msg::TRAIN_SPAWN, msg::TRAIN_REMOVE].contains(&e.0));
+            told.map(|e| (e.0 == msg::TRAIN_REMOVE, e.1.int("trainId") as u16)).collect()
         }
 
         fn spawns(&self) -> Vec<&Data> {
@@ -496,13 +491,17 @@ mod tests {
         }
     }
 
+    fn numbers_of(train: &Train) -> Vec<String> {
+        train.cars.iter().map(|c| c.value.clone()).collect()
+    }
+
     fn sorted(mut numbers: Vec<String>) -> Vec<String> {
         numbers.sort();
         numbers
     }
 
-    /// The player hears early which unit waits for them, couples it in the siding, and only there; the
-    /// others get the train with its old numbers and the new ones.
+    /// The player hears early which unit waits for them, couples it in the siding, and only there; for
+    /// the others that train is gone, and theirs has its numbers.
     #[test]
     #[cfg_attr(no_map_data, ignore = "needs the map files in data/")]
     fn a_player_couples_a_unit() {
@@ -514,14 +513,23 @@ mod tests {
         assert_eq!(d.told.len(), 1);
         let told = d.told[0].clone();
         assert_eq!((told.int("change"), told.int("stopIndex") as usize), (1, d.train().chain[1].real[d.key.real] + 1));
-        assert!(told.str("composition").ends_with("_1x") && told.str("cars").starts_with("unit="), "{told:?}");
+        let unit = d.unit();
+        let waiting = &d.tr.trains[&unit];
+        assert!(waiting.is_unit() && waiting.cars.len() == 1 && waiting.composition.ends_with("_1x"), "{told:?}");
+        let (unit_length, far_end) = (waiting.length, waiting.front);
+        assert_eq!(d.tr.take_over(unit, PLAYER + 1).1, "only the AI drives this train");
+        let m = d.tr.spawn_message(&d.tr.trains[&unit]);
+        assert_eq!((m.int("unit"), m.str("tripKey"), m.num("length")), (1, "", unit_length));
+        let unit_numbers = numbers_of(&d.tr.trains[&unit]);
         let (length, mut numbers) = (d.train().length, d.numbers());
         assert!(!d.tr.player_coupling(d.id, PLAYER, 1), "not at the platform");
         d.step(false);
         assert_eq!(d.told.len(), 3, "told that it doesn't count, and what is to do");
-        let told = d.told[2].clone();
+        assert_eq!(d.unit(), unit);
         d.events.clear();
         d.to_the_siding();
+        let gap = d.train().target.unwrap();
+        assert!(gap.abs() < 3.5, "stands before the unit: {gap} m");
         let on_sight = d.events.iter().filter(|e| e.0 == msg::ROUTE_SET && e.1.int("onSight") & 2 != 0).count();
         assert_eq!(on_sight, 1, "the route to the unit");
         d.events.clear();
@@ -532,13 +540,18 @@ mod tests {
         assert!(!d.tr.player_coupling(d.id, PLAYER + 1, 1), "not theirs");
         d.step(false);
         assert_eq!((d.train().stop_key(), d.train().length, d.spawns().len()), (d.key, length, 0));
-        let told = d.told.last().filter(|t| t.int("change") == 1).cloned().unwrap_or(told);
+        assert!(d.tr.trains.contains_key(&unit));
         assert!(d.tr.player_coupling(d.id, PLAYER, 1));
         d.step(false);
         d.step(false);
         assert!(!d.tr.player_coupling(d.id, PLAYER, 1), "once");
-        numbers.push(told.str("cars").trim_start_matches("unit=").to_string());
+        numbers.extend(unit_numbers);
         assert_eq!(sorted(d.numbers()), sorted(numbers));
+        assert!(!d.tr.trains.contains_key(&unit));
+        assert_eq!(d.comes_and_goes(), [(true, unit), (false, d.id)]);
+        // the train ends where the unit did
+        let rear = d.tr.rear_end(d.train()).unwrap();
+        assert!(rear.0 == far_end.0 && (rear.1 - far_end.1).abs() < 4.0, "{rear:?} {far_end:?}");
         let spawns = d.spawns();
         assert_eq!(spawns.len(), 1);
         assert!(spawns[0].num("length") > length + 25.0 && spawns[0].str("composition").ends_with("_3x"), "{:?}", spawns[0]);
@@ -586,13 +599,13 @@ mod tests {
             for _ in 0..(stands * 2.0) as usize {
                 roll(&mut d, &mut at, 0.0, 0.0);
             }
-            assert_eq!(d.train().state, if short == 4.0 { State::Dwell } else { State::Running }, "{what}"); // (15 m is too far off)
+            assert_eq!(d.train().state, if stands > 0.0 { State::Dwell } else { State::Running }, "{what}");
             while left > 0.5 {
                 roll(&mut d, &mut at, 0.5, 1.0);
                 left -= 0.5;
             }
             let (told, mut numbers) = (d.told.clone(), d.numbers());
-            let unit = told.last().unwrap().str("cars").trim_start_matches("unit=").to_string();
+            let unit = numbers_of(&d.tr.trains[&d.unit()]);
             d.events.clear();
             assert!(d.tr.player_coupling(d.id, PLAYER, 1), "{what}: at 1 m/s");
             for _ in 0..4 {
@@ -605,7 +618,7 @@ mod tests {
                 }
             }
             assert_eq!(d.spawns().len(), 1, "{what}: soon, not after the time limit");
-            numbers.push(unit);
+            numbers.extend(unit);
             assert_eq!(sorted(d.numbers()), sorted(numbers), "{what}");
             assert_eq!(d.told.len(), told.len(), "{what}: not refused");
             assert_eq!((d.train().driver, d.tr.stats.formed_for_players), (Some(PLAYER), 0), "{what}");
@@ -634,12 +647,19 @@ mod tests {
         let front_stays = d.train().rear_leads == d.train().arrived_leads;
         let kept = if front_stays { &parts[1..] } else { &parts[..2] };
         let kept: Vec<String> = kept.iter().flat_map(|p| &p.1).map(|c| c.value.clone()).collect();
+        let all = d.numbers();
         d.events.clear();
         assert!(d.tr.player_coupling(d.id, PLAYER, 2));
         d.step(false);
         assert_eq!(sorted(d.numbers()), sorted(kept));
         d.step(false);
-        assert!(d.spawns().len() == 1 && d.spawns()[0].str("composition").ends_with("_2x"));
+        // the shorter train first, then the unit that stays where the train's front was
+        let unit = d.comes_and_goes()[1].1;
+        assert_eq!(d.comes_and_goes(), [(false, d.id), (false, unit)]);
+        assert!(d.spawns()[0].str("composition").ends_with("_2x") && d.spawns()[1].int("unit") == 1);
+        let left = &d.tr.trains[&unit];
+        assert_eq!(sorted([numbers_of(left), d.numbers()].concat()), sorted(all));
+        assert_eq!(d.tr.check_overlaps(), vec![]);
         assert!(d.train().length < 65.0, "{}", d.train().length);
         assert!(d.train().planned.is_none() && d.told.len() == 1, "{:?}", d.told); // (the TRAIN_SPAWN says that it counts)
         d.drives_on();

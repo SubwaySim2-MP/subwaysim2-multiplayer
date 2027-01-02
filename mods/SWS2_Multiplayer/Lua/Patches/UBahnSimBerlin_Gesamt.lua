@@ -23,7 +23,7 @@
 --
 -- 4. Coupling and splitting trains only where the server has it planned for the player's train
 --    (MP_Coupling): the map mod would do it wherever the timetable says so, put its own units into
---    the sidings, and ask a player for what can't be done. To stay.
+--    the sidings beside the server's, and ask a player for what can't be done. To stay.
 --
 -- Patched mod code, to be checked after a map mod update:
 --   DataTables/Vehicles/H97_01/MMS.lua (older releases: HN_N): MMS.updateAIDisplays
@@ -202,7 +202,7 @@ function MP_GesamtPatch.patchCoupling(class)
 		return result;
 	end;
 
-	-- never a train of the server's that stands in the siding
+	-- never another train that stands in the siding: only the unit the server has planned
 	class.findStandingTrain = function(...)
 		local other, distance, direction = findStandingTrain(...);
 		if isMultiplayer() and other ~= nil and (MP_Coupling.unit == nil or MP_Coupling.unit.composition ~= other) then
@@ -284,7 +284,8 @@ function MP_GesamtPatch.patchUnits(class)
 		end;
 		for composition in pairs(units.sidings or {}) do		-- put there before this
 			units.sidings[composition] = nil;
-			if not composition.killPending and MP_Coupling.left[composition] == nil and not composition:getIsPlayerInCab() then
+			if not composition.killPending and composition.mpTrainId == nil and not MP_Coupling:isPart(composition)
+				and not composition:getIsPlayerInCab() then
 				composition:destroy(true);
 			end;
 		end;

@@ -91,7 +91,7 @@ impl Traffic {
     /// The delays from the train's stop on; empty when it is on time.
     pub fn delays(&self, train: &Train) -> Vec<Late> {
         let mut out = Vec::new();
-        let (false, Some(trip)) = (train.parked, train.trip()) else { return out };
+        let (false, Some(trip)) = (train.parked || train.is_unit(), train.trip()) else { return out };
         if trip.real.get(train.stop_index).is_none() {
             return out;
         }

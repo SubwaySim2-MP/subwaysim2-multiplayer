@@ -226,7 +226,7 @@ fn clock_text(minutes: f64) -> String {
 /// train held at a platform or on the line gets later all the time.
 fn delay_now(train: &Train, now: f64) -> f64 {
     match train.state {
-        State::Dwell if train.parked => 0.0,
+        State::Dwell if train.parked || train.is_unit() => 0.0,
         State::Dwell => (now - train.depart_at).max(0.0),
         _ => {
             let due = train.leg.as_ref().map(|l| now - train.stop_departure(l.stop)).unwrap_or(f64::MIN);

@@ -17,7 +17,7 @@ impl Traffic {
     /// The train's current trip as the game knows it: key of the game's timetable id, day
     /// of the day plan (the id's date prefix), 1-based index of the current stop.
     pub fn trip_fields(&self, train: &Train, mut d: Data) -> Data {
-        match train.trip() {
+        match train.trip().filter(|_| !train.is_unit()) {
             None => d.with("tripKey", "").with("tripDay", 0).with("stopIndex", 0),
             Some(trip) => {
                 let index = trip.real.get(train.stop_index).map(|&k| k + 1).unwrap_or(0).min(255);
@@ -42,7 +42,8 @@ impl Traffic {
             .with("load", round_half_even(train.load) as i64)
             .with("baseComposition", base)
             .with("cars", cars_text(&cars))
-            .with("course", train.course as i64);
+            .with("course", train.course as i64)
+            .with("unit", train.is_unit() as i64);
         self.trip_fields(train, d)
     }
 

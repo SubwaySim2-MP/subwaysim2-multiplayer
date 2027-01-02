@@ -17,7 +17,7 @@
 --
 -- Author:	divadsn
 -- Date:	15/12/2026
--- Updated: divadsn - 02/01/2027 (TRAIN_COUPLING, PLAYER_COUPLING, protocol 31)
+-- Updated: divadsn - 02/01/2027 (TRAIN_SPAWN unit, TRAIN_COUPLING, PLAYER_COUPLING, protocol 32)
 --
 --
 
@@ -99,7 +99,8 @@ MP_Protocol.SCHEMA = {
 	[MP_Msg.TRAIN_SPAWN]	= { {"trainId", "u16"}, {"line", "str"}, {"service", "str"}, {"composition", "str"}, {"length", "fix"}, {"hidden", "u8"}, {"load", "u8"},
 								{"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"},
 								{"baseComposition", "str"},	-- fallback when `composition` is a repaint
-								{"cars", "str"}, {"course", "u16"} },	-- car types and numbers, course number (MP_Identity)
+								{"cars", "str"}, {"course", "u16"},	-- car types and numbers, course number (MP_Identity)
+								{"unit", "u8"} },			-- 1: a parked unit without a trip and a driver, to be coupled or left by a train (MP_Coupling)
 	[MP_Msg.TRAIN_STOP]		= { {"trainId", "u16"}, {"doors", "u8"}, {"load", "u8"},
 								{"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"} },
 	[MP_Msg.TRAIN_DEPART]	= { {"trainId", "u16"}, {"load", "u8"} },
@@ -142,10 +143,11 @@ MP_Protocol.SCHEMA = {
 	-- 4 a cab's door as 2, only while nobody drives
 	[MP_Msg.PLAYER_USE]		= { {"trainId", "u16"}, {"car", "u8"}, {"kind", "u8"}, {"side", "u8"}, {"index", "u8"}, {"state", "u8"} },
 	[MP_Msg.TRAIN_USE]		= { {"trainId", "u16"}, {"car", "u8"}, {"kind", "u8"}, {"side", "u8"}, {"index", "u8"}, {"state", "u8"} },
-	-- v31. change: 0 nothing (any more), 1 couple the unit that waits there (composition, cars as in
-	-- TRAIN_SPAWN), 2 leave one. Done: the server sends the train's TRAIN_SPAWN anew
+	-- change: 0 nothing (any more), 1 couple the unit that waits there (unitId: its train, 0 as long as
+	-- none stands there), 2 leave one. Done: the server sends the train's TRAIN_SPAWN anew; before
+	-- that the unit's TRAIN_REMOVE, or after it the TRAIN_SPAWN of the unit that was left
 	[MP_Msg.TRAIN_COUPLING]	= { {"trainId", "u16"}, {"change", "u8"}, {"tripKey", "str"}, {"tripDay", "u32"}, {"stopIndex", "u8"},
-								{"composition", "str"}, {"cars", "str"} },
+								{"unitId", "u16"} },
 	[MP_Msg.PLAYER_COUPLING]	= { {"trainId", "u16"}, {"change", "u8"} },
 	-- per train another player drives: 1 near (outside seen), 2 cabs seen; missing: 0
 	[MP_Msg.INTEREST]		= { {"trains", "list", { {"id", "u16"}, {"level", "u8"} } } },

@@ -78,6 +78,8 @@ impl Traffic {
         let places: HashMap<i64, i64> = trips.iter().zip(0..).map(|(t, i)| (t.id, i)).collect();
         self.list_length = self.list_length.max(trips.len() as i64);
         let now = self.clock.minutes;
+        let units: Vec<_> = self.data.standing_units_on(date).map(|u| (u.clone(), day)).collect();
+        self.units_due.extend(units);
         let (mut added, mut joined) = (0, 0);
         let n_chains = chains.len();
         // the trains of the day before that go on with a trip of this one, by the keys of both
@@ -177,7 +179,7 @@ impl Traffic {
     }
 
     /// A train for a chain of trips; not on the map yet.
-    fn new_train(&mut self, chain: Vec<Arc<Timetable>>, day: i64, course: u16) -> Train {
+    pub(super) fn new_train(&mut self, chain: Vec<Arc<Timetable>>, day: i64, course: u16) -> Train {
         let base_composition = self.pick_composition(&chain[0]);
         let composition = self.pick_repaint(&base_composition);
         let comp = self.composition_data(&composition, &base_composition);
@@ -198,6 +200,8 @@ impl Traffic {
             formed_at: None,
             arrived_leads: false,
             planned: None,
+            changed_with: None,
+            standing: None,
             vmax: comp.1,
             rng: StdRng::seed_from_u64(seed),
             trip_index: 0,
@@ -346,6 +350,7 @@ impl Traffic {
         if !std::mem::replace(&mut self.started, true) {
             self.spawn_at_start(now);
         }
+        self.place_units(now);
         let (mut due, mut keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|t| Self::spawn_minute(t) <= now);
         self.in_list_order(&mut due);
         for mut train in due {
@@ -690,7 +695,7 @@ impl Traffic {
         train.reserved.clear();
         train.locks.clear();
         match reason {
-            RemoveReason::Finished => self.stats.finished += 1,
+            RemoveReason::Finished => self.stats.finished += !train.is_unit() as u64,
             RemoveReason::Stuck => {
                 self.stats.removed_stuck += 1;
                 let other = train.blocked_by.and_then(|b| self.trains.get(&b));
@@ -725,6 +730,8 @@ impl Traffic {
             }
         }
         self.emit(msg::TRAIN_REMOVE, Data::new().with("trainId", train.id).with("reason", reason as i64));
+        self.tell_unit_taken(train);
+        self.tell_unit_left(train);
         if reason == RemoveReason::Stuck {
             let back = self.bring_back(train).unwrap_or(train.chain.len());
             self.cancel_runs(train, train.stop_key(), back);

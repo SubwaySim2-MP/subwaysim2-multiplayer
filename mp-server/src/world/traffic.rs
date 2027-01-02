@@ -57,6 +57,7 @@ mod precedence;
 mod signals;
 mod spawn;
 mod stats;
+mod standing;
 mod stops;
 #[cfg(test)]
 mod testing;
@@ -148,6 +149,12 @@ pub struct Traffic {
     /// per date loaded: the ids of its night trips (spawn.rs, config `night_service`)
     night: Vec<(i64, Vec<String>)>,
     loaded_days: Vec<i64>,
+    /// units that are to appear in their sidings (standing.rs)
+    units_due: Vec<standing::UnitDue>,
+    /// the minute the world started
+    started_at: Option<f64>,
+    /// the platform direction in which trains come into a siding, by station and platform
+    siding_directions: HashMap<(String, String), Option<usize>>,
     /// trips in the longest day plan loaded
     list_length: i64,
     /// false: only the trains given run (run_only)
@@ -223,6 +230,9 @@ impl Traffic {
             cancelled: Vec::new(),
             night: Vec::new(),
             loaded_days: Vec::new(),
+            units_due: Vec::new(),
+            started_at: None,
+            siding_directions: HashMap::new(),
             list_length: 0,
             day_plans: true,
             repaints: HashMap::new(),
@@ -281,6 +291,10 @@ impl Traffic {
     }
 
     fn update_train(&mut self, train: &mut Train, dt: f64, now: f64, occupancy: &mut Occupancy) {
+        if train.is_unit() {
+            self.update_unit(train, now);
+            return;
+        }
         self.settle_aspects(train, now);
         if train.driver.is_some() {
             self.update_player_train(train, dt, now, occupancy);
@@ -413,7 +427,11 @@ impl Traffic {
 
     /// The rear of the train, looking away from it: its front once it has changed ends.
     fn rear_end(&self, train: &Train) -> Option<Pos> {
-        let &(seg, lo, _) = self.router.tail_of(train.front, &train.trail, train.told_length).last()?;
+        self.rear_of(train, train.told_length)
+    }
+
+    fn rear_of(&self, train: &Train, length: f64) -> Option<Pos> {
+        let &(seg, lo, _) = self.router.tail_of(train.front, &train.trail, length).last()?;
         Some((self.router.reverse(seg)?, self.router.length(seg) - lo))
     }
 

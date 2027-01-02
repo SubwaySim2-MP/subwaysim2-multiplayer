@@ -23,6 +23,8 @@
 
 MP_World = MP_World or {};
 
+MP_World.UNIT_GONE		= 1;	-- s after a unit's TRAIN_REMOVE until the train that coupled it must be told
+
 function MP_World:reset()
 	self.clock		= nil;		-- { day, minute, timescale, weather, receivedAt }
 	self.trains		= {};		-- trainId -> { id, line, service, composition, length, hidden, load, doors, segment, distance, speed, accel, updatedAt, validAt }
@@ -35,6 +37,8 @@ function MP_World:reset()
 	self.places		= {};		-- where the other players are (PLAYER_PLACES): { id, state, x, y, trainId }
 	self.placesAt	= nil;
 	self.trainCount	= 0;
+	self.unitGone	= nil;		-- { id, at }: the unit removed last, maybe coupled by the train told next (changeFormation)
+	self.leavesUnit	= nil;		-- the train that became shorter: the unit told next is the one it left
 	self.routes		= {};		-- "trainId:signal" -> { trainId, signal, route, target, receivedAt }: signal routes set by the server
 	self.routeCount	= 0;
 end;
@@ -209,8 +213,18 @@ local function setTrip(train, tripKey, tripDay)
 end;
 
 --- TRAIN_SPAWN for a train that is there: it was coupled or split. It goes on where it is, with
---- other cars: what is known about single ones doesn't count any more.
+--- other cars: what is known about single ones doesn't count any more. Which unit it has coupled or
+--- left, the message before or after this one says (MP_Protocol, TRAIN_COUPLING): with it the same is
+--- done to the train here (MP_PuppetController:followFormation).
 function MP_World:changeFormation(train, data)
+	local more = (data.length or 0) - (train.length or 0);
+	train.joins, train.leftUnit = nil, nil;
+	if more > 0 and self.unitGone ~= nil and MP_Net.now() - self.unitGone.at < self.UNIT_GONE then
+		train.joins = self.unitGone.id;
+	end;
+	self.unitGone = nil;
+	self.leavesUnit = more < 0 and train or nil;
+	train.before = { segment = train.segment, distance = train.distance };		-- where it stood with its old cars
 	train.composition, train.baseComposition = data.composition, data.baseComposition;
 	train.cars, train.course = data.cars, data.course;
 	train.length, train.load = data.length, data.load;
@@ -245,8 +259,15 @@ function MP_World:onReliableMessage(msgType, data)
 			tripKey		= data.tripKey,		-- the game's timetable id without the date prefix
 			tripDay		= data.tripDay,		-- day of the day plan (days since 1970-01-01)
 			stopIndex	= data.stopIndex,	-- 1-based in the game's stop list, 0 unknown
+			unit		= data.unit ~= 0,	-- parked, without a trip: waits to be coupled, or was left (MP_Coupling)
 			speed		= 0,
 		};
+		if data.unit ~= 0 and self.leavesUnit ~= nil then
+			self.leavesUnit.leftUnit, self.leavesUnit = data.trainId, nil;
+		end;
+		if data.unit ~= 0 and MP_Coupling ~= nil then
+			MP_Coupling:onUnit(data.trainId);
+		end;
 		return true;
 
 	elseif msgType == MP_Msg.TRAIN_STOP then
@@ -273,6 +294,9 @@ function MP_World:onReliableMessage(msgType, data)
 
 	elseif msgType == MP_Msg.TRAIN_REMOVE then
 		if self.trains[data.trainId] ~= nil then
+			if self.trains[data.trainId].unit then
+				self.unitGone = { id = data.trainId, at = MP_Net.now() };
+			end;
 			self.trains[data.trainId] = nil;
 			self.trainCount = self.trainCount - 1;
 		end;

@@ -15,6 +15,7 @@
 //! stops[i].departure.
 
 mod night;
+mod standing;
 mod timetable;
 
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,7 @@ use crate::mapdata::MapData;
 
 use timetable::value_text;
 pub use night::{in_the_way, waits_for_the_morning, NightService};
+pub use standing::StandingUnit;
 pub use timetable::{CustomDestination, Detour, Stop, Timetable, Waypoint};
 
 pub const FORMAT: &str = "SWS2_Multiplayer.gamedata";
@@ -152,6 +154,8 @@ pub struct GameData {
     pub dated_plans: HashMap<u32, Vec<i64>>,
     /// the lines that also run through the nights before weekdays (the config, not the export)
     pub night_service: NightService,
+    /// units that stand in sidings
+    pub standing_units: Vec<StandingUnit>,
     pub compositions: HashMap<String, Composition>,
     /// what the game draws for a composition; None: exported before 2026-12-21
     pub composition_draws: Option<HashMap<String, Vec<Draw>>>,
@@ -295,6 +299,7 @@ impl GameData {
         let map_plugin = obj_get(v, "mapPlugin").and_then(|p| {
             Some((as_str(obj_get(p, "kind"))?.to_string(), as_str(obj_get(p, "name"))?.to_string()))
         });
+        let compositions: HashMap<String, Composition> = entries(obj_get(v, "compositions")).map(|(k, c)| (k.clone(), Composition::parse(c))).collect();
         Ok(GameData {
             source,
             unknown_settings: crate::settings::unknown_settings(v),
@@ -310,7 +315,8 @@ impl GameData {
             calendar: calendar.days,
             dated_plans: calendar.dated_plans,
             night_service: NightService::default(),
-            compositions: entries(obj_get(v, "compositions")).map(|(k, c)| (k.clone(), Composition::parse(c))).collect(),
+            standing_units: standing::standing_units(v, &compositions),
+            compositions,
             composition_draws: obj_get(v, "compositionDraws")
                 .filter(|c| c.is_object())
                 .map(|c| entries(Some(c)).map(|(k, d)| (k.clone(), Draw::parse_list(Some(d)))).collect()),

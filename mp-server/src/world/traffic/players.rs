@@ -12,7 +12,7 @@ const PLAYER_LEFT: f64 = 15.0; // m behind the stop point a player's train has l
 const PLAYER_PASSED: f64 = 60.0; // m behind the stop point a player's train that moves on has passed the stop
 const PLAYER_BACK_SIGNAL: f64 = 0.2; // m: already this far, when that is back before a signal
 const PLAYER_BACK_SPEED: f64 = 3.0; // m/s: and no faster
-const BODY_GAP: f64 = 0.5; // m a player's train stays away from another one at least
+pub(super) const BODY_GAP: f64 = 0.5; // m a player's train stays away from another one at least
 const BODY_LOOK: f64 = 500.0; // m ahead of it to look for one
 const BODY_INSIDE: f64 = 5.0; // m: deeper inside each other they are there already, it may drive out
 
